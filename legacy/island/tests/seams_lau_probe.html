@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>lip/badTag root-cause probe (agent lau)</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>html,body{margin:0;background:#1a1730;color:#fdf6e6;font:12px/1.4 ui-monospace,Menlo,monospace}#log{padding:10px;white-space:pre-wrap}</style>
+</head>
+<body>
+<canvas id="cv" width="600" height="200"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+/**
+ * READ-ONLY root-cause probe. Reproduces tests/seams.html's wheel-track scan
+ * but attributes EVERY incident to the layer that was actually hit, and
+ * measures the analytic heightfield's poke-through above the road deck.
+ */
+import * as THREE from 'three';
+import { World, makeHit } from '../src/world/world.js';
+import { HEX, SURFACE } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'lau';
+const STEP_DS = 0.5, LIP_LIMIT = 0.025, DROP_LIMIT = 0.06;
+
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+
+const hit = makeHit();
+const SURF_NAME = Object.fromEntries(Object.entries(SURFACE).map(([k, v]) => [v, k]));
+const bump = (o, k, n = 1) => { o[k] = (o[k] || 0) + n; };
+const FR = {};
+
+function layerOf(h) {
+  const o = h.object;
+  if (!o) return 'heightfield';
+  if (typeof o.name === 'string' && o.name.startsWith('road:')) return o.name;
+  const cn = (o.constructor && o.constructor.name) || 'unknown';
+  if (cn === 'TerrainSystem') return 'terrainCell';
+  if (typeof o.name === 'string' && o.name) return cn + ':' + o.name;
+  return cn;
+}
+
+async function run() {
+  say('building world…');
+  const gl = document.createElement('canvas');
+  let renderer = null;
+  try { renderer = new THREE.WebGLRenderer({ canvas: gl, powerPreference: 'low-power' }); } catch {}
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+  Settings.set('quality', 'medium');
+  const world = new World({ scene, renderer, camera, seed: 'sunset-runners', quality: 'medium' });
+  await world.build(() => {});
+  say('built. missing: ' + (world.missing.join(', ') || 'none'));
+
+  const net = world.network;
+  const roads = world.roads;
+  const hf = world.heightfield;
+  const R = {
+    name: 'seamprobe_' + LABEL,
+    totals: { samples: 0, lips: 0, drops: 0, badTags: 0, holes: 0 },
+    lipByLayer: {}, lipByTransition: {}, lipByMag: {}, lipByEdge: {},
+    dropByLayer: {}, dropByEdge: {},
+    badByLayer: {}, badByEdge: {}, badByGot: {}, badByEdgeGot: {}, badByLat: {},
+    layerCensus: {}, edgeSurface: {},
+    pokeStats: { n: 0, sum: 0, max: 0, over5cm: 0, over20cm: 0, over100cm: 0, worst: null },
+    pokeByEdge: {}, residualByEdge: {},
+    topLips: [], topSteps: [], topPoke: [], badSamples: [],
+    elevatedLips: 0, groundLips: 0, tunnelLips: 0, bridgeLips: 0,
+    perEdge: {},
+    errors,
+  };
+
+  const out = {};
+  for (const e of net.graph.edges) {
+    const len = net.edgeLength(e.id);
+    if (!len || len < 2) continue;
+    const be = net.edgeById && net.edgeById.get(e.id);
+    const g = be && be.geo;
+    R.edgeSurface[e.id] = SURF_NAME[e.surface];
+    if (g && g._residual !== undefined) R.residualByEdge[e.id] = +(+g._residual).toFixed(3);
+    const pe = R.perEdge[e.id] = {
+      surf: SURF_NAME[e.surface], len: +len.toFixed(0),
+      elevated: !!(g && g.elevated), tunnel: !!e.tunnel, bridge: !!e.bridge,
+      hw: g ? +g.hw.toFixed(2) : null, kerbH: g ? g.kerbH : null,
+      samples: 0, lips: 0, drops: 0, bad: 0, maxLip: 0, maxPoke: 0, layers: {},
+    };
+    const n = Math.max(4, Math.ceil(len / STEP_DS));
+    for (const lat of [0, -0.35, 0.35]) {
+      let prevY = null, prev2Y = null, prevL = null, prev2L = null;
+      for (let i = 0; i <= n; i++) {
+        const s = net.sample(e.id, i / n, out);
+        if (!s || !s.point) break;
+        const u = lat * (s.width || 12);
+        const x = s.point.x + s.right.x * u;
+        const z = s.point.z + s.right.z * u;
+        const ok = world.raycastDown(x, s.point.y + 1.2, z, 14, hit);
+        R.totals.samples++; pe.samples++;
+        if (!ok) { R.totals.holes++; prevY = prev2Y = null; prevL = prev2L = null; continue; }
+        const L = layerOf(hit);
+        bump(R.layerCensus, L); bump(pe.layers, L);
+
+        // --- analytic deck vs analytic terrain -----------------------------
+        let deckY = s.point.y, poke = null;
+        if (be && roads && roads._frame && roads._surfaceY) {
+          try {
+            const sm = (i / n) * be.length;
+            roads._frame(be, Math.min(sm, be.length - 1e-4), FR);
+            deckY = roads._surfaceY(be, FR, u);
+            const hy = hf.height(x, z);
+            poke = hy - deckY;
+          } catch { poke = null; }
+        }
+        if (poke !== null && !(g && g.elevated)) {
+          const P = R.pokeStats;
+          P.n++; P.sum += poke;
+          if (poke > 0.05) P.over5cm++;
+          if (poke > 0.20) P.over20cm++;
+          if (poke > 1.0) P.over100cm++;
+          if (poke > P.max) { P.max = poke; P.worst = { edge: e.id, t: +(i / n).toFixed(3), lat, x: +x.toFixed(1), z: +z.toFixed(1), poke: +poke.toFixed(2) }; }
+          if (poke > pe.maxPoke) pe.maxPoke = +poke.toFixed(2);
+          if (poke > 0.05) bump(R.pokeByEdge, e.id);
+          if (poke > 0.5) R.topPoke.push({ edge: e.id, x: +x.toFixed(1), z: +z.toFixed(1), poke: +poke.toFixed(2), layer: L, surf: SURF_NAME[hit.surface] });
+        }
+
+        // --- bad tag -------------------------------------------------------
+        const hw = g && g.hw ? Math.min(g.hw, (s.width || 12) * 0.5) : (s.width || 12) * 0.5;
+        if (Math.abs(u) < hw - 0.7) {
+          const sf = hit.surface;
+          const okTag = sf === e.surface || sf === SURFACE.RUMBLE || sf === SURFACE.WOOD ||
+            sf === SURFACE.METAL || sf === SURFACE.STONE ||
+            (e.surface === SURFACE.STONE && sf === SURFACE.ASPHALT);
+          if (!okTag) {
+            R.totals.badTags++; pe.bad++;
+            bump(R.badByLayer, L); bump(R.badByEdge, e.id);
+            bump(R.badByGot, SURF_NAME[sf] + '<-' + SURF_NAME[e.surface]);
+            bump(R.badByEdgeGot, e.id + ':' + SURF_NAME[sf]);
+            bump(R.badByLat, String(lat));
+            if (R.badSamples.length < 120) {
+              R.badSamples.push({ edge: e.id, t: +(i / n).toFixed(3), lat, x: +x.toFixed(1), z: +z.toFixed(1),
+                got: SURF_NAME[sf], want: SURF_NAME[e.surface], layer: L,
+                hitY: +hit.point.y.toFixed(2), deckY: +deckY.toFixed(2),
+                dY: +(hit.point.y - deckY).toFixed(2), poke: poke === null ? null : +poke.toFixed(2) });
+            }
+          }
+        }
+
+        // --- second difference ---------------------------------------------
+        if (prevY !== null && prev2Y !== null) {
+          const dd = hit.point.y - 2 * prevY + prev2Y;
+          const trans = (prev2L === prevL && prevL === L) ? 'same:' + L : prev2L + '>' + prevL + '>' + L;
+          if (dd > LIP_LIMIT) {
+            R.totals.lips++; pe.lips++;
+            if (dd > pe.maxLip) pe.maxLip = +dd.toFixed(3);
+            bump(R.lipByLayer, L); bump(R.lipByEdge, e.id); bump(R.lipByTransition, trans);
+            const mag = dd < 0.05 ? 'a_2.5-5cm' : dd < 0.10 ? 'b_5-10cm' : dd < 0.20 ? 'c_10-20cm'
+              : dd < 0.50 ? 'd_20-50cm' : dd < 1.0 ? 'e_50-100cm' : 'f_over1m';
+            bump(R.lipByMag, mag);
+            if (g && g.elevated) R.elevatedLips++; else R.groundLips++;
+            if (e.tunnel) R.tunnelLips++;
+            if (e.bridge) R.bridgeLips++;
+            R.topLips.push({ edge: e.id, t: +(i / n).toFixed(3), lat, x: +x.toFixed(1), z: +z.toFixed(1),
+              dd: +(dd * 100).toFixed(1), trans, poke: poke === null ? null : +poke.toFixed(2),
+              surf: SURF_NAME[hit.surface] });
+          } else if (dd < -DROP_LIMIT) {
+            R.totals.drops++; pe.drops++;
+            bump(R.dropByLayer, L); bump(R.dropByEdge, e.id);
+          }
+          // FIRST difference — what actually launches a car.
+          const d1 = hit.point.y - prevY;
+          if (d1 > 0.12) {
+            R.topSteps.push({ edge: e.id, t: +(i / n).toFixed(3), lat, x: +x.toFixed(1), z: +z.toFixed(1),
+              step: +(d1 * 100).toFixed(1), from: prevL, to: L, surf: SURF_NAME[hit.surface],
+              poke: poke === null ? null : +poke.toFixed(2) });
+          }
+        }
+        prev2Y = prevY; prevY = hit.point.y;
+        prev2L = prevL; prevL = L;
+      }
+    }
+  }
+
+  R.topLips.sort((a, b) => b.dd - a.dd); R.topLips = R.topLips.slice(0, 70);
+  R.topSteps.sort((a, b) => b.step - a.step);
+  R.stepCount = R.topSteps.length;
+  R.topSteps = R.topSteps.slice(0, 70);
+  R.topPoke.sort((a, b) => b.poke - a.poke); R.topPoke = R.topPoke.slice(0, 50);
+  R.pokeStats.mean = R.pokeStats.n ? +(R.pokeStats.sum / R.pokeStats.n).toFixed(3) : 0;
+  delete R.pokeStats.sum;
+
+  const rank = (o, k = 18) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, k);
+  R.lipByEdgeTop = rank(R.lipByEdge);
+  R.badByEdgeTop = rank(R.badByEdge);
+  R.badByEdgeGotTop = rank(R.badByEdgeGot, 24);
+  R.dropByEdgeTop = rank(R.dropByEdge);
+  R.lipByTransitionTop = rank(R.lipByTransition, 20);
+  R.pokeByEdgeTop = rank(R.pokeByEdge);
+
+  say('totals ' + JSON.stringify(R.totals));
+  say('lipByMag ' + JSON.stringify(R.lipByMag));
+  say('lipByLayer ' + JSON.stringify(R.lipByLayer));
+  say('badByLayer ' + JSON.stringify(R.badByLayer));
+  say('badByGot ' + JSON.stringify(R.badByGot));
+  say('poke ' + JSON.stringify(R.pokeStats));
+
+  const cv = document.getElementById('cv');
+  const g2 = cv.getContext('2d');
+  g2.fillStyle = HEX.inkDark; g2.fillRect(0, 0, cv.width, cv.height);
+  g2.fillStyle = HEX.popYellow; g2.font = '20px monospace';
+  g2.fillText('probe ' + LABEL + ' lips=' + R.totals.lips + ' bad=' + R.totals.badTags, 12, 40);
+  window.__TEST_RESULT__ = R;
+  await postCanvas(cv, 'seamprobe_' + LABEL);
+  await postReport(R);
+  window.__CAPTURE_DONE__ = true;
+  say('DONE');
+}
+
+run().catch(async (err) => {
+  say('FATAL ' + (err && err.stack || err));
+  await postReport({ name: 'seamprobe_' + LABEL, fatal: String(err && err.stack || err) });
+  window.__CAPTURE_DONE__ = true;
+});
+</script>
+</body>
+</html>

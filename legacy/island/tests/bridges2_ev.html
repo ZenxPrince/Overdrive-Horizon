@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>bridge auditor pass 2</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>html,body{margin:0;background:#1a1730;color:#fdf6e6;font:12px/1.45 ui-monospace,Menlo,monospace}#log{padding:12px;white-space:pre-wrap}</style>
+</head>
+<body>
+<canvas id="cv" width="600" height="200"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+import * as THREE from 'three';
+import { World, makeHit } from '../src/world/world.js';
+import { SURFACE } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'ev2';
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+const SURF_NAME = Object.fromEntries(Object.entries(SURFACE).map(([k, v]) => [v, k]));
+const hit = makeHit();
+const r2 = (v) => +(+v).toFixed(2);
+
+async function run() {
+  const gl = document.createElement('canvas');
+  let renderer = null;
+  try { renderer = new THREE.WebGLRenderer({ canvas: gl, powerPreference: 'low-power' }); } catch {}
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+  Settings.set('quality', 'medium');
+  const world = new World({ scene, renderer, camera, seed: 'sunset-runners', quality: 'medium' });
+  await world.build(() => {});
+  const net = world.network, roads = world.roads, hf = world.heightfield;
+  const rep = { name: 'bridges2_' + LABEL, pass: 0, fail: 0, failures: [], errors, out: {} };
+
+  const shootFrom = (x, z, fromY, dist) => {
+    if (world.raycastDown(x, fromY, z, dist, hit, 0.05)) {
+      return { y: r2(hit.point.y), s: SURF_NAME[hit.surface] || hit.surface,
+        o: (hit.object && hit.object.name) || 'hf' };
+    }
+    return null;
+  };
+
+  // ---- 1. what is the hump at each abutment node? ------------------------
+  const NODES = ['c_bs', 'c_be', 'c_hw', 't_b', 't_c', 't_f', 'f_d', 'r_a', 't_pier'];
+  const nodeOut = {};
+  for (const nid of NODES) {
+    const node = net.nodes.get(nid);
+    if (!node) continue;
+    const R = Math.max(node.radius, 6) + 10;
+    let worstReal = -1e9, worstRealAt = null, worstTerr = -1e9, worstTerrAt = null;
+    const grid = [];
+    for (let dx = -R; dx <= R; dx += 1.5) {
+      for (let dz = -R; dz <= R; dz += 1.5) {
+        const x = node.x + dx, z = node.z + dz;
+        const rr = Math.hypot(dx, dz);
+        if (rr > R) continue;
+        const t = hf.height(x, z);
+        const p = shootFrom(x, z, node.y + 12, 26);
+        const dReal = p ? p.y - node.y : null;
+        if (dReal !== null && dReal > worstReal) { worstReal = dReal; worstRealAt = { x: r2(x), z: r2(z), r: r2(rr), y: p.y, o: p.o, s: p.s }; }
+        if (t - node.y > worstTerr) { worstTerr = t - node.y; worstTerrAt = { x: r2(x), z: r2(z), r: r2(rr), t: r2(t) }; }
+      }
+    }
+    nodeOut[nid] = {
+      nodeY: r2(node.y), degree: node.degree, radius: r2(node.radius),
+      terrAtNode: r2(hf.height(node.x, node.z)),
+      maxSurfaceAboveNode_m: r2(worstReal), where: worstRealAt,
+      maxTerrainAboveNode_m: r2(worstTerr), whereT: worstTerrAt,
+    };
+  }
+  rep.out.nodes = nodeOut;
+
+  // ---- 2. named-object probe along each troublesome approach -------------
+  const traces = {};
+  const walkEdge = (eid, fromEnd, D, step) => {
+    const e = net.edgeById.get(eid);
+    const rows = [];
+    for (let d = 0; d <= D; d += step) {
+      const s = fromEnd === 'A' ? d : e.length - d;
+      const f = roads._frame(e, Math.max(0, Math.min(e.length, s)), {});
+      const ey = roads._surfaceY(e, f, 0);
+      const p = shootFrom(f.x, f.z, ey + 3, 9);
+      rows.push([r2(d), r2(ey), r2(hf.height(f.x, f.z)), p ? p.y : null, p ? p.o : 'MISS', p ? p.s : '']);
+    }
+    return rows;
+  };
+  traces['H04_into_c_bs'] = walkEdge('H04', 'B', 26, 1);
+  traces['H02_into_c_hw'] = walkEdge('H02', 'B', 26, 1);
+  traces['T03_into_t_b'] = walkEdge('T03', 'B', 22, 1);
+  traces['T10_into_t_f'] = walkEdge('T10', 'B', 22, 1);
+  traces['K06_from_t_b'] = walkEdge('K06', 'A', 30, 1);
+  traces['K08_from_t_f'] = walkEdge('K08', 'A', 30, 1);
+  traces['R01_from_f_d'] = walkEdge('R01', 'A', 30, 1);
+  traces['H05_from_c_be'] = walkEdge('H05', 'B', 30, 1);
+  rep.out.traces = traces;
+
+  // ---- 3. full deck/terrain/water profiles -------------------------------
+  const profs = {};
+  for (const id of ['H05', 'B01', 'R01', 'K06', 'K08']) {
+    const e = net.edgeById.get(id);
+    const rows = [];
+    for (let s = 0; s <= e.length + 1e-6; s += 5) {
+      const f = roads._frame(e, Math.min(s, e.length), {});
+      const dy = roads._surfaceY(e, f, 0);
+      const t = hf.height(f.x, f.z);
+      const w = world.waterHeightAt ? world.waterHeightAt(f.x, f.z) : 0;
+      rows.push([r2(s), r2(dy), r2(t), r2(dy - t), r2(w), r2(f.grade)]);
+    }
+    profs[id] = rows;
+  }
+  rep.out.profiles = profs;
+
+  // ---- 4. piers: where do they land? -------------------------------------
+  const piers = {};
+  for (const id of ['H05', 'B01', 'R01', 'K06', 'K08']) {
+    const e = net.edgeById.get(id);
+    const g = e.geo;
+    const timber = e.kind === 'boardwalk', roof = e.kind === 'rooftop';
+    const dT = timber ? 0.45 : (roof ? 0.6 : 1.15);
+    const spacing = timber ? 7 : (roof ? 13 : 46);
+    const rows = [];
+    const near = {};
+    for (let s = spacing * 0.5; s < e.length - spacing * 0.35; s += spacing) {
+      const f = roads._frame(e, s, {});
+      const top = roads._surfaceY(e, f, 0) - dT;
+      const ground = hf.height(f.x, f.z);
+      const h = top - ground;
+      const offs = (timber || roof) ? [-g.hw + 0.5, g.hw - 0.5] : [0];
+      const info = [];
+      for (const uo of offs) {
+        const x = f.x + f.rx * uo, z = f.z + f.rz * uo;
+        const n = net.nearest(x, z, near);
+        info.push({ x: r2(x), z: r2(z), ground: r2(hf.height(x, z)),
+          onRoad: n && Math.abs(n.lateral) < (n.width * 0.5) ? n.edgeId : null,
+          lat: n ? r2(n.lateral) : null, nearEdge: n ? n.edgeId : null });
+      }
+      rows.push({ s: r2(s), h: r2(h), placed: h >= 1.2, ground: r2(ground), cols: info });
+    }
+    piers[id] = rows;
+  }
+  rep.out.piers = piers;
+
+  // ---- 5. K06 plan proximity to the streets it flies over ----------------
+  const k06 = net.edgeById.get('K06');
+  const prox = {};
+  for (const oid of ['T03', 'T04', 'T21', 'K13', 'T17', 'T05', 'T16', 'K01']) {
+    const o = net.edgeById.get(oid);
+    if (!o) continue;
+    let best = 1e9, rec = null;
+    for (let i = 2; i < k06.n - 2; i++) {
+      for (let j = 2; j < o.n - 2; j++) {
+        const d = Math.hypot(k06.px[i] - o.px[j], k06.pz[i] - o.pz[j]);
+        if (d < best) { best = d; rec = { d: r2(d), sK06: r2(i * k06.ds), sOther: r2(j * o.ds), clearance: r2(k06.py[i] - o.py[j]) }; }
+      }
+    }
+    prox[oid] = rec;
+  }
+  rep.out.K06_proximity = prox;
+
+  // ---- 6. K08 end + rail colliders ---------------------------------------
+  const k08 = net.edgeById.get('K08');
+  const f8 = roads._frame(k08, k08.length, {});
+  const beyond = [];
+  for (let d = -4; d <= 20; d += 2) {
+    const x = f8.x + f8.tx * d, z = f8.z + f8.tz * d;
+    const p = shootFrom(x, z, k08.py[k08.n - 1] + 4, 14);
+    beyond.push([d, r2(hf.height(x, z)), p ? p.y : null, p ? p.o : 'MISS', p ? p.s : '']);
+  }
+  rep.out.K08_end = { deckEndY: r2(k08.py[k08.n - 1]), rows: beyond };
+  // sideways: can you drive off the side of the pier?
+  const sides = [];
+  for (let s = 10; s < k08.length; s += 10) {
+    const f = roads._frame(k08, s, {});
+    for (const sgn of [-1, 1]) {
+      const u = sgn * (k08.geo.shelf + 0.9);
+      const x = f.x + f.rx * u, z = f.z + f.rz * u;
+      const dy = roads._surfaceY(k08, f, 0);
+      const p = shootFrom(x, z, dy + 1.4, 6);
+      sides.push([r2(s), sgn, r2(dy), p ? p.y : null, p ? p.o : 'MISS']);
+    }
+  }
+  rep.out.K08_sides = sides;
+
+  // ---- 7. deck-edge fall-off for every bridge (drive off the side?) ------
+  const edges = {};
+  for (const id of ['H05', 'B01', 'R01', 'K06', 'K08']) {
+    const e = net.edgeById.get(id);
+    let worst = 0, at = null, blocked = 0, open = 0;
+    for (let s = 2; s < e.length - 2; s += 4) {
+      const f = roads._frame(e, s, {});
+      const dy = roads._surfaceY(e, f, 0);
+      for (const sgn of [-1, 1]) {
+        const u = sgn * (e.geo.shelf + 1.2);
+        const x = f.x + f.rx * u, z = f.z + f.rz * u;
+        const p = shootFrom(x, z, dy + 1.6, 4);
+        if (p && p.y > dy - 0.4) blocked++; else { open++; const drop = dy - hf.height(x, z); if (drop > worst) { worst = drop; at = { s: r2(s), sgn, drop: r2(drop) }; } }
+      }
+    }
+    edges[id] = { parapetBlockedProbes: blocked, openProbes: open, worstOpenDrop_m: r2(worst), at };
+  }
+  rep.out.deckEdges = edges;
+
+  window.__TEST_RESULT__ = rep;
+  const cv = document.getElementById('cv');
+  const g2 = cv.getContext('2d');
+  g2.fillStyle = '#1a1730'; g2.fillRect(0, 0, 600, 200);
+  g2.fillStyle = '#fdf6e6'; g2.font = '16px ui-monospace,monospace';
+  g2.fillText('bridge audit pass2 ' + LABEL, 16, 40);
+  await postCanvas(cv, `bridges2_report_${LABEL}`);
+  await postReport(rep);
+  window.__CAPTURE_DONE__ = true;
+  say('DONE');
+}
+run().catch((err) => {
+  say('FATAL ' + (err && err.stack || err));
+  window.__TEST_RESULT__ = { name: 'bridges2_' + LABEL, pass: 0, fail: 1, failures: ['threw ' + err], errors: [String(err)] };
+  postReport(window.__TEST_RESULT__).then(() => { window.__CAPTURE_DONE__ = true; });
+});
+</script>
+</body>
+</html>

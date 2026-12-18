@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>town — seaside old town</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Preview bench for src/world/town.js.
+ *
+ * Everything outside town.js — the terrain mesh, the sea, the sky dome and the
+ * scaffolding trees — exists purely so the town has a world to sit in. Those
+ * systems (terrain.js, water.js, sky.js, foliage.js) are owned by other agents
+ * and are not imported here; this page must keep working whether or not they
+ * have landed.
+ *
+ * Shots:
+ *   street     driver's eye down the main shopping street
+ *   waterfront the harbour: cranes, containers, boats, the lighthouse beyond
+ *   market     inside the drive-through arcade, light falling through the vault
+ *   shrine     the torii and the stone steps
+ *   rooftops   low aerial over the roofscape — tanks, aerials, laundry
+ *   skyline    the town from the sea at golden hour, judging silhouette rhythm
+ */
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { COL, HEX, SURFACE, TIME_OF_DAY } from '../src/art/palette.js';
+import { makeRng, fbm2, clamp01, lerp, smoothstep } from '../src/core/rng.js';
+import { Heightfield } from '../src/world/heightfield.js';
+import { TriGrid, ColliderSet } from '../src/core/trimesh.js';
+import { Tex } from '../src/core/assets.js';
+import {
+  createToonMaterial, createWaterToonMaterial, createFoliageToonMaterial,
+  updateToonUniforms, attachOutline,
+} from '../src/art/toon.js';
+import { TownSystem } from '../src/world/town.js';
+
+const PRESET = TIME_OF_DAY.goldenAfternoon;
+const lin = (h) => new THREE.Color(h).convertSRGBToLinear();
+
+let town = null;
+
+/** Apply a framing published by the town system, with a safe fallback. */
+function useTownCamera(ctx, name, fallback) {
+  const c = (town && town.cameras && town.cameras[name]) || fallback;
+  if (!c) return;
+  ctx.camera.position.set(c.pos[0], c.pos[1], c.pos[2]);
+  ctx.camera.lookAt(c.target[0], c.target[1], c.target[2]);
+  ctx.controls.target.set(c.target[0], c.target[1], c.target[2]);
+  ctx.camera.fov = c.fov || 55;
+  ctx.camera.updateProjectionMatrix();
+  // Keep the shadow cascade wrapped around whatever we are looking at.
+  if (ctx.sun) {
+    const t = ctx.sun.target;
+    t.position.set(c.target[0], c.target[1], c.target[2]);
+    t.updateMatrixWorld();
+    const d = PRESET.sunDirection;
+    ctx.sun.position.set(
+      c.target[0] + d.x * 320, c.target[1] + d.y * 320, c.target[2] + d.z * 320);
+    ctx.sun.updateMatrixWorld();
+  }
+}
+
+const shot = (name, fallback) => ({
+  pos: fallback.pos, target: fallback.target, fov: fallback.fov,
+  setup: (ctx) => useTownCamera(ctx, name, fallback),
+});
+
+previewPage({
+  title: 'Town',
+  prefix: 'town_',
+  defaultLights: false,
+  background: HEX.skyHaze,
+  far: 6000,
+  cameraPos: [-500, 120, 200],
+  cameraTarget: [-620, 10, -40],
+  shots: {
+    street: shot('street', { pos: [-700, 8, 40], target: [-700, 6, -120], fov: 62 }),
+    waterfront: shot('waterfront', { pos: [-880, 16, 60], target: [-770, 12, -160], fov: 52 }),
+    market: shot('market', { pos: [-620, 6, -40], target: [-720, 8, -40], fov: 66 }),
+    shrine: shot('shrine', { pos: [-480, 20, -100], target: [-420, 20, -150], fov: 48 }),
+    rooftops: shot('rooftops', { pos: [-740, 60, 60], target: [-640, 12, -80], fov: 44 }),
+    skyline: shot('skyline', { pos: [-1120, 62, 260], target: [-620, 24, -100], fov: 40 }),
+    probe: {
+      pos: [-700, 40, 40], target: [-700, 0, 40], fov: 60,
+      setup: (ctx) => {
+        const c = town && town.cameras && town.cameras.street;
+        if (!c) return;
+        ctx.camera.position.set(c.pos[0] + 4, c.pos[1] + 26, c.pos[2] + 12);
+        ctx.camera.lookAt(c.pos[0] + 4, c.pos[1], c.pos[2] + 12);
+        ctx.controls.target.set(c.pos[0] + 4, c.pos[1], c.pos[2] + 12);
+        ctx.camera.fov = 60;
+        ctx.camera.updateProjectionMatrix();
+      },
+    },
+  },
+
+  async init(ctx) {
+    const { scene, renderer, camera } = ctx;
+    scene.background = lin(HEX.skyHaze);
+
+    // ---- lighting ---------------------------------------------------------
+    const d = PRESET.sunDirection;
+    const sun = new THREE.DirectionalLight(PRESET.sunColor.clone(), PRESET.sunIntensity);
+    sun.position.set(-560 + d.x * 320, d.y * 320, -60 + d.z * 320);
+    sun.target.position.set(-560, 6, -60);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(4096, 4096);
+    sun.shadow.camera.near = 20;
+    sun.shadow.camera.far = 760;
+    sun.shadow.camera.left = -230;
+    sun.shadow.camera.right = 230;
+    sun.shadow.camera.top = 230;
+    sun.shadow.camera.bottom = -230;
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = 0.06;
+    scene.add(sun);
+    scene.add(sun.target);
+    ctx.sun = sun;
+    const hemi = new THREE.HemisphereLight(
+      PRESET.ambientSky.clone(), PRESET.ambientGround.clone(), PRESET.ambientIntensity);
+    scene.add(hemi);
+
+    // ---- sky dome (scaffolding: sky.js owns the real one) -----------------
+    {
+      const g = new THREE.SphereGeometry(3400, 32, 20);
+      const pos = g.attributes.position;
+      const col = new Float32Array(pos.count * 3);
+      const c = new THREE.Color();
+      for (let i = 0; i < pos.count; i++) {
+        const t = clamp01(pos.getY(i) / 3400 * 1.4 + 0.06);
+        if (t < 0.34) c.copy(PRESET.skyHorizon).lerp(PRESET.skyMid, t / 0.34);
+        else c.copy(PRESET.skyMid).lerp(PRESET.skyTop, (t - 0.34) / 0.66);
+        col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+      }
+      g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      const m = new THREE.MeshBasicMaterial({
+        vertexColors: true, side: THREE.BackSide, fog: false, depthWrite: false,
+      });
+      const dome = new THREE.Mesh(g, m);
+      dome.renderOrder = -10;
+      scene.add(dome);
+    }
+
+    // ---- the island -------------------------------------------------------
+    const hf = new Heightfield({ seed: 'sunset-runners', size: 1800, resolution: 513 });
+    const tri = new TriGrid(8);
+    const colliders = new ColliderSet();
+
+    // ---- town (the thing under test) --------------------------------------
+    town = new TownSystem({
+      scene,
+      collision: { tri, colliders },
+      heightfield: hf,
+      network: null,
+      rng: makeRng('sunset-runners').fork('town'),
+      quality: 'high',
+      camera,
+    });
+    tri.build();
+    window.__TOWN__ = town;
+
+    // ---- terrain mesh (scaffolding) ---------------------------------------
+    // Built AFTER the town so it picks up the town's carved pads and lanes.
+    buildTerrain(scene, hf);
+    buildSea(scene);
+    buildTrees(scene, hf, town);
+
+    const counts = {
+      buildings: town.plots ? town.plots.length : 0,
+      landmarks: Object.keys(town.landmarks).length,
+      triangles: tri.triangleCount,
+    };
+    console.log('[town] built', JSON.stringify(counts));
+  },
+
+  update(dt, ctx) {
+    updateToonUniforms(PRESET, ctx.elapsed, ctx.camera);
+    if (town) town.update(dt, null);
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Scaffolding
+// ---------------------------------------------------------------------------
+
+function buildTerrain(scene, hf) {
+  const x0 = -1080, x1 = -100, z0 = -600, z1 = 520;
+  const step = 4.4;
+  const nx = Math.round((x1 - x0) / step) + 1;
+  const nz = Math.round((z1 - z0) / step) + 1;
+  const pos = new Float32Array(nx * nz * 3);
+  const col = new Float32Array(nx * nz * 3);
+  const uv = new Float32Array(nx * nz * 2);
+  const c = new THREE.Color();
+  const grassLit = lin(HEX.grassLit), grassMid = lin(HEX.grassMid);
+  const grassDeep = lin(HEX.grassDeep), grassDry = lin(HEX.grassDry);
+  const sand = lin(HEX.sand), rock = lin(HEX.rock), earth = lin(HEX.earth);
+
+  for (let k = 0; k < nz; k++) {
+    for (let i = 0; i < nx; i++) {
+      const x = x0 + i * step, z = z0 + k * step;
+      const y = hf.height(x, z);
+      const s = hf.slope(x, z);
+      const surf = hf.surfaceAt(x, z);
+      const o = (k * nx + i);
+      pos[o * 3] = x; pos[o * 3 + 1] = y; pos[o * 3 + 2] = z;
+      uv[o * 2] = x / 6; uv[o * 2 + 1] = z / 6;
+      const band = fbm2(x * 0.013, z * 0.013, 3);
+      if (surf === SURFACE.SAND || y < 1.6) c.copy(sand);
+      else if (surf === SURFACE.STONE || s > 0.55) c.copy(rock).lerp(earth, band * 0.5);
+      else {
+        c.copy(grassMid).lerp(grassLit, clamp01(band * 1.5 - 0.15));
+        c.lerp(grassDeep, clamp01(s * 1.7));
+        c.lerp(grassDry, clamp01((y - 40) / 120) * 0.45);
+      }
+      // Contour banding, so the hillsides read as painted steps not a gradient.
+      const bandY = Math.abs(((y * 0.16) % 1) - 0.5);
+      c.multiplyScalar(0.94 + bandY * 0.13);
+      col[o * 3] = c.r; col[o * 3 + 1] = c.g; col[o * 3 + 2] = c.b;
+    }
+  }
+  const idx = new Uint32Array((nx - 1) * (nz - 1) * 6);
+  let p = 0;
+  for (let k = 0; k < nz - 1; k++) {
+    for (let i = 0; i < nx - 1; i++) {
+      const a = k * nx + i, b = a + 1, cc = a + nx, dd = cc + 1;
+      idx[p++] = a; idx[p++] = cc; idx[p++] = b;
+      idx[p++] = b; idx[p++] = cc; idx[p++] = dd;
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  g.computeVertexNormals();
+  const mat = createToonMaterial({
+    color: new THREE.Color(1, 1, 1), map: Tex.get('grassPainted'), vertexColors: true,
+    steps: 3, roughness: 0.98, rimStrength: 0.35, shadeSat: 1.45,
+  });
+  const mesh = new THREE.Mesh(g, mat);
+  mesh.receiveShadow = true;
+  mesh.castShadow = false;
+  mesh.name = 'scaffold.terrain';
+  scene.add(mesh);
+}
+
+function buildSea(scene) {
+  const g = new THREE.PlaneGeometry(5000, 5000, 1, 1);
+  g.rotateX(-Math.PI / 2);
+  const mat = createWaterToonMaterial({
+    color: lin(HEX.waterDeep),
+    waterShallow: lin(HEX.waterShallow),
+    waterMid: lin(HEX.waterMid),
+    waterDeep: lin('#134a72'),
+    waterScale: 0.11, waterSpeed: 0.4, waterChop: 0.24,
+    specular: 1.1, rimStrength: 0.15, steps: 3,
+  });
+  const m = new THREE.Mesh(g, mat);
+  m.position.set(-1400, -0.05, 0);
+  m.name = 'scaffold.sea';
+  scene.add(m);
+}
+
+/** Blobby cel-shaded trees so the hillsides are not bald while foliage.js lands. */
+function buildTrees(scene, hf, townSys) {
+  const R = makeRng('scaffold-trees');
+  const trunkGeo = new THREE.CylinderGeometry(0.16, 0.3, 3.4, 7);
+  trunkGeo.translate(0, 1.7, 0);
+  const canopy = [];
+  for (let i = 0; i < 4; i++) {
+    const s = new THREE.SphereGeometry(1, 14, 10);
+    s.scale(1.9 - i * 0.24, 1.5 - i * 0.2, 1.9 - i * 0.24);
+    s.translate((i % 2 ? 1 : -1) * (0.5 + i * 0.35), 4.1 + i * 0.85,
+      (i > 1 ? 1 : -1) * (0.4 + i * 0.28));
+    canopy.push(s);
+  }
+  // The trunk and the three canopy blobs stay separate instanced meshes that
+  // share one transform list — cheaper than merging and good enough for a bench.
+  const spots = [];
+  const excl = [];
+  if (townSys && townSys.plots) {
+    for (const p of townSys.plots) excl.push([p.cx, p.cz, Math.max(p.w, p.d) * 0.9 + 9]);
+  }
+  const camClears = [];
+  if (townSys && townSys.cameras) {
+    for (const k of Object.keys(townSys.cameras)) {
+      const c = townSys.cameras[k];
+      camClears.push([c.pos[0], c.pos[2], 34]);
+    }
+  }
+  for (let i = 0; i < 4200 && spots.length < 1100; i++) {
+    const x = R.range(-1060, -140), z = R.range(-580, 500);
+    const y = hf.height(x, z);
+    if (y < 3.5 || y > 150) continue;
+    if (hf.slope(x, z) > 0.55) continue;
+    let inCam = false;
+    for (const [cx, cz, cr] of camClears) {
+      if ((x - cx) * (x - cx) + (z - cz) * (z - cz) < cr * cr) { inCam = true; break; }
+    }
+    if (inCam) continue;
+    let blocked = false;
+    for (const [ex, ez, er] of excl) {
+      if ((x - ex) * (x - ex) + (z - ez) * (z - ez) < er * er) { blocked = true; break; }
+    }
+    if (blocked) continue;
+    // Keep the streets clear.
+    if (townSys && townSys.streets) {
+      for (const s of townSys.streets) {
+        for (const pt of s.line) {
+          if (Math.abs(pt.x - x) < 12 && Math.abs(pt.z - z) < 12) { blocked = true; break; }
+        }
+        if (blocked) break;
+      }
+    }
+    if (blocked) continue;
+    spots.push([x, y, z, R.range(0.55, 1.15), R.range(0, Math.PI * 2)]);
+  }
+
+  const mats = [
+    createToonMaterial({ color: lin(HEX.trunk), steps: 3, roughness: 0.95 }),
+    createFoliageToonMaterial({
+      color: new THREE.Color(1, 1, 1), steps: 3, wind: 0.5, windScale: 0.7,
+      rimStrength: 0.4, rimColor: '#c8e08a', shadeDark: 0.5, side: THREE.FrontSide,
+    }),
+  ];
+  const parts = [{ geo: trunkGeo, mat: mats[0] }];
+  for (const cGeo of canopy) parts.push({ geo: cGeo, mat: mats[1] });
+
+  const m4 = new THREE.Matrix4();
+  const q = new THREE.Quaternion();
+  const v = new THREE.Vector3();
+  const sv = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0);
+  const tint = new THREE.Color();
+  for (const part of parts) {
+    const im = new THREE.InstancedMesh(part.geo, part.mat, spots.length);
+    im.castShadow = true;
+    im.receiveShadow = true;
+    im.name = 'scaffold.trees';
+    for (let i = 0; i < spots.length; i++) {
+      const [x, y, z, s, rot] = spots[i];
+      v.set(x, y, z); q.setFromAxisAngle(up, rot); sv.set(s, s * R.range(0.85, 1.25), s);
+      im.setMatrixAt(i, m4.compose(v, q, sv));
+      const k = R.next();
+      tint.copy(lin(HEX.leafMid))
+        .lerp(lin(k > 0.55 ? HEX.leafDeep : HEX.leafLit), Math.abs(k - 0.5) * 1.5);
+      im.setColorAt(i, part.mat === mats[0] ? lin(HEX.trunk) : tint);
+    }
+    im.instanceMatrix.needsUpdate = true;
+    if (im.instanceColor) im.instanceColor.needsUpdate = true;
+    scene.add(im);
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>H01 stage-by-stage heightfield diff (agent h01)</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>html,body{margin:0;background:#1a1730;color:#fdf6e6;font:12px/1.4 ui-monospace,Menlo,monospace}#log{padding:10px;white-space:pre-wrap}</style>
+</head>
+<body>
+<canvas id="cv" width="600" height="160"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+/**
+ * READ-ONLY. Builds heightfield -> roads -> terrain -> town one stage at a
+ * time and re-runs roads._scanSeams() plus an H01 transect after each, to see
+ * exactly which stage puts the ground back through the carriageway.
+ */
+import * as THREE from 'three';
+import { TriGrid, ColliderSet } from '../src/core/trimesh.js';
+import { Heightfield } from '../src/world/heightfield.js';
+import { RoadNetwork, ROAD_GRAPH } from '../src/world/roadgraph.js';
+import { RoadSystem } from '../src/world/roads.js';
+import { TerrainSystem } from '../src/world/terrain.js';
+import { TownSystem } from '../src/world/town.js';
+import { HEX } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+import { makeRng } from '../src/core/rng.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'h01';
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+const r2 = (v) => (v === null || v === undefined || !isFinite(v)) ? v : +(+v).toFixed(2);
+const r3 = (v) => (v === null || v === undefined || !isFinite(v)) ? v : +(+v).toFixed(3);
+
+const R = { name: 'h01stage_' + LABEL, stages: [], errors };
+const FR = {};
+
+function snapshot(tag, roads, hf, net) {
+  const scan = roads._scanSeams(0.25);
+  const st = {
+    tag,
+    maxEdgeGap: r3(scan.maxEdgeGap), worstGap: scan.worstGap,
+    maxLong: r3(scan.maxLong), maxLat: r3(scan.maxLat), maxJunction: r3(scan.maxJunction),
+    h01: [], perEdgeGap: [],
+  };
+  // H01 centreline + both shelf edges, every 5 m
+  const be = net.edgeById.get('H01');
+  const g = be.geo;
+  for (let s = be.trimA; s <= be.length - be.trimB; s += 5) {
+    roads._frame(be, s, FR);
+    st.h01.push({
+      s: r2(s),
+      deck: r2(roads._surfaceY(be, FR, 0)),
+      terrC: r2(hf.height(FR.x, FR.z)),
+      gapC: r2(hf.height(FR.x, FR.z) - roads._surfaceY(be, FR, 0)),
+      gapL: r2(hf.height(FR.x - FR.rx * g.shelf, FR.z - FR.rz * g.shelf) - roads._shelfY(be, FR, -1)),
+      gapR: r2(hf.height(FR.x + FR.rx * g.shelf, FR.z + FR.rz * g.shelf) - roads._shelfY(be, FR, 1)),
+    });
+  }
+  // per-edge worst centreline burial
+  for (const e of net.edges) {
+    if (e.geo.elevated) continue;
+    let worst = 0, at = null;
+    for (let s = e.trimA; s <= e.length - e.trimB; s += 1) {
+      roads._frame(e, s, FR);
+      const d = hf.height(FR.x, FR.z) - roads._surfaceY(e, FR, 0);
+      if (d > worst) { worst = d; at = { s: r2(s), x: r2(FR.x), z: r2(FR.z) }; }
+    }
+    if (worst > 0.05) st.perEdgeGap.push([e.id, e.name, r2(worst), at]);
+  }
+  st.perEdgeGap.sort((a, b) => b[2] - a[2]);
+  st.perEdgeGap = st.perEdgeGap.slice(0, 15);
+  R.stages.push(st);
+  say(tag + '  maxEdgeGap=' + st.maxEdgeGap + '  worst=' + JSON.stringify(st.worstGap) +
+    '  buried=' + JSON.stringify(st.perEdgeGap.slice(0, 4)));
+  return st;
+}
+
+async function run() {
+  Settings.set('quality', 'medium');
+  const scene = new THREE.Scene();
+  const tri = new TriGrid(8);
+  const colliders = new ColliderSet();
+  const rng = makeRng('sunset-runners');
+
+  say('heightfield…');
+  const hf = new Heightfield({ seed: 'sunset-runners', size: 1800, resolution: 513 });
+  say('roadgraph…');
+  const net = new RoadNetwork(ROAD_GRAPH, hf);
+  say('roads…');
+  const roads = new RoadSystem({
+    network: net, heightfield: hf, scene,
+    collision: { tri, colliders }, quality: 'medium',
+  });
+  R.constructorScan = {
+    maxEdgeGap: r3(roads.stats.seam.maxEdgeGap), worstGap: roads.stats.seam.worstGap,
+    settlePasses: roads.stats.settlePasses, residual: roads.stats.residual,
+    widenedEdges: roads.stats.widenedEdges || 0,
+  };
+  say('constructorScan ' + JSON.stringify(R.constructorScan));
+
+  hf.finalize();
+  snapshot('A_roads_only', roads, hf, net);
+
+  say('terrain…');
+  // eslint-disable-next-line no-unused-vars
+  const terrain = new TerrainSystem({
+    heightfield: hf, scene, quality: 'medium', camera: null,
+    collision: { tri, colliders }, network: net,
+  });
+  snapshot('B_after_terrain', roads, hf, net);
+
+  say('town…');
+  // eslint-disable-next-line no-unused-vars
+  const town = new TownSystem({
+    scene, collision: { tri, colliders }, heightfield: hf,
+    network: net, rng: rng.fork('town'), quality: 'medium',
+  });
+  snapshot('C_after_town', roads, hf, net);
+
+  const cv = document.getElementById('cv');
+  const g2 = cv.getContext('2d');
+  g2.fillStyle = HEX.inkDark; g2.fillRect(0, 0, cv.width, cv.height);
+  g2.fillStyle = HEX.popYellow; g2.font = '17px monospace';
+  g2.fillText('stage ' + LABEL, 12, 34);
+  R.stages.forEach((s, i) => g2.fillText(s.tag + ' gap=' + s.maxEdgeGap, 12, 62 + i * 26));
+  window.__TEST_RESULT__ = R;
+  await postCanvas(cv, 'h01stage_' + LABEL);
+  await postReport(R);
+  window.__CAPTURE_DONE__ = true;
+  say('DONE');
+}
+
+run().catch(async (err) => {
+  say('FATAL ' + (err && err.stack || err));
+  await postReport({ name: 'h01stage_' + LABEL, fatal: String(err && err.stack || err), errors });
+  window.__CAPTURE_DONE__ = true;
+});
+</script>
+</body>
+</html>

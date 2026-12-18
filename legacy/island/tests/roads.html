@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>roads — network + mesh test bench</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Test bench for src/world/roadgraph.js + src/world/roads.js.
+ *
+ * terrain.js, town.js, water.js and sky.js belong to other agents, so this page
+ * stands in the minimum honest versions of each: the ground is sampled straight
+ * off the same finalised heightfield the roads carved, the sea is a plane, and
+ * the sky is a painted gradient dome. Everything the ROAD system claims has to
+ * survive being looked at against those.
+ *
+ * Shots:
+ *   highway     the coast highway with the sea beyond
+ *   town        a town street: kerbs, pavement, paint
+ *   junction    straight down a 4-way, to judge the fan and the crossings
+ *   switchback  the volcano hairpins from above, to judge the banking
+ *   tunnel      inside the ridge bore
+ *   seams       grazing close-up of a road/terrain boundary and a junction
+ *   map         the whole island, to judge the network as a network
+ *   overview    the island in the round
+ *
+ * It also POSTs a diagnostics report (routes resolved, grades, the seam scan)
+ * to captures/roaddiag<label>.report.json.
+ */
+
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { postReport } from '../src/dev/capture.js';
+import { HEX, SURFACE, TIME_OF_DAY } from '../src/art/palette.js';
+import { Heightfield } from '../src/world/heightfield.js';
+import { TriGrid, ColliderSet } from '../src/core/trimesh.js';
+import { RoadNetwork, ROAD_GRAPH } from '../src/world/roadgraph.js';
+import { RoadSystem } from '../src/world/roads.js';
+import { createToonMaterial, createWaterToonMaterial, updateToonUniforms, TOON_GLOBALS }
+  from '../src/art/toon.js';
+import { Tex } from '../src/core/assets.js';
+import { clamp01, lerp, makeRng } from '../src/core/rng.js';
+
+const PRESET = TIME_OF_DAY.goldenAfternoon;
+// The shipped preset hazes for a 900 m draw distance; these framings are much
+// tighter, and at full density a 400 m shot turns into cream soup.
+const HAZE = 0.00042;
+const LIN = (h) => new THREE.Color(h).convertSRGBToLinear();
+
+// --- ground stand-in --------------------------------------------------------
+
+const SURF_TINT = {
+  [SURFACE.GRASS]: LIN(HEX.grassMid),
+  [SURFACE.DIRT]: LIN(HEX.earth),
+  [SURFACE.SAND]: LIN(HEX.sand),
+  [SURFACE.STONE]: LIN(HEX.rock),
+  [SURFACE.ASPHALT]: LIN(HEX.asphalt),
+  [SURFACE.WATER]: LIN(HEX.waterMid),
+};
+const GRASS_LIT = LIN(HEX.grassLit);
+const _n = new THREE.Vector3();
+const _tc = new THREE.Color();
+
+/** Fill a plane's vertices from the heightfield. Reused, never reallocated. */
+function fillPatch(geo, hf, cx, cz, size) {
+  const pos = geo.attributes.position;
+  const col = geo.attributes.color;
+  const sun = PRESET.sunDirection;
+  const seg = Math.round(Math.sqrt(pos.count)) - 1;
+  for (let i = 0; i < pos.count; i++) {
+    const gx = i % (seg + 1), gz = (i / (seg + 1)) | 0;
+    const x = cx + (gx / seg - 0.5) * size;
+    const z = cz + (gz / seg - 0.5) * size;
+    pos.setXYZ(i, x, hf.height(x, z), z);
+    const s = hf.surfaceAt(x, z);
+    _tc.copy(SURF_TINT[s] || SURF_TINT[SURFACE.GRASS]);
+    hf.normal(x, z, _n);
+    const ndl = clamp01(_n.dot(sun));
+    // Blend rather than switch, and let the slope pull toward rock, so the
+    // stand-in ground does not read as a jigsaw of flat colour regions.
+    const slope = clamp01((1 - _n.y) * 3.2);
+    _tc.lerp(SURF_TINT[SURFACE.STONE], slope * 0.55);
+    _tc.lerp(GRASS_LIT, ndl * 0.42 * (1 - slope));
+    const k = 0.80 + 0.34 * ndl;
+    col.setXYZ(i, _tc.r * k, _tc.g * k, _tc.b * k);
+  }
+  pos.needsUpdate = true;
+  col.needsUpdate = true;
+  geo.computeVertexNormals();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+function makePatch(seg) {
+  const g = new THREE.PlaneGeometry(1, 1, seg, seg);
+  g.rotateX(-Math.PI / 2);
+  g.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(g.attributes.position.count * 3), 3));
+  return g;
+}
+
+/** Painted gradient dome + a soft sun. Sky belongs to another agent. */
+function makeSky(scene) {
+  const geo = new THREE.SphereGeometry(3600, 40, 26);
+  const pos = geo.attributes.position;
+  const col = new Float32Array(pos.count * 3);
+  const zen = LIN(HEX.skyZenith), mid = LIN(HEX.skyMid);
+  const hor = LIN(HEX.skyHorizon), haze = LIN(HEX.skyHaze);
+  const c = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const t = clamp01(pos.getY(i) / 3600 * 0.5 + 0.5);
+    if (t > 0.62) c.copy(mid).lerp(zen, (t - 0.62) / 0.38);
+    else if (t > 0.505) c.copy(hor).lerp(mid, (t - 0.505) / 0.115);
+    else c.copy(haze).lerp(hor, clamp01((t - 0.44) / 0.065));
+    col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+  }
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  const dome = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+    vertexColors: true, side: THREE.BackSide, fog: false, depthWrite: false,
+  }));
+  dome.renderOrder = -10;
+  scene.add(dome);
+
+  // Sun glow, drawn on a canvas because there are no external assets anywhere.
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 256;
+  const ctx2 = cv.getContext('2d');
+  const grad = ctx2.createRadialGradient(128, 128, 4, 128, 128, 126);
+  grad.addColorStop(0, 'rgba(255,246,216,1)');
+  grad.addColorStop(0.12, 'rgba(255,231,175,0.85)');
+  grad.addColorStop(0.4, 'rgba(255,196,132,0.28)');
+  grad.addColorStop(1, 'rgba(255,170,120,0)');
+  ctx2.fillStyle = grad;
+  ctx2.fillRect(0, 0, 256, 256);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const sun = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: tex, transparent: true, depthWrite: false, depthTest: false,
+    blending: THREE.AdditiveBlending, fog: false,
+  }));
+  sun.scale.setScalar(900);
+  sun.position.copy(PRESET.sunDirection).multiplyScalar(3000);
+  sun.renderOrder = -9;
+  scene.add(sun);
+  return dome;
+}
+
+/**
+ * Extruded building plots set back from the pavement, so the town shots have
+ * walls to measure the street against. Deliberately crude — town.js owns the
+ * real thing — but placed off the road graph, so the setback, the corner
+ * chamfers and the way the plots follow a bend are all honest.
+ */
+function makeTownFootprints(scene, net, hf) {
+  const rng = makeRng('road-test-town');
+  const root = new THREE.Group();
+  root.name = 'town-footprints';
+  const wall = new Mesh2();
+  const roof = new Mesh2();
+  const WALLS = ['#f2e3c4', '#e0bd85', '#eec3b4', '#c8e0cf', '#f4ead6'];
+  const ROOFS = ['#c9603f', '#a3452f', '#4a7fa8', '#5f8f6a'];
+  const _p = new THREE.Vector3();
+
+  for (const e of net.edges) {
+    if (e.kind !== 'street' && e.kind !== 'alley') continue;
+    if (!e.geo) continue;
+    const setback = e.geo.shelf + 1.6;
+    for (const sgn of [-1, 1]) {
+      let s = 4 + rng.range(0, 6);
+      while (s < e.length - 8) {
+        const w = rng.range(7, 15);          // frontage
+        const d = rng.range(9, 16);          // depth
+        const fr = net.sample(e.id, s / e.length, undefined);
+        const rx = fr.tangent.z, rz = -fr.tangent.x;
+        const cx = fr.point.x + rx * sgn * (setback + d * 0.5);
+        const cz = fr.point.z + rz * sgn * (setback + d * 0.5);
+        // Never build on top of another road.
+        const near = net.nearest(cx, cz, undefined);
+        if (near.distance > Math.max(d, w) * 0.5 + 3) {
+          const base = hf.height(cx, cz) - 1.2;
+          const storeys = rng.int(2, 4);
+          const h = storeys * 3.1;
+          const ang = Math.atan2(rx * sgn, rz * sgn);
+          const cw = WALLS[rng.int(0, WALLS.length - 1)];
+          wall.box(cx, base + h * 0.5, cz, w * 0.5, h * 0.5, d * 0.5, ang, cw);
+          const rc = ROOFS[rng.int(0, ROOFS.length - 1)];
+          wall.box(cx, base + h + 0.22, cz, w * 0.5 + 0.45, 0.22, d * 0.5 + 0.45, ang, rc);
+          roof.prism(cx, base + h + 0.44, cz, w * 0.5 + 0.3, d * 0.5 + 0.3,
+            rng.range(1.6, 3.0), ang, rc);
+        }
+        s += w + rng.range(1.2, 4.5);
+      }
+    }
+  }
+  for (const m of [wall, roof]) {
+    const g = m.geometry();
+    if (!g) continue;
+    const mesh = new THREE.Mesh(g, createToonMaterial({
+      color: new THREE.Color(1, 1, 1), vertexColors: true, steps: 3,
+      roughness: 0.92, rimStrength: 0.4, shadeSat: 1.4, cache: false,
+    }));
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    root.add(mesh);
+  }
+  scene.add(root);
+  return root;
+}
+
+/** Minimal box/prism accumulator for the stand-in town. */
+class Mesh2 {
+  constructor() { this.p = []; this.n = []; this.c = []; this.i = []; }
+  _v(x, y, z, nx, ny, nz, col) {
+    const k = this.p.length / 3;
+    this.p.push(x, y, z); this.n.push(nx, ny, nz);
+    this.c.push(col.r, col.g, col.b);
+    return k;
+  }
+  _quad(P, a, b, c, d, col) {
+    const e1 = new THREE.Vector3().subVectors(P[b], P[a]);
+    const e2 = new THREE.Vector3().subVectors(P[d], P[a]);
+    const nn = new THREE.Vector3().crossVectors(e1, e2).normalize();
+    const i0 = this._v(P[a].x, P[a].y, P[a].z, nn.x, nn.y, nn.z, col);
+    const i1 = this._v(P[b].x, P[b].y, P[b].z, nn.x, nn.y, nn.z, col);
+    const i2 = this._v(P[c].x, P[c].y, P[c].z, nn.x, nn.y, nn.z, col);
+    const i3 = this._v(P[d].x, P[d].y, P[d].z, nn.x, nn.y, nn.z, col);
+    this.i.push(i0, i1, i2, i0, i2, i3);
+  }
+  box(cx, cy, cz, hx, hy, hz, ang, hex) {
+    const col = new THREE.Color(hex).convertSRGBToLinear();
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const P = [];
+    for (const sy of [-1, 1]) {
+      for (const [sf, sr] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+        P.push(new THREE.Vector3(
+          cx + sa * hz * sf + ca * hx * sr,
+          cy + hy * sy,
+          cz + ca * hz * sf - sa * hx * sr));
+      }
+    }
+    this._quad(P, 4, 5, 6, 7, col);
+    this._quad(P, 0, 1, 5, 4, col);
+    this._quad(P, 1, 2, 6, 5, col);
+    this._quad(P, 2, 3, 7, 6, col);
+    this._quad(P, 3, 0, 4, 7, col);
+  }
+  prism(cx, cy, cz, hx, hz, h, ang, hex) {
+    const col = new THREE.Color(hex).convertSRGBToLinear();
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const at = (sf, sr, dy) => new THREE.Vector3(
+      cx + sa * hz * sf + ca * hx * sr, cy + dy, cz + ca * hz * sf - sa * hx * sr);
+    const P = [at(-1, -1, 0), at(1, -1, 0), at(1, 1, 0), at(-1, 1, 0),
+      at(-1, 0, h), at(1, 0, h)];
+    this._quad(P, 0, 1, 5, 4, col);
+    this._quad(P, 2, 3, 4, 5, col);
+    const tri = (a, b, c) => {
+      const nn = new THREE.Vector3().crossVectors(
+        new THREE.Vector3().subVectors(P[b], P[a]),
+        new THREE.Vector3().subVectors(P[c], P[a])).normalize();
+      const i0 = this._v(P[a].x, P[a].y, P[a].z, nn.x, nn.y, nn.z, col);
+      const i1 = this._v(P[b].x, P[b].y, P[b].z, nn.x, nn.y, nn.z, col);
+      const i2 = this._v(P[c].x, P[c].y, P[c].z, nn.x, nn.y, nn.z, col);
+      this.i.push(i0, i1, i2);
+    };
+    tri(1, 2, 5);
+    tri(3, 0, 4);
+  }
+  geometry() {
+    if (!this.i.length) return null;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(this.p, 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(this.n, 3));
+    g.setAttribute('color', new THREE.Float32BufferAttribute(this.c, 3));
+    g.setIndex(this.p.length / 3 > 65535
+      ? new THREE.Uint32BufferAttribute(this.i, 1)
+      : new THREE.Uint16BufferAttribute(this.i, 1));
+    g.computeBoundingSphere();
+    return g;
+  }
+}
+
+previewPage({
+  title: 'roads',
+  prefix: 'road_',
+  background: HEX.skyHaze,
+  cameraPos: [-620, 60, 120],
+  cameraTarget: [-560, 10, -40],
+  fov: 52,
+  far: 7000,
+
+  shots: {
+    highway: { fov: 46, setup: (c) => c.place('H11', 0.46, { back: 24, up: 7.5, ahead: 190, side: 4.0, lookUp: 6.0 }) },
+    town: { fov: 42, setup: (c) => c.place('T04', 0.30, { back: 17, up: 4.2, ahead: 62, side: -2.2, lookUp: 1.2 }) },
+    junction: { fov: 40, setup: (c) => c.above('t_c', 54) },
+    switchback: { fov: 38, setup: (c) => c.orbit('S01', 0.80, { dist: 300, height: 195, az: 2.35 }) },
+    hairpin: { fov: 40, setup: (c) => c.orbit('S01', 0.62, { dist: 92, height: 52, az: 1.15 }) },
+    tunnel: { fov: 66, setup: (c) => c.place('R05', 0.22, { back: 0, up: 2.0, ahead: 130, lookUp: 1.6 }) },
+    seams: { fov: 30, setup: (c) => c.grazing() },
+    map: { fov: 60, setup: (c) => c.top() },
+    overview: { fov: 46, setup: (c) => c.wide() },
+  },
+
+  async init(ctx) {
+    const t0 = performance.now();
+    const hf = new Heightfield({ seed: 'sunset-runners', size: 1800, resolution: 513 });
+    const tri = new TriGrid(8);
+    const colliders = new ColliderSet();
+    const net = new RoadNetwork(ROAD_GRAPH, hf);
+    const roads = new RoadSystem({
+      network: net, heightfield: hf, scene: ctx.scene,
+      collision: { tri, colliders }, quality: 'high',
+    });
+    tri.build();
+    ctx.hf = hf; ctx.net = net; ctx.roads = roads;
+
+    makeSky(ctx.scene);
+    ctx.scene.background = LIN(HEX.skyHaze);
+
+    const terrainMat = createToonMaterial({
+      color: new THREE.Color(1, 1, 1),
+      map: Tex.get('grassPainted'),
+      vertexColors: true, steps: 3, roughness: 0.96,
+      rimStrength: 0.28, shadeSat: 1.5, cache: false,
+    });
+    const coarse = new THREE.Mesh(makePatch(150), terrainMat);
+    fillPatch(coarse.geometry, hf, 0, 0, 1800);
+    coarse.receiveShadow = true;
+    ctx.scene.add(coarse);
+
+    // One reusable mid-detail patch re-centred on whatever the shot looks at,
+    // so the foreground is never a 12 m triangle.
+    const mid = new THREE.Mesh(makePatch(220), terrainMat);
+    mid.receiveShadow = true;
+    ctx.scene.add(mid);
+    ctx.recentre = (x, z, size) => { fillPatch(mid.geometry, hf, x, z, size); mid.visible = true; };
+    mid.visible = false;
+
+    const water = new THREE.Mesh(
+      new THREE.PlaneGeometry(7000, 7000, 1, 1).rotateX(-Math.PI / 2),
+      createWaterToonMaterial({ waterScale: 0.07, waterSpeed: 0.4, cache: false }));
+    water.position.y = -0.12;
+    ctx.scene.add(water);
+
+    // Town stand-in. town.js belongs to another agent, but a road with kerbs
+    // and pavements is meaningless in an empty field — you cannot judge street
+    // width, kerb height or the fan of a junction without the walls that make
+    // it a street. These are footprints only: extruded plots set back from the
+    // pavement edge, deterministically placed off the road graph itself.
+    makeTownFootprints(ctx.scene, net, hf);
+
+    // --- camera helpers ----------------------------------------------------
+    const up = new THREE.Vector3(0, 1, 0);
+    /**
+     * Point the shadow cascade at whatever the shot is looking at. The preview
+     * harness parks a single 440 m shadow camera on the origin; every framing
+     * on this page is 500-900 m away from it, so without this the whole shot
+     * renders with no cast shadows at all.
+     */
+    ctx.focus = (x, z, y = 0, radius = 150) => {
+      if (!ctx.sun) return;
+      ctx.sun.target.position.set(x, y, z);
+      ctx.sun.target.updateMatrixWorld();
+      ctx.sun.position.set(x, y, z).addScaledVector(PRESET.sunDirection, 620);
+      const sc = ctx.sun.shadow.camera;
+      sc.left = -radius; sc.right = radius;
+      sc.top = radius; sc.bottom = -radius;
+      sc.near = 620 - radius * 2.2;
+      sc.far = 620 + radius * 2.2;
+      sc.updateProjectionMatrix();
+      ctx.sun.shadow.needsUpdate = true;
+    };
+    const look = (cam, tgt) => {
+      ctx.camera.position.copy(cam);
+      ctx.camera.lookAt(tgt);
+      ctx.controls.target.copy(tgt);
+      ctx.noHaze = false;
+    };
+    ctx.place = (edgeId, t, o) => {
+      const s = net.sample(edgeId, t, undefined);
+      const p = s.point.clone();
+      const tan = s.tangent.clone().normalize();
+      const right = new THREE.Vector3().crossVectors(tan, up).normalize().negate();
+      const cam = p.clone().addScaledVector(tan, -(o.back || 0)).addScaledVector(right, o.side || 0);
+      cam.y += o.up || 3;
+      const tgt = p.clone().addScaledVector(tan, o.ahead || 60);
+      tgt.y += o.lookUp || 0;
+      ctx.recentre(p.x + tan.x * 90, p.z + tan.z * 90, 560);
+      ctx.focus(p.x + tan.x * 55, p.z + tan.z * 55, p.y, 130);
+      look(cam, tgt);
+    };
+    ctx.above = (nodeId, h) => {
+      const n = net.node(nodeId);
+      ctx.recentre(n.x, n.z, 300);
+      ctx.focus(n.x, n.z, n.y, 62);
+      look(new THREE.Vector3(n.x + 0.02, n.y + h, n.z + 0.02), new THREE.Vector3(n.x, n.y, n.z));
+    };
+    ctx.orbit = (edgeId, t, o) => {
+      const s = net.sample(edgeId, t, undefined);
+      const p = s.point.clone();
+      ctx.recentre(p.x, p.z, o.dist > 150 ? 900 : 320);
+      ctx.focus(p.x, p.z, p.y, Math.max(70, o.dist * 0.75));
+      look(new THREE.Vector3(p.x + Math.cos(o.az) * o.dist, p.y + o.height, p.z + Math.sin(o.az) * o.dist),
+        new THREE.Vector3(p.x, p.y - o.dist * 0.10, p.z));
+    };
+    ctx.top = () => {
+      if (ctx.recentre) ctx.recentre(0, 0, 1800);
+      ctx.focus(0, 0, 40, 900);
+      look(new THREE.Vector3(0, 2050, 30), new THREE.Vector3(0, 0, 0));
+      ctx.noHaze = true;   // 2 km of atmosphere would erase the whole island
+    };
+    ctx.wide = () => {
+      ctx.recentre(-260, 60, 1100);
+      ctx.focus(-260, 60, 40, 620);
+      look(new THREE.Vector3(-1180, 470, 700), new THREE.Vector3(-40, 30, -70));
+    };
+
+    /**
+     * The proof shot. A 60 cm eye height three metres off the kerb, aimed down
+     * the road edge at a junction: the one framing where a step between tarmac
+     * and terrain, or a lip at the fan, would be impossible to hide.
+     */
+    ctx.grazing = () => {
+      // T05 runs into the four-way at t_c, so one framing covers both claims:
+      // the near half is the road/terrain weld seen along the verge at wheel
+      // height, the far half is the junction fan. A 22 cm eye is below the top
+      // of the kerb — any step at the boundary would break the skyline of the
+      // verge, and any gap would show sky through it.
+      const e = net.edge('T05');
+      const s = net.sample('T05', 0.30, undefined);
+      const p = s.point.clone();
+      const tan = s.tangent.clone().normalize();
+      const right = new THREE.Vector3().crossVectors(tan, up).normalize().negate();
+      const out = e.geo.shelf + e.geo.shoulder * 0.8;
+      const cam = p.clone().addScaledVector(right, out).addScaledVector(tan, -6);
+      cam.y = hf.height(cam.x, cam.z) + 0.22;
+      const tgt = p.clone().addScaledVector(right, out * 0.55).addScaledVector(tan, 46);
+      tgt.y = s.point.y + 0.34;
+      // A half-metre-resolution ground patch, or the "no step" claim is only a
+      // claim about triangles too big to show one.
+      if (!ctx._fine) {
+        ctx._fine = new THREE.Mesh(makePatch(240), terrainMat);
+        ctx.scene.add(ctx._fine);
+      }
+      fillPatch(ctx._fine.geometry, hf, p.x + tan.x * 22, p.z + tan.z * 22, 120);
+      ctx._fine.visible = true;
+      ctx.recentre(p.x, p.z, 520);
+      ctx.focus(p.x + tan.x * 25, p.z + tan.z * 25, p.y, 70);
+      look(cam, tgt);
+    };
+
+    updateToonUniforms(PRESET, 0, ctx.camera);
+    TOON_GLOBALS.hazeDensity.value = HAZE;
+    if (ctx.sun) {
+      ctx.sun.position.copy(PRESET.sunDirection).multiplyScalar(500);
+      ctx.sun.intensity = 2.2;
+      const sc = ctx.sun.shadow.camera;
+      sc.left = -220; sc.right = 220; sc.top = 220; sc.bottom = -220; sc.far = 1200;
+      sc.updateProjectionMatrix();
+    }
+    if (ctx.hemi) ctx.hemi.intensity = 0.75;
+
+    // --- diagnostics -------------------------------------------------------
+    const submerged = [], steep = [], deadEnds = [], floating = [];
+    for (const e of net.edges) {
+      let under = 0, air = 0;
+      for (let i = 0; i < e.n; i += 4) {
+        if (!e.tunnel && !e.bridge && e.py[i] < 0.35) under++;
+        if (!e.tunnel && !e.bridge) {
+          air = Math.max(air, Math.abs(e.py[i] - hf.height(e.px[i], e.pz[i])));
+        }
+      }
+      if (under) submerged.push(e.id + ':' + e.name);
+      if (e.maxGradeActual > 0.26) steep.push(e.id + ' ' + e.maxGradeActual.toFixed(2));
+      if (air > 8) floating.push(e.id + ' ' + air.toFixed(1) + 'm');
+    }
+    for (const n of net.nodes.values()) if (n.degree === 1) deadEnds.push(n.id);
+
+    // The authoring table. Solved node heights are what decide whether a bridge
+    // or a tunnel — whose profile is a straight line between its two ends and
+    // cannot be limited — comes out drivable, so they have to be legible.
+    const nodeTable = {};
+    for (const n of net.nodes.values()) {
+      nodeTable[n.id] = [+n.y.toFixed(1), +hf.height(n.x, n.z).toFixed(1), n.degree];
+    }
+    const edgeTable = {};
+    for (const e of net.edges) {
+      edgeTable[e.id] = {
+        m: Math.round(e.length),
+        y: [+e.py[0].toFixed(1), +e.py[e.n - 1].toFixed(1)],
+        g: +e.maxGradeActual.toFixed(3),
+        k: e.kind,
+      };
+    }
+    const routes = {};
+    for (const name of net.routes()) {
+      const r = net.buildRoute(name);
+      routes[name] = r ? { edges: r.edges.length, km: +(r.length / 1000).toFixed(2), cps: r.checkpoints.length } : 'FAILED';
+    }
+    const report = {
+      name: 'roaddiag' + (new URLSearchParams(location.search).get('label') || ''),
+      totalMs: +(performance.now() - t0).toFixed(0),
+      network: net.stats(),
+      roads: {
+        triangles: roads.stats.triangles, drawCalls: roads.stats.drawCalls,
+        junctions: roads.stats.junctions, carves: roads.stats.carvedEdges,
+        settlePasses: roads.stats.settlePasses, settleResidual: roads.stats.residual,
+        guardrailM: Math.round(roads.stats.guardrailMetres), buildMs: +roads.stats.buildMs.toFixed(0),
+      },
+      seam: roads.stats.seam,
+      submerged, steep, floating, deadEnds, routes,
+      collisionTris: tri.triangleCount,
+      nodes: nodeTable,
+      edgeTable,
+    };
+    window.__ROAD_REPORT__ = report;
+    await postReport(report);
+    console.log('[roads] seam', JSON.stringify(roads.stats.seam));
+  },
+
+  update(dt, ctx) {
+    updateToonUniforms(PRESET, ctx.elapsed, ctx.camera);
+    TOON_GLOBALS.hazeDensity.value = ctx.noHaze ? 0 : HAZE;
+    if (ctx.roads) ctx.roads.update(dt);
+  },
+});
+</script>
+</body>
+</html>

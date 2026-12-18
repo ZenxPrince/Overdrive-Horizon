@@ -1,0 +1,1313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>audio — offline render test</title>
+<link rel="icon" href="data:,">
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>
+  html, body { margin: 0; background: #2a2440; color: #fdf6e6;
+    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #sheets { display: flex; flex-direction: column; gap: 18px; padding: 18px; }
+  canvas { display: block; max-width: 100%; height: auto; box-shadow: 0 8px 30px #1a163055; }
+  #status { padding: 10px 18px; letter-spacing: .08em; }
+</style>
+</head>
+<body>
+<div id="status">rendering…</div>
+<div id="sheets"></div>
+<script type="module">
+/**
+ * OFFLINE AUDIO TEST
+ *
+ * There is no audio device in headless Chrome, and even with one you cannot
+ * screenshot a sound. So everything here is rendered through an
+ * OfflineAudioContext — which runs faster than real time, is bit-exact
+ * reproducible, and hands back a plain Float32Array we can measure and draw.
+ *
+ * Two capture sheets are the deliverable:
+ *   engine   — rpm sweep spectrogram, waveform, per-class comparison, and the
+ *              spectral-centroid-vs-rpm curve that proves the model actually
+ *              opens up with revs instead of just getting louder.
+ *   spectrum — every named SFX and both music intensities, plus the full
+ *              assertion table.
+ */
+import { AudioEngine, SFX_NAMES, LOOP_NAMES, ENGINE_SPECS } from '../src/core/audio.js';
+import { HEX } from '../src/art/palette.js';
+import { CAPTURE, postCanvas, postReport } from '../src/dev/capture.js';
+import { clamp, clamp01, lerp } from '../src/core/rng.js';
+
+const SR = 48000;
+const status = document.getElementById('status');
+const sheets = document.getElementById('sheets');
+
+// ---------------------------------------------------------------------------
+// DSP
+// ---------------------------------------------------------------------------
+
+/** In-place iterative radix-2 FFT. `n` must be a power of two. */
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      let t = re[i]; re[i] = re[j]; re[j] = t;
+      t = im[i]; im[i] = im[j]; im[j] = t;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len;
+    const wr = Math.cos(ang), wi = Math.sin(ang);
+    const half = len >> 1;
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let j = 0; j < half; j++) {
+        const ar = re[i + j], ai = im[i + j];
+        const br = re[i + j + half], bi = im[i + j + half];
+        const vr = br * cr - bi * ci;
+        const vi = br * ci + bi * cr;
+        re[i + j] = ar + vr; im[i + j] = ai + vi;
+        re[i + j + half] = ar - vr; im[i + j + half] = ai - vi;
+        const ncr = cr * wr - ci * wi;
+        ci = cr * wi + ci * wr;
+        cr = ncr;
+      }
+    }
+  }
+}
+
+const _hannCache = new Map();
+function hann(n) {
+  let w = _hannCache.get(n);
+  if (w) return w;
+  w = new Float32Array(n);
+  for (let i = 0; i < n; i++) w[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / n);
+  _hannCache.set(n, w);
+  return w;
+}
+
+/** Mono sum of an AudioBuffer, scaled so a correlated stereo pair keeps level. */
+function monoOf(buf) {
+  const n = buf.length;
+  const out = new Float32Array(n);
+  const chs = buf.numberOfChannels;
+  for (let c = 0; c < chs; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < n; i++) out[i] += d[i];
+  }
+  const s = 1 / chs;
+  for (let i = 0; i < n; i++) out[i] *= s;
+  return out;
+}
+
+/** Welch-averaged magnitude spectrum over the whole signal. */
+function avgSpectrum(x, fftSize = 4096) {
+  const half = fftSize >> 1;
+  const acc = new Float32Array(half);
+  const re = new Float32Array(fftSize);
+  const im = new Float32Array(fftSize);
+  const w = hann(fftSize);
+  const hop = fftSize >> 1;
+  let frames = 0;
+  for (let off = 0; off + fftSize <= x.length; off += hop) {
+    for (let i = 0; i < fftSize; i++) { re[i] = x[off + i] * w[i]; im[i] = 0; }
+    fft(re, im);
+    for (let k = 0; k < half; k++) acc[k] += re[k] * re[k] + im[k] * im[k];
+    frames++;
+  }
+  if (!frames) {
+    // Signal shorter than one window: zero-pad a single frame.
+    for (let i = 0; i < fftSize; i++) { re[i] = (x[i] || 0) * w[i]; im[i] = 0; }
+    fft(re, im);
+    for (let k = 0; k < half; k++) acc[k] = re[k] * re[k] + im[k] * im[k];
+    frames = 1;
+  }
+  for (let k = 0; k < half; k++) acc[k] = Math.sqrt(acc[k] / frames);
+  return acc;
+}
+
+/**
+ * Amplitude envelope, resampled to `envSr` frames per second.
+ *
+ * This is the measurement that tells you whether an engine is *modelled* or
+ * merely *pitched*. A bank of oscillators produces a dead-flat envelope; real
+ * combustion produces one bump per firing event plus slow cycle-to-cycle
+ * scatter. Everything the idle assertions check lives in this signal.
+ */
+function envelopeOf(x, sr, envSr) {
+  const hop = Math.max(1, Math.round(sr / envSr));
+  const win = hop * 3;
+  const n = Math.max(1, Math.floor((x.length - win) / hop));
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    const off = i * hop;
+    for (let k = 0; k < win; k++) { const v = x[off + k]; s += v * v; }
+    out[i] = Math.sqrt(s / win);
+  }
+  return out;
+}
+
+/** Magnitude spectrum of a mean-removed envelope, in envelope-Hz. */
+function envelopeSpectrum(envv, size = 2048) {
+  const re = new Float32Array(size);
+  const im = new Float32Array(size);
+  const w = hann(size);
+  let mean = 0;
+  const n = Math.min(size, envv.length);
+  for (let i = 0; i < n; i++) mean += envv[i];
+  mean /= n || 1;
+  for (let i = 0; i < n; i++) re[i] = (envv[i] - mean) * w[i];
+  fft(re, im);
+  const half = size >> 1;
+  const out = new Float32Array(half);
+  for (let k = 0; k < half; k++) out[k] = Math.sqrt(re[k] * re[k] + im[k] * im[k]);
+  return out;
+}
+
+/** Spectral centroid in Hz over 40 Hz–16 kHz (below 40 Hz is rumble, not tone). */
+function centroid(spec, sr, fftSize) {
+  const binHz = sr / fftSize;
+  let num = 0, den = 0;
+  const k0 = Math.max(1, Math.floor(40 / binHz));
+  const k1 = Math.min(spec.length - 1, Math.floor(16000 / binHz));
+  for (let k = k0; k <= k1; k++) {
+    const m = spec[k];
+    num += k * binHz * m;
+    den += m;
+  }
+  return den > 0 ? num / den : 0;
+}
+
+/**
+ * Rasterise a log-frequency spectrogram straight into a cols x rows dB grid —
+ * cheaper and sharper than building a full STFT and resampling it afterwards.
+ */
+function spectrogramGrid(x, sr, cols, rows, fMin, fMax, fftSize = 2048) {
+  const half = fftSize >> 1;
+  const binHz = sr / fftSize;
+  const grid = new Float32Array(cols * rows).fill(-140);
+  const re = new Float32Array(fftSize);
+  const im = new Float32Array(fftSize);
+  const w = hann(fftSize);
+  const span = Math.max(1, x.length - fftSize);
+  const ratio = fMax / fMin;
+  // Precompute the bin range feeding each log-spaced row.
+  const lo = new Int32Array(rows), hi = new Int32Array(rows);
+  for (let r = 0; r < rows; r++) {
+    const f0 = fMin * Math.pow(ratio, (r - 0.5) / (rows - 1));
+    const f1 = fMin * Math.pow(ratio, (r + 0.5) / (rows - 1));
+    lo[r] = clamp(Math.floor(f0 / binHz), 1, half - 1);
+    hi[r] = clamp(Math.ceil(f1 / binHz), lo[r], half - 1);
+  }
+  for (let c = 0; c < cols; c++) {
+    const off = Math.floor(c * span / Math.max(1, cols - 1));
+    for (let i = 0; i < fftSize; i++) { re[i] = x[off + i] * w[i]; im[i] = 0; }
+    fft(re, im);
+    for (let r = 0; r < rows; r++) {
+      let m = 0;
+      for (let k = lo[r]; k <= hi[r]; k++) {
+        const p = re[k] * re[k] + im[k] * im[k];
+        if (p > m) m = p;
+      }
+      // Row 0 is the bottom of the plot, so flip on write.
+      grid[(rows - 1 - r) * cols + c] = 10 * Math.log10(m / (fftSize * fftSize * 0.25) + 1e-14);
+    }
+  }
+  return grid;
+}
+
+// ---------------------------------------------------------------------------
+// Measurement
+// ---------------------------------------------------------------------------
+
+const OCTAVE_CENTRES = [31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+function measure(buf, label) {
+  const chs = buf.numberOfChannels;
+  let peak = 0, sumSq = 0, nan = 0, clipped = 0, n = 0;
+  let dc = 0;
+  for (let c = 0; c < chs; c++) {
+    const d = buf.getChannelData(c);
+    let mean = 0;
+    for (let i = 0; i < d.length; i++) {
+      const v = d[i];
+      if (!Number.isFinite(v)) { nan++; continue; }
+      const a = Math.abs(v);
+      if (a > peak) peak = a;
+      if (a >= 1.0) clipped++;
+      sumSq += v * v;
+      mean += v;
+      n++;
+    }
+    dc = Math.max(dc, Math.abs(mean / Math.max(1, d.length)));
+  }
+  const rms = Math.sqrt(sumSq / Math.max(1, n));
+  const mono = monoOf(buf);
+  const fftSize = 4096;
+  const spec = avgSpectrum(mono, fftSize);
+  const binHz = SR / fftSize;
+
+  // Octave-band coverage: how many octaves carry meaningful energy. A pure
+  // sine hits one; anything that reads as a real-world sound hits several.
+  const bands = OCTAVE_CENTRES.map((fc) => {
+    const f0 = fc / Math.SQRT2, f1 = fc * Math.SQRT2;
+    let e = 0;
+    const k0 = Math.max(1, Math.floor(f0 / binHz));
+    const k1 = Math.min(spec.length - 1, Math.ceil(f1 / binHz));
+    for (let k = k0; k <= k1; k++) e += spec[k] * spec[k];
+    return { fc, db: 10 * Math.log10(e + 1e-20) };
+  });
+  const bandPeak = Math.max(...bands.map((b) => b.db));
+  const octaves = bands.filter((b) => b.db > bandPeak - 40).length;
+
+  // Where the sound actually ends. Drawing 2.2 s of silence after a 90 ms
+  // impact makes every card look like a dot; clip the view to the energy.
+  let last = 0;
+  const floor = peak * 0.004;
+  for (let i = mono.length - 1; i >= 0; i--) {
+    if (Math.abs(mono[i]) > floor) { last = i; break; }
+  }
+  const viewEnd = Math.min(mono.length, Math.max(Math.floor(SR * 0.12),
+    Math.floor(last * 1.04) + Math.floor(SR * 0.02)));
+
+  return {
+    label, viewEnd,
+    peak, peakDb: 20 * Math.log10(peak + 1e-12),
+    rms, rmsDb: 20 * Math.log10(rms + 1e-12),
+    dc, nan, clipped,
+    octaves, bands, bandPeak,
+    centroid: centroid(spec, SR, fftSize),
+    spec, binHz, mono, buf,
+    duration: buf.duration,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Offline render harness
+// ---------------------------------------------------------------------------
+
+/**
+ * All renders happen at unity bus gains. The player's mix preferences
+ * (masterVolume etc.) are a separate concern; what we are measuring here is
+ * the synthesis, so a level assertion has to be independent of them.
+ */
+async function render(seconds, drive) {
+  const ctx = new OfflineAudioContext(2, Math.ceil(SR * seconds), SR);
+  const eng = new AudioEngine({
+    context: ctx,
+    volumes: { master: 1, music: 1, sfx: 1, engine: 1 },
+  });
+  if (!eng.ok) throw new Error('AudioEngine failed to construct offline');
+  drive(eng, ctx);
+  return await ctx.startRendering();
+}
+
+/** Advance the engine's virtual clock, optionally driving a per-step callback. */
+function pump(eng, seconds, step, fn) {
+  const n = Math.ceil(seconds / step);
+  for (let i = 0; i < n; i++) {
+    if (fn) fn(i * step, i);
+    eng.update(step);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+const C = {
+  bg: '#332c58',
+  paper: HEX.paper,
+  panel: HEX.paperShade,
+  ink: HEX.inkDark,
+  inkMid: HEX.inkMid,
+  grid: '#cdbb98',
+  pass: '#2f7a4a',
+  fail: HEX.popRed,
+  warn: HEX.popOrange,
+  wave: HEX.popViolet,
+  waveHi: HEX.popMagenta,
+  a: HEX.popMagenta,
+  b: HEX.popCyan,
+  c: HEX.popYellow,
+};
+
+/** Spectrogram colour ramp: cool indigo floor to warm cream peak — no pure
+ *  black, no pure white, per the project's art rules. */
+const RAMP_HEX = ['#302a54', '#493a80', '#7b4fb0', '#c04f97', '#ff7f5c', '#ffd23f', '#fff6e2'];
+const RAMP = RAMP_HEX.map((h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)]);
+function rampAt(t, out) {
+  t = clamp01(t) * (RAMP.length - 1);
+  const i = Math.min(RAMP.length - 2, Math.floor(t));
+  const f = t - i;
+  out[0] = RAMP[i][0] + (RAMP[i + 1][0] - RAMP[i][0]) * f;
+  out[1] = RAMP[i][1] + (RAMP[i + 1][1] - RAMP[i][1]) * f;
+  out[2] = RAMP[i][2] + (RAMP[i + 1][2] - RAMP[i][2]) * f;
+}
+
+function makeCanvas(w, h) {
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const g = cv.getContext('2d');
+  g.fillStyle = C.bg;
+  g.fillRect(0, 0, w, h);
+  return { cv, g };
+}
+
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+function panel(g, x, y, w, h, title, sub, titleSize = 20) {
+  g.fillStyle = C.paper;
+  roundRect(g, x, y, w, h, 8);
+  g.fill();
+  g.strokeStyle = C.inkMid;
+  g.lineWidth = 1.5;
+  g.stroke();
+  if (title) {
+    g.fillStyle = C.ink;
+    g.font = `700 ${titleSize}px ui-monospace, Menlo, monospace`;
+    g.textAlign = 'left';
+    g.textBaseline = 'alphabetic';
+    g.fillText(title, x + 12, y + titleSize + 6);
+    if (sub) {
+      g.fillStyle = C.inkMid;
+      g.font = `${Math.round(titleSize * 0.72)}px ui-monospace, Menlo, monospace`;
+      g.fillText(sub, x + 14 + g.measureText(title).width * 0 + 12 + 4 * title.length * 0 + 8 + 0, y + titleSize + 6);
+    }
+  }
+}
+
+/** Min/max envelope waveform with amplitude guides at 0, -6 and -12 dBFS. */
+function drawWave(g, x, y, w, h, mono, opts = {}) {
+  const mid = y + h / 2;
+  g.save();
+  g.beginPath(); g.rect(x, y, w, h); g.clip();
+  g.fillStyle = opts.bg || '#f7edd8';
+  g.fillRect(x, y, w, h);
+  // dBFS guides
+  g.strokeStyle = C.grid;
+  g.lineWidth = 1;
+  for (const a of [1, 0.5, 0.25]) {
+    for (const s of [-1, 1]) {
+      g.beginPath();
+      g.moveTo(x, mid + s * a * h / 2);
+      g.lineTo(x + w, mid + s * a * h / 2);
+      g.stroke();
+    }
+  }
+  g.strokeStyle = C.inkMid;
+  g.beginPath(); g.moveTo(x, mid); g.lineTo(x + w, mid); g.stroke();
+
+  const n = mono.length;
+  const per = n / w;
+  g.fillStyle = opts.color || C.wave;
+  for (let px = 0; px < w; px++) {
+    const i0 = Math.floor(px * per);
+    const i1 = Math.min(n, Math.floor((px + 1) * per));
+    let lo = 0, hi = 0;
+    for (let i = i0; i < i1; i++) {
+      const v = mono[i];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    const yTop = mid - hi * h / 2;
+    const yBot = mid - lo * h / 2;
+    g.fillRect(x + px, yTop, 1, Math.max(1, yBot - yTop));
+  }
+  // The absolute ceiling: if anything touched it we would see it.
+  g.strokeStyle = opts.limitColor || '#c04f97';
+  g.setLineDash([5, 4]);
+  g.lineWidth = 1.2;
+  for (const s of [-1, 1]) {
+    g.beginPath();
+    g.moveTo(x, mid + s * h / 2);
+    g.lineTo(x + w, mid + s * h / 2);
+    g.stroke();
+  }
+  g.setLineDash([]);
+  g.restore();
+  g.strokeStyle = C.inkMid;
+  g.lineWidth = 1.2;
+  g.strokeRect(x, y, w, h);
+}
+
+function drawSpectrogram(g, x, y, w, h, grid, cols, rows, dbLo, dbHi) {
+  const off = document.createElement('canvas');
+  off.width = cols; off.height = rows;
+  const og = off.getContext('2d');
+  const img = og.createImageData(cols, rows);
+  const px = img.data;
+  const rgb = [0, 0, 0];
+  const inv = 1 / (dbHi - dbLo);
+  for (let i = 0; i < cols * rows; i++) {
+    rampAt((grid[i] - dbLo) * inv, rgb);
+    px[i * 4] = rgb[0]; px[i * 4 + 1] = rgb[1]; px[i * 4 + 2] = rgb[2]; px[i * 4 + 3] = 255;
+  }
+  og.putImageData(img, 0, 0);
+  g.save();
+  g.imageSmoothingEnabled = true;
+  g.drawImage(off, x, y, w, h);
+  g.restore();
+  g.strokeStyle = C.inkMid;
+  g.lineWidth = 1.2;
+  g.strokeRect(x, y, w, h);
+}
+
+const AXIS_F = [50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
+function drawFreqAxis(g, x, y, w, h, fMin, fMax, size = 15) {
+  g.font = `${size}px ui-monospace, Menlo, monospace`;
+  g.fillStyle = C.paper;
+  g.textAlign = 'right';
+  g.textBaseline = 'middle';
+  const lr = Math.log(fMax / fMin);
+  g.strokeStyle = '#ffffff28';
+  g.lineWidth = 1;
+  for (const f of AXIS_F) {
+    if (f < fMin || f > fMax) continue;
+    const yy = y + h - (Math.log(f / fMin) / lr) * h;
+    g.fillText(f >= 1000 ? (f / 1000) + 'k' : String(f), x - 8, yy);
+    g.beginPath(); g.moveTo(x, yy); g.lineTo(x + w, yy); g.stroke();
+  }
+}
+
+function drawTimeAxis(g, x, y, w, seconds, size = 15, label = 's') {
+  g.font = `${size}px ui-monospace, Menlo, monospace`;
+  g.fillStyle = C.paper;
+  g.textAlign = 'center';
+  g.textBaseline = 'top';
+  const ticks = 8;
+  for (let i = 0; i <= ticks; i++) {
+    const t = seconds * i / ticks;
+    g.fillText(t.toFixed(1) + (i === ticks ? ' ' + label : ''), x + w * i / ticks, y + 6);
+  }
+}
+
+/** Log-frequency magnitude curve, filled. */
+function drawSpectrumCurve(g, x, y, w, h, spec, binHz, fMin, fMax, color, dbLo = -96, dbHi = 0) {
+  const lr = Math.log(fMax / fMin);
+  const ref = Math.max(1e-9, Math.max(...spec));
+  g.save();
+  g.beginPath();
+  g.rect(x, y, w, h);
+  g.clip();
+  g.beginPath();
+  g.moveTo(x, y + h);
+  for (let px = 0; px <= w; px++) {
+    const f = fMin * Math.exp(lr * px / w);
+    const k0 = clamp(Math.floor(f / binHz), 1, spec.length - 1);
+    const k1 = clamp(Math.floor(fMin * Math.exp(lr * (px + 1) / w) / binHz), k0, spec.length - 1);
+    let m = 0;
+    for (let k = k0; k <= k1; k++) if (spec[k] > m) m = spec[k];
+    const db = 20 * Math.log10(m / ref + 1e-9);
+    const yy = y + h - clamp01((db - dbLo) / (dbHi - dbLo)) * h;
+    g.lineTo(x + px, yy);
+  }
+  g.lineTo(x + w, y + h);
+  g.closePath();
+  g.fillStyle = color + '55';
+  g.fill();
+  g.strokeStyle = color;
+  g.lineWidth = 1.6;
+  g.stroke();
+  g.restore();
+}
+
+function badge(g, x, y, ok, text, size = 17) {
+  g.font = `700 ${size}px ui-monospace, Menlo, monospace`;
+  const w = g.measureText(text).width + 18;
+  g.fillStyle = ok ? C.pass : C.fail;
+  roundRect(g, x, y - size, w, size + 10, 5);
+  g.fill();
+  g.fillStyle = '#fdf6e6';
+  g.textAlign = 'left';
+  g.textBaseline = 'alphabetic';
+  g.fillText(text, x + 9, y);
+  return w;
+}
+
+// ---------------------------------------------------------------------------
+// Assertions
+// ---------------------------------------------------------------------------
+
+const results = [];
+function assert(name, cond, detail) {
+  results.push({ name, pass: !!cond, detail: detail || '' });
+  return !!cond;
+}
+
+/**
+ * The house standard every rendered item must meet. Peak is bounded on BOTH
+ * sides: too hot means we are relying on the limiter to save us, too quiet
+ * means the sound will be inaudible once the mix attenuates it.
+ */
+function checkCommon(m, opts = {}) {
+  const tag = m.label;
+  const minPeak = opts.minPeakDb ?? -6;
+  assert(`${tag}: peak ${m.peakDb.toFixed(2)} dBFS in [${minPeak}, -1]`,
+    m.peakDb >= minPeak && m.peakDb <= -1);
+  assert(`${tag}: no sample at +/-1.0`, m.clipped === 0, `${m.clipped} samples`);
+  assert(`${tag}: |DC| ${m.dc.toFixed(5)} <= 0.01`, m.dc <= 0.01);
+  assert(`${tag}: RMS ${m.rmsDb.toFixed(1)} dBFS non-trivial`,
+    m.rmsDb > (opts.minRmsDb ?? -46));
+  assert(`${tag}: ${m.octaves} octave bands with energy >= 4`,
+    m.octaves >= (opts.minOctaves ?? 4));
+  assert(`${tag}: no NaN/Inf samples`, m.nan === 0, `${m.nan} bad`);
+  // If a sound sits exactly on the soft-clip ceiling then the limiter is
+  // doing the mixing, which means transients are being flattened. Every item
+  // must reach the master with at least ~0.7 dB of headroom left.
+  assert(`${tag}: not pinned to the -1.31 dBFS limiter ceiling`, m.peakDb <= -2.0,
+    `${m.peakDb.toFixed(2)} dBFS`);
+}
+
+// ---------------------------------------------------------------------------
+// Renders
+// ---------------------------------------------------------------------------
+
+const SWEEP_SECONDS = 7.4;
+const SWEEP_CLASS = 'rally';       // flat4: turbo + crackle + boxer subharmonic
+const CENTROID_RPMS = [1000, 1900, 2800, 3900, 5000, 6200, 7400];
+const ONE_SHOT_SECONDS = 2.2;
+const LOOP_SECONDS = 2.0;
+const MUSIC_SECONDS = 8.0;
+
+async function renderAll() {
+  const out = {};
+  const spec = ENGINE_SPECS.flat4;
+
+  // ---- (a) rpm sweep, idle -> redline, then a lift and an upshift --------
+  status.textContent = 'rendering engine sweep…';
+  await frame();
+  out.sweep = measure(await render(SWEEP_SECONDS, (eng) => {
+    const veh = { rpm: spec.idle, throttle: 1, speed: 0, gear: 1,
+      isPlayer: true, tuning: { class: SWEEP_CLASS } };
+    const v = eng.engine(veh);
+    const dt = 1 / 240;
+    pump(eng, SWEEP_SECONDS, dt, (t) => {
+      let rpm, load, gear = 2;
+      if (t < 5.2) {
+        // Clean monotonic pull: the money shot for the spectrogram.
+        rpm = lerp(spec.idle, spec.redline, t / 5.2);
+        load = clamp01(t / 0.25);
+      } else if (t < 6.3) {
+        // Throttle lift near redline — overrun crackle and the blow-off valve.
+        rpm = lerp(spec.redline, spec.redline * 0.62, (t - 5.2) / 1.1);
+        load = 0;
+      } else {
+        // Upshift and back on the power.
+        gear = 3;
+        rpm = lerp(spec.redline * 0.5, spec.redline * 0.78, (t - 6.3) / 1.1);
+        load = 1;
+      }
+      v.update(dt, rpm, load, rpm * 0.008, gear);
+    });
+  }), 'engine sweep');
+
+  // ---- (b) steady-state centroid vs rpm ---------------------------------
+  out.centroid = [];
+  for (const rpm of CENTROID_RPMS) {
+    status.textContent = `rendering steady state ${rpm} rpm…`;
+    await frame();
+    const b = await render(0.6, (eng) => {
+      const v = eng.engine({ rpm, throttle: 0.85, speed: rpm * 0.008, gear: 3,
+        isPlayer: true, tuning: { class: SWEEP_CLASS } });
+      const dt = 1 / 240;
+      pump(eng, 0.6, dt, () => v.update(dt, rpm, 0.85, rpm * 0.008, 3));
+    });
+    // Measure only the settled tail: filters and the turbo lag need ~0.3 s.
+    const mono = monoOf(b).subarray(Math.floor(SR * 0.3));
+    out.centroid.push({ rpm, hz: centroid(avgSpectrum(mono, 4096), SR, 4096) });
+  }
+
+  // ---- (b2) idle character ----------------------------------------------
+  // Idle is where a synthesised engine gets caught out: the firing events are
+  // slow enough to hear individually, so any layer that is secretly a steady
+  // oscillator shows up as an unnaturally smooth envelope.
+  status.textContent = 'rendering idle…';
+  await frame();
+  {
+    // SWEEP_CLASS is a *vehicle* class; the audio engine maps it to this model.
+    const espec = ENGINE_SPECS.flat4;
+    const idleRpm = espec.idle;
+    const b = await render(2.0, (eng) => {
+      const v = eng.engine({ rpm: idleRpm, throttle: 0.08, speed: 0, gear: 1,
+        isPlayer: true, tuning: { class: SWEEP_CLASS } });
+      const dt = 1 / 240;
+      pump(eng, 2.0, dt, () => v.update(dt, idleRpm, 0.08, 0, 1));
+    });
+    const m = measure(b, 'engine idle');
+    // Drop the voice fade-in and let the biquads settle.
+    const tail = m.mono.subarray(Math.floor(SR * 0.5));
+    const envSr = 1000;
+    m.env = envelopeOf(tail, SR, envSr);
+    m.envSr = envSr;
+    m.envSpec = envelopeSpectrum(m.env, 2048);
+    m.envBinHz = envSr / 2048;
+    m.fFire = (idleRpm / 60) * (espec.cylinders / 2);
+    m.zoom = tail.subarray(0, Math.floor(SR * 0.18));
+    m.rpm = idleRpm;
+    out.idle = m;
+  }
+
+  // ---- (c) engine class comparison --------------------------------------
+  out.classes = [];
+  for (const key of ['inline4', 'v8', 'kei3']) {
+    status.textContent = `rendering ${key}…`;
+    await frame();
+    const s = ENGINE_SPECS[key];
+    const rpm = s.idle + (s.redline - s.idle) * 0.55;
+    const b = await render(0.6, (eng) => {
+      const v = eng.engine({ rpm, throttle: 0.9, speed: 30, gear: 3,
+        isPlayer: true, tuning: { engine: key } });
+      const dt = 1 / 240;
+      pump(eng, 0.6, dt, () => v.update(dt, rpm, 0.9, 30, 3));
+    });
+    const mono = monoOf(b).subarray(Math.floor(SR * 0.25));
+    const sp = avgSpectrum(mono, 4096);
+    const binHz = SR / 4096;
+    const profile = OCTAVE_CENTRES.map((fc) => {
+      let e = 0;
+      const k0 = Math.max(1, Math.floor(fc / Math.SQRT2 / binHz));
+      const k1 = Math.min(sp.length - 1, Math.ceil(fc * Math.SQRT2 / binHz));
+      for (let k = k0; k <= k1; k++) e += sp[k] * sp[k];
+      return 10 * Math.log10(e + 1e-20);
+    });
+    const mean = profile.reduce((a, b) => a + b, 0) / profile.length;
+    out.classes.push({ key, rpm, spec: sp, profile: profile.map((v) => v - mean),
+      centroid: centroid(sp, SR, 4096) });
+  }
+
+  // ---- (d) every named SFX ----------------------------------------------
+  out.sfx = [];
+  for (const name of SFX_NAMES) {
+    status.textContent = `rendering sfx ${name}…`;
+    await frame();
+    const isLoop = LOOP_NAMES.has(name);
+    const dur = isLoop ? LOOP_SECONDS : ONE_SHOT_SECONDS;
+    const b = await render(dur, (eng) => {
+      if (isLoop) {
+        const dt = 1 / 120;
+        pump(eng, dur, dt, (t) => {
+          const u = t / dur;
+          // Fade the bed all the way up and back down: proves the smoothing
+          // works and that nothing clicks at the extremes.
+          const level = Math.pow(Math.sin(Math.PI * clamp01(u)), 0.55);
+          eng.setLoop(name, level, { param: clamp01(u) });
+        });
+      } else {
+        eng.play(name);
+      }
+    });
+    out.sfx.push(measure(b, name));
+  }
+
+  // ---- (e) music at both extremes ---------------------------------------
+  out.music = [];
+  for (const [mode, intensity, tag] of [['freeroam', 0, 'music · freeroam · intensity 0'],
+    ['race', 1, 'music · race · intensity 1']]) {
+    status.textContent = `rendering ${tag}…`;
+    await frame();
+    const b = await render(MUSIC_SECONDS, (eng) => {
+      eng.music.setMode(mode);
+      eng.music.setIntensity(intensity);
+      // Skip the intensity ramp so the render shows the target arrangement.
+      eng.music.intensity = intensity;
+      eng.music.start();
+      pump(eng, MUSIC_SECONDS + 0.3, 1 / 60);
+    });
+    out.music.push(measure(b, tag));
+  }
+
+  return out;
+}
+
+function frame() { return new Promise((r) => requestAnimationFrame(() => r())); }
+
+// ---------------------------------------------------------------------------
+// Sheets
+// ---------------------------------------------------------------------------
+
+function header(g, w, title, sub) {
+  g.fillStyle = HEX.paper;
+  g.font = '700 34px ui-monospace, Menlo, monospace';
+  g.textAlign = 'left';
+  g.textBaseline = 'alphabetic';
+  g.fillText(title, 40, 52);
+  g.fillStyle = '#e6d8f0';
+  g.font = '17px ui-monospace, Menlo, monospace';
+  g.fillText(sub, 40, 78);
+}
+
+function verdictBadge(g, x, y) {
+  const failed = results.filter((r) => !r.pass).length;
+  const txt = failed === 0
+    ? `PASS  ${results.length}/${results.length}`
+    : `FAIL  ${failed} of ${results.length}`;
+  g.font = '700 26px ui-monospace, Menlo, monospace';
+  const w = g.measureText(txt).width + 30;
+  g.fillStyle = failed === 0 ? C.pass : C.fail;
+  roundRect(g, x - w, y - 30, w, 42, 8);
+  g.fill();
+  g.fillStyle = '#fdf6e6';
+  g.textAlign = 'left';
+  g.fillText(txt, x - w + 15, y);
+}
+
+/**
+ * Word-wrap to a pixel width. Assertions used to be truncated mid-word, which
+ * meant the one line you actually needed to read — a failure and its
+ * measurement — was the line that got cut. Wrapping costs a little vertical
+ * space and never hides a number.
+ */
+function wrapLines(g, text, maxW) {
+  const words = text.split(' ');
+  const out = [];
+  let line = '';
+  for (const word of words) {
+    const trial = line ? line + ' ' + word : word;
+    if (line && g.measureText(trial).width > maxW) { out.push(line); line = word; }
+    else line = trial;
+  }
+  if (line) out.push(line);
+  return out;
+}
+
+function drawAssertionColumns(g, x, y, w, h, list, size = 15, cols = 3) {
+  const colW = (w - (cols - 1) * 18) / cols;
+  const lh = size + 5;
+  const textW = colW - 34;
+  // Lay every entry out first, then deal the resulting lines into balanced
+  // columns — otherwise a wrapped entry pushes its column off the bottom while
+  // the next column sits half empty.
+  const blocks = [];
+  g.font = `${size}px ui-monospace, Menlo, monospace`;
+  for (const r of list) {
+    const text = r.name + (r.detail ? '  (' + r.detail + ')' : '');
+    blocks.push({ pass: r.pass, lines: wrapLines(g, text, textW) });
+  }
+  const totalLines = blocks.reduce((n, b) => n + b.lines.length, 0);
+  const perCol = Math.ceil(totalLines / cols);
+  // Hard ceiling as well as a target: balancing alone can overshoot by up to
+  // one wrapped entry per column, and an overshoot at the last column runs off
+  // the bottom of the sheet where nobody can read it.
+  const maxLines = Math.max(1, Math.floor(h / lh));
+  const limit = Math.min(perCol, maxLines);
+  g.textBaseline = 'alphabetic';
+  let c = 0, used = 0, yy = y + size;
+  for (const b of blocks) {
+    const wouldOverflow = used > 0 &&
+      (used + b.lines.length > limit || used + b.lines.length > maxLines);
+    if (wouldOverflow && c < cols - 1) { c++; used = 0; yy = y + size; }
+    const cx = x + c * (colW + 18);
+    g.font = `700 ${size}px ui-monospace, Menlo, monospace`;
+    g.fillStyle = b.pass ? C.pass : C.fail;
+    g.textAlign = 'left';
+    g.fillText(b.pass ? 'OK' : 'XX', cx, yy);
+    g.font = `${size}px ui-monospace, Menlo, monospace`;
+    g.fillStyle = b.pass ? C.ink : C.fail;
+    for (let k = 0; k < b.lines.length; k++) {
+      g.fillText(b.lines[k], cx + 30 + (k ? 10 : 0), yy + k * lh);
+    }
+    yy += b.lines.length * lh;
+    used += b.lines.length;
+  }
+}
+
+function sheetEngine(data) {
+  const W = 1700, H = 1856;
+  const { cv, g } = makeCanvas(W, H);
+  header(g, W, 'SUNSET RUNNERS — ENGINE VOICE',
+    `offline render, ${SR} Hz, unity bus gains · model "${SWEEP_CLASS}" (flat-4, turbo) · ` +
+    `idle ${ENGINE_SPECS.flat4.idle} → redline ${ENGINE_SPECS.flat4.redline} rpm`);
+  verdictBadge(g, W - 40, 60);
+
+  // ---- spectrogram -------------------------------------------------------
+  const sx = 108, sy = 150, sw = 1470, sh = 424;
+  const cols = 735, rows = 430;
+  const grid = spectrogramGrid(data.sweep.mono, SR, cols, rows, 35, 20000, 2048);
+  drawSpectrogram(g, sx, sy, sw, sh, grid, cols, rows, -92, -18);
+  drawFreqAxis(g, sx, sy, sw, sh, 35, 20000, 16);
+  g.save();
+  g.translate(30, sy + sh / 2);
+  g.rotate(-Math.PI / 2);
+  g.fillStyle = HEX.paper;
+  g.font = '16px ui-monospace, Menlo, monospace';
+  g.textAlign = 'center';
+  g.fillText('frequency (Hz, log)', 0, 0);
+  g.restore();
+  drawTimeAxis(g, sx, sy + sh, sw, SWEEP_SECONDS, 15);
+
+  // Annotate the three phases of the sweep.
+  const phase = (t0, t1, text, col, row) => {
+    const x0 = sx + sw * t0 / SWEEP_SECONDS, x1 = sx + sw * t1 / SWEEP_SECONDS;
+    const yb = sy - 10 - row * 26;
+    g.strokeStyle = col; g.lineWidth = 2.5;
+    g.beginPath(); g.moveTo(x0, yb); g.lineTo(x1, yb); g.stroke();
+    for (const xx of [x0, x1]) {
+      g.beginPath(); g.moveTo(xx, yb - 5); g.lineTo(xx, yb + 5); g.stroke();
+    }
+    g.fillStyle = col;
+    g.font = '700 15px ui-monospace, Menlo, monospace';
+    g.textAlign = 'center'; g.textBaseline = 'bottom';
+    g.fillText(text, (x0 + x1) / 2, yb - 5);
+  };
+  phase(0.05, 5.15, 'full throttle: the whole harmonic stack climbs together', HEX.popYellow, 1);
+  phase(5.25, 6.25, 'lift · overrun crackle + blow-off', HEX.popCyan, 0);
+  phase(6.35, 7.35, 'upshift · back on power', HEX.popLime, 1);
+
+  // ---- waveform ----------------------------------------------------------
+  panel(g, 108, 604, 1470, 178, 'waveform — dashed line is +/-1.0 full scale', null, 18);
+  drawWave(g, 120, 634, 1446, 136, data.sweep.mono, {});
+
+  // ---- centroid vs rpm ---------------------------------------------------
+  const px = 108, py = 810, pw = 700, ph = 340;
+  panel(g, px, py, pw, ph, 'spectral centroid vs rpm', null, 19);
+  const gx = px + 78, gy = py + 44, gw = pw - 110, gh = ph - 96;
+  g.fillStyle = '#f7edd8';
+  g.fillRect(gx, gy, gw, gh);
+  g.strokeStyle = C.grid;
+  g.lineWidth = 1;
+  const maxHz = Math.max(...data.centroid.map((d) => d.hz)) * 1.15;
+  for (let i = 0; i <= 4; i++) {
+    const yy = gy + gh - gh * i / 4;
+    g.beginPath(); g.moveTo(gx, yy); g.lineTo(gx + gw, yy); g.stroke();
+    g.fillStyle = C.inkMid;
+    g.font = '14px ui-monospace, Menlo, monospace';
+    g.textAlign = 'right'; g.textBaseline = 'middle';
+    g.fillText(Math.round(maxHz * i / 4) + ' Hz', gx - 8, yy);
+    g.fillStyle = C.grid;
+  }
+  g.strokeStyle = C.waveHi;
+  g.lineWidth = 3;
+  g.beginPath();
+  data.centroid.forEach((d, i) => {
+    const x = gx + gw * i / (data.centroid.length - 1);
+    const y = gy + gh - gh * (d.hz / maxHz);
+    if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+  });
+  g.stroke();
+  data.centroid.forEach((d, i) => {
+    const x = gx + gw * i / (data.centroid.length - 1);
+    const y = gy + gh - gh * (d.hz / maxHz);
+    g.fillStyle = C.wave;
+    g.beginPath(); g.arc(x, y, 5.5, 0, 7); g.fill();
+    g.fillStyle = C.ink;
+    g.font = '13px ui-monospace, Menlo, monospace';
+    g.textAlign = 'center'; g.textBaseline = 'top';
+    g.fillText(String(d.rpm), x, gy + gh + 8);
+    g.fillText(Math.round(d.hz) + '', x, y - 26);
+  });
+  g.fillStyle = C.inkMid;
+  g.font = '14px ui-monospace, Menlo, monospace';
+  g.textAlign = 'center';
+  g.fillText('engine speed (rpm)', gx + gw / 2, gy + gh + 30);
+  g.strokeStyle = C.inkMid; g.lineWidth = 1.2;
+  g.strokeRect(gx, gy, gw, gh);
+
+  // ---- class comparison --------------------------------------------------
+  // Three separate strips rather than three overlaid curves. Overlaying them
+  // makes the differences that matter — where each engine puts its energy —
+  // impossible to see, which defeats the point of the panel.
+  const qx = 848, qw = 730;
+  panel(g, qx, py, qw, ph, 'engine classes at 55% of redline', null, 19);
+  const cxx = qx + 66, cyy = py + 42, cww = qw - 96;
+  const stripH = (ph - 94) / 3;
+  const colors = [C.a, C.b, HEX.popOrange];
+  const lrq = Math.log(18000 / 40);
+  data.classes.forEach((cl, i) => {
+    const sy2 = cyy + i * stripH;
+    const sh2 = stripH - 8;
+    g.fillStyle = '#f7edd8';
+    g.fillRect(cxx, sy2, cww, sh2);
+    // Octave gridlines behind the curve give the eye something to compare
+    // against across the three strips.
+    g.strokeStyle = C.grid; g.lineWidth = 1;
+    for (const f of [100, 1000, 10000]) {
+      const gxx = cxx + cww * Math.log(f / 40) / lrq;
+      g.beginPath(); g.moveTo(gxx, sy2); g.lineTo(gxx, sy2 + sh2); g.stroke();
+    }
+    drawSpectrumCurve(g, cxx, sy2, cww, sh2, cl.spec, SR / 4096, 40, 18000, colors[i], -78, 0);
+    g.strokeStyle = C.inkMid; g.lineWidth = 1.1;
+    g.strokeRect(cxx, sy2, cww, sh2);
+    // Mark the firing frequency: the single number that most distinguishes a
+    // triple from an eight at the same crank speed.
+    const fFire = (cl.rpm / 60) * (ENGINE_SPECS[cl.key].cylinders / 2);
+    const fx = cxx + cww * Math.log(fFire / 40) / lrq;
+    g.strokeStyle = HEX.inkDark; g.lineWidth = 1.6;
+    g.setLineDash([4, 4]);
+    g.beginPath(); g.moveTo(fx, sy2); g.lineTo(fx, sy2 + sh2); g.stroke();
+    g.setLineDash([]);
+    g.fillStyle = colors[i];
+    g.fillRect(cxx + 6, sy2 + 6, 12, 12);
+    g.fillStyle = C.ink;
+    g.font = '700 14px ui-monospace, Menlo, monospace';
+    g.textAlign = 'left'; g.textBaseline = 'top';
+    g.fillText(`${cl.key} · ${ENGINE_SPECS[cl.key].cylinders} cyl`, cxx + 24, sy2 + 6);
+    g.font = '13px ui-monospace, Menlo, monospace';
+    g.fillStyle = C.inkMid;
+    g.textAlign = 'right';
+    g.fillText(`fire ${Math.round(fFire)} Hz · centroid ${Math.round(cl.centroid)} Hz`,
+      cxx + cww - 6, sy2 + 6);
+  });
+  g.font = '13px ui-monospace, Menlo, monospace';
+  g.fillStyle = C.inkMid;
+  g.textAlign = 'center'; g.textBaseline = 'top';
+  for (const f of [50, 100, 200, 500, 1000, 2000, 5000, 10000]) {
+    const x = cxx + cww * Math.log(f / 40) / lrq;
+    g.fillText(f >= 1000 ? (f / 1000) + 'k' : String(f), x, cyy + 3 * stripH - 2);
+  }
+
+  // ---- idle: the combustion-model proof ----------------------------------
+  const idle = data.idle;
+  const iy = 1178, ih = 268;
+  panel(g, 108, iy, 900, ih,
+    `idle at ${idle.rpm} rpm — 180 ms zoom, individual combustion events`, null, 19);
+  drawWave(g, 122, iy + 40, 872, ih - 62, idle.zoom, {});
+  // Tick off the expected firing interval so the eye can check the spacing.
+  {
+    const period = 1 / idle.fFire;
+    const secs = idle.zoom.length / SR;
+    g.strokeStyle = HEX.popCyan; g.lineWidth = 1.6;
+    g.setLineDash([3, 4]);
+    for (let k = 0; k * period < secs; k++) {
+      const x = 122 + 872 * (k * period) / secs;
+      g.beginPath(); g.moveTo(x, iy + 42); g.lineTo(x, iy + ih - 24); g.stroke();
+    }
+    g.setLineDash([]);
+    g.fillStyle = HEX.popCyan;
+    g.font = '700 14px ui-monospace, Menlo, monospace';
+    g.textAlign = 'left'; g.textBaseline = 'top';
+    g.fillText(`dashed: one firing cycle = ${(period * 1000).toFixed(1)} ms ` +
+      `(${idle.fFire.toFixed(1)} Hz)`, 130, iy + ih - 22);
+  }
+
+  panel(g, 1024, iy, 554, ih, 'idle envelope spectrum', null, 19);
+  {
+    const ex = 1084, ey = iy + 42, ew = 470, eh = ih - 88;
+    g.fillStyle = '#f7edd8';
+    g.fillRect(ex, ey, ew, eh);
+    drawSpectrumCurve(g, ex, ey, ew, eh, idle.envSpec, idle.envBinHz, 3, 300,
+      HEX.popMagenta, -34, 0);
+    const lrE = Math.log(300 / 3);
+    const fx = ex + ew * Math.log(idle.fFire / 3) / lrE;
+    g.strokeStyle = HEX.popCyan; g.lineWidth = 2;
+    g.setLineDash([5, 4]);
+    g.beginPath(); g.moveTo(fx, ey); g.lineTo(fx, ey + eh); g.stroke();
+    g.setLineDash([]);
+    g.strokeStyle = C.inkMid; g.lineWidth = 1.2;
+    g.strokeRect(ex, ey, ew, eh);
+    g.font = '13px ui-monospace, Menlo, monospace';
+    g.fillStyle = C.inkMid;
+    g.textAlign = 'center'; g.textBaseline = 'top';
+    for (const f of [5, 10, 30, 100, 300]) {
+      g.fillText(String(f), ex + ew * Math.log(f / 3) / lrE, ey + eh + 5);
+    }
+    g.textAlign = 'left';
+    g.fillStyle = C.ink;
+    g.font = '14px ui-monospace, Menlo, monospace';
+    g.fillText(`peak ${idle.firePeakHz.toFixed(1)} Hz · ${idle.fireRatio.toFixed(1)}x floor · ` +
+      `depth ${idle.modDepth.toFixed(3)}`, ex, ey + eh + 26);
+  }
+
+  // ---- engine assertions -------------------------------------------------
+  const engineAsserts = results.filter((r) => /engine|centroid|class|idle/i.test(r.name));
+  panel(g, 108, 1470, 1470, 350, 'engine assertions', null, 19);
+  drawAssertionColumns(g, 124, 1498, 1438, 306, engineAsserts, 15);
+
+  return cv;
+}
+
+function drawSfxCard(g, x, y, w, h, m) {
+  panel(g, x, y, w, h, null);
+  g.fillStyle = C.ink;
+  g.font = '700 18px ui-monospace, Menlo, monospace';
+  g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+  g.fillText(m.label, x + 10, y + 21);
+  const ok = m.peakDb >= -6 && m.peakDb <= -1 && m.clipped === 0 && m.dc <= 0.01 && m.nan === 0 && m.octaves >= 4;
+  g.font = '700 14px ui-monospace, Menlo, monospace';
+  g.fillStyle = ok ? C.pass : C.fail;
+  g.textAlign = 'right';
+  g.fillText(`${m.peakDb.toFixed(1)} dB · ${m.octaves}oct`, x + w - 10, y + 21);
+  const wy = y + 30, wh = Math.round((h - 42) * 0.42);
+  const view = m.mono.subarray(0, m.viewEnd);
+  drawWave(g, x + 8, wy, w - 16, wh, view, {});
+  g.fillStyle = C.inkMid;
+  g.font = '12px ui-monospace, Menlo, monospace';
+  g.textAlign = 'right'; g.textBaseline = 'bottom';
+  g.fillText((m.viewEnd / SR).toFixed(2) + ' s', x + w - 12, wy + wh - 3);
+  const sy2 = wy + wh + 4;
+  const sh2 = h - (sy2 - y) - 8;
+  g.fillStyle = '#f7edd8';
+  g.fillRect(x + 8, sy2, w - 16, sh2);
+  drawSpectrumCurve(g, x + 8, sy2, w - 16, sh2, m.spec, m.binHz, 40, 18000,
+    LOOP_NAMES.has(m.label) ? C.b : C.a, -72, 0);
+  g.strokeStyle = C.inkMid; g.lineWidth = 1.2;
+  g.strokeRect(x + 8, sy2, w - 16, sh2);
+}
+
+function sheetSpectrum(data, opts = {}) {
+  const cols = opts.cols || 5;
+  const cellW = opts.cellW || 296;
+  const cellH = opts.cellH || 208;
+  const gap = 16;
+  const W = 1700;
+  const gridRows = Math.ceil(data.sfx.length / cols);
+  const musicTop = 122, musicH = 348;
+  const gridTop = musicTop + musicH + 34;
+  const gridH = gridRows * cellH + (gridRows - 1) * gap;
+  const assertTop = gridTop + gridH + 30;
+  // Allow ~20% for word-wrapped entries; the column layout clamps to this box,
+  // so under-estimating here silently drops assertions off the sheet.
+  const assertH = Math.max(300, Math.ceil(results.length * 1.22 / 3) * 21 + 44);
+  const H = assertTop + assertH + 40;
+  const { cv, g } = makeCanvas(W, H);
+  header(g, W, 'SUNSET RUNNERS — SFX + MUSIC',
+    `offline render, ${SR} Hz, unity bus gains · ${data.sfx.length} named sounds ` +
+    `(${[...LOOP_NAMES].length} continuous beds) · master chain: comp → soft-clip → 24 Hz DC trap`);
+  verdictBadge(g, W - 40, 60);
+
+  // ---- music -------------------------------------------------------------
+  data.music.forEach((m, i) => {
+    const x = 40 + i * 818, w = 802;
+    panel(g, x, musicTop, w, musicH, m.label, null, 19);
+    drawWave(g, x + 12, musicTop + 32, w - 24, 86, m.mono, {});
+    const cW = 400, cR = 200;
+    const grid = spectrogramGrid(m.mono, SR, cW, cR, 45, 18000, 2048);
+    drawSpectrogram(g, x + 12, musicTop + 126, w - 24, 174, grid, cW, cR, -96, -22);
+    g.fillStyle = C.inkMid;
+    g.font = '14px ui-monospace, Menlo, monospace';
+    g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+    g.fillText(`peak ${m.peakDb.toFixed(2)} dBFS · rms ${m.rmsDb.toFixed(1)} dBFS · ` +
+      `${m.octaves} octave bands · DC ${m.dc.toFixed(5)} · centroid ${Math.round(m.centroid)} Hz`,
+      x + 12, musicTop + musicH - 12);
+  });
+
+  // ---- sfx grid ----------------------------------------------------------
+  const gridW = cols * cellW + (cols - 1) * gap;
+  const gx0 = Math.round((W - gridW) / 2);
+  data.sfx.forEach((m, i) => {
+    const r = Math.floor(i / cols), c = i % cols;
+    drawSfxCard(g, gx0 + c * (cellW + gap), gridTop + r * (cellH + gap), cellW, cellH, m);
+  });
+
+  // ---- assertion table ---------------------------------------------------
+  panel(g, 40, assertTop, W - 80, assertH, 'all assertions', null, 20);
+  drawAssertionColumns(g, 56, assertTop + 30, W - 112, assertH - 44, results, 15);
+  return cv;
+}
+
+// ---------------------------------------------------------------------------
+// Run
+// ---------------------------------------------------------------------------
+
+async function main() {
+  const t0 = performance.now();
+  const data = await renderAll();
+  status.textContent = 'measuring…';
+  await frame();
+
+  // ---- engine ------------------------------------------------------------
+  checkCommon(data.sweep, { minOctaves: 6 });
+
+  let mono = true;
+  for (let i = 1; i < data.centroid.length; i++) {
+    if (data.centroid[i].hz <= data.centroid[i - 1].hz) mono = false;
+  }
+  assert('engine: spectral centroid rises monotonically with rpm', mono,
+    data.centroid.map((d) => Math.round(d.hz)).join(' → '));
+  assert('engine: centroid spans > 2x from idle to redline',
+    data.centroid[data.centroid.length - 1].hz > data.centroid[0].hz * 2,
+    `${Math.round(data.centroid[0].hz)} → ${Math.round(data.centroid[data.centroid.length - 1].hz)} Hz`);
+
+  // ---- idle character ----------------------------------------------------
+  {
+    const m = data.idle;
+    // Idle is meant to be quiet — a car ticking over must not sit at the same
+    // level as one at redline — so the peak/RMS floors are relaxed here only.
+    checkCommon(m, { minOctaves: 5, minPeakDb: -34, minRmsDb: -56 });
+
+    // 1. The envelope must actually move. A bank of oscillators sitting at a
+    //    fixed gain would land near zero here.
+    const e = m.env;
+    let mean = 0;
+    for (let i = 0; i < e.length; i++) mean += e[i];
+    mean /= e.length;
+    let varr = 0;
+    for (let i = 0; i < e.length; i++) varr += (e[i] - mean) * (e[i] - mean);
+    varr = Math.sqrt(varr / e.length);
+    const modDepth = varr / Math.max(1e-9, mean);
+    m.modDepth = modDepth;
+    assert(`engine idle: envelope is not static (modulation ${modDepth.toFixed(3)} > 0.08)`,
+      modDepth > 0.08);
+
+    // 2. And it must move AT THE FIRING FREQUENCY — that is the difference
+    //    between "modelled combustion" and "someone put a tremolo on it".
+    const sp = m.envSpec, bin = m.envBinHz;
+    const k0 = Math.max(1, Math.round((m.fFire * 0.82) / bin));
+    const k1 = Math.round((m.fFire * 1.22) / bin);
+    let peak = 0, peakK = k0;
+    for (let k = k0; k <= k1 && k < sp.length; k++) if (sp[k] > peak) { peak = sp[k]; peakK = k; }
+    const lo = Math.max(1, Math.round(4 / bin));
+    const hi = Math.min(sp.length - 1, Math.round(220 / bin));
+    const rest = [];
+    for (let k = lo; k <= hi; k++) if (k < k0 || k > k1) rest.push(sp[k]);
+    rest.sort((a, b) => a - b);
+    const med = rest[rest.length >> 1] || 1e-9;
+    const ratio = peak / med;
+    m.firePeakHz = peakK * bin;
+    m.fireRatio = ratio;
+    assert(`engine idle: discrete firing events at ${m.firePeakHz.toFixed(1)} Hz ` +
+      `(expected ${m.fFire.toFixed(1)} Hz, ${ratio.toFixed(1)}x above the envelope floor > 4)`,
+      ratio > 4);
+
+    // 3. Idle must stay dark. A bright idle is the classic tell of a pulse
+    //    layer that is really just wideband noise wearing a costume.
+    assert(`engine idle: spectrum stays dark (centroid ${Math.round(m.centroid)} Hz < 1200)`,
+      m.centroid < 1200, `${Math.round(m.centroid)} Hz`);
+  }
+
+  // Engine classes must be measurably different, not just differently labelled.
+  const cs = data.classes;
+  for (let i = 0; i < cs.length; i++) {
+    for (let j = i + 1; j < cs.length; j++) {
+      // Cosine distance between log-spectra: 0 = identical timbre.
+      const pa = cs[i].profile, pb = cs[j].profile;
+      let sum = 0;
+      for (let k = 0; k < pa.length; k++) sum += (pa[k] - pb[k]) * (pa[k] - pb[k]);
+      const dist = Math.sqrt(sum / pa.length);
+      assert(`class ${cs[i].key} vs ${cs[j].key}: octave balance differs by ` +
+        `${dist.toFixed(1)} dB RMS (> 2.5)`, dist > 2.5);
+    }
+  }
+
+  // ---- sfx ---------------------------------------------------------------
+  for (const m of data.sfx) checkCommon(m);
+  assert(`sfx: all ${SFX_NAMES.length} contract names render`,
+    data.sfx.length === SFX_NAMES.length, `${data.sfx.length}`);
+
+  // ---- music -------------------------------------------------------------
+  for (const m of data.music) checkCommon(m, { minOctaves: 5 });
+  // A static drone would show almost no frame-to-frame variation; a real
+  // arrangement with chord changes and a groove shows a lot.
+  for (const m of data.music) {
+    const win = Math.floor(SR * 0.25);
+    const levels = [];
+    for (let i = 0; i + win <= m.mono.length; i += win) {
+      let s = 0;
+      for (let k = 0; k < win; k++) s += m.mono[i + k] * m.mono[i + k];
+      levels.push(Math.sqrt(s / win));
+    }
+    const mean = levels.reduce((a, b) => a + b, 0) / levels.length;
+    const varr = Math.sqrt(levels.reduce((a, b) => a + (b - mean) * (b - mean), 0) / levels.length);
+    assert(`${m.label}: not a static drone (rms variation ${(varr / mean).toFixed(3)} > 0.06)`,
+      varr / mean > 0.06);
+  }
+  const q = data.music[1].centroid / Math.max(1, data.music[0].centroid);
+  assert(`music: intensity 1 is brighter than intensity 0 (centroid x${q.toFixed(2)})`, q > 1.05);
+
+  // ---- default construction path ----------------------------------------
+  // The no-argument constructor is what main.js uses; make sure it survives a
+  // headless browser with no output device.
+  try {
+    const live = new AudioEngine();
+    assert('AudioEngine() constructs with the default real-time context', !!live.ok);
+    assert('AudioEngine.music exposes the contract surface',
+      !!(live.music && live.music.start && live.music.stop &&
+        live.music.setIntensity && live.music.setMode));
+    assert('AudioEngine exposes engine/play/update/dispose/setListener/setVolumes',
+      typeof live.engine === 'function' && typeof live.play === 'function' &&
+      typeof live.update === 'function' && typeof live.dispose === 'function' &&
+      typeof live.setListener === 'function' && typeof live.setVolumes === 'function');
+    live.dispose();
+  } catch (err) {
+    assert('AudioEngine() constructs with the default real-time context', false, String(err));
+  }
+
+  // ---- draw --------------------------------------------------------------
+  status.textContent = 'drawing…';
+  await frame();
+  const canvases = {
+    engine: sheetEngine(data),
+    spectrum: sheetSpectrum(data),
+  };
+  for (const k of ['engine', 'spectrum']) sheets.appendChild(canvases[k]);
+
+  const failed = results.filter((r) => !r.pass);
+  const pre = document.createElement('pre');
+  pre.style.cssText = 'padding:18px;color:#fdf6e6;font:12px/1.5 ui-monospace,monospace';
+  pre.textContent = results.map((r) =>
+    `${r.pass ? 'PASS' : 'FAIL'}  ${r.name}${r.detail ? '   [' + r.detail + ']' : ''}`).join('\n');
+  sheets.appendChild(pre);
+
+  const levels = {};
+  for (const m of [data.sweep, ...data.sfx, ...data.music]) {
+    levels[m.label] = { peak: +m.peakDb.toFixed(2), rms: +m.rmsDb.toFixed(1), oct: m.octaves };
+  }
+  window.__TEST_RESULT__ = {
+    pass: failed.length === 0,
+    total: results.length,
+    failed: failed.length,
+    failures: failed.map((r) => r.name + (r.detail ? ' [' + r.detail + ']' : '')),
+    levels,
+    centroid: data.centroid.map((d) => [d.rpm, Math.round(d.hz)]),
+    ms: Math.round(performance.now() - t0),
+  };
+  status.textContent = (failed.length === 0 ? 'PASS' : `FAIL (${failed.length})`) +
+    ` — ${results.length} assertions in ${window.__TEST_RESULT__.ms} ms`;
+
+  // ---- capture -----------------------------------------------------------
+  if (CAPTURE.enabled) {
+    const want = CAPTURE.requestedShots || ['engine', 'spectrum'];
+    const label = CAPTURE.label ? '_' + CAPTURE.label : '';
+    const written = [];
+    for (const name of want) {
+      const cvs = canvases[name];
+      if (!cvs) continue;
+      if (await postCanvas(cvs, `audio_${name}${label}`)) written.push(`audio_${name}${label}`);
+    }
+    const errs = window.__CAPTURE_ERRORS__ || [];
+    await postReport({
+      // shot.py waits for `<--report><--label>.report.json`. Posting this
+      // without the label meant the runner never found the report, fell through
+      // to its timeout path, and — worst of all — reported zero JS errors
+      // because it had nothing to read them from. The error gate only works if
+      // this string matches.
+      name: 'audio_' + (CAPTURE.label || ''),
+      shots: written,
+      errors: errs.slice(0, 60),
+      errorCount: errs.length,
+      label: CAPTURE.label,
+      test: window.__TEST_RESULT__,
+      ua: navigator.userAgent,
+    });
+    window.__CAPTURE_RESULT__ = { shots: written, errors: errs };
+    window.__CAPTURE_DONE__ = true;
+  }
+}
+
+main().catch((err) => {
+  console.error('audio test threw', err);
+  status.textContent = 'ERROR: ' + err;
+  window.__TEST_RESULT__ = { pass: false, error: String(err && err.stack || err) };
+  if (CAPTURE.enabled) {
+    postReport({
+      name: 'audio_' + (CAPTURE.label || ''), shots: [], errorCount: 1,
+      errors: [String(err && err.stack || err)],
+    }).then(() => { window.__CAPTURE_DONE__ = true; });
+  }
+});
+</script>
+</body>
+</html>

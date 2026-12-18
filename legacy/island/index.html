@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Overdrive Horizon</title>
+<link rel="icon" href="data:,">
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three/build/three.module.js",
+    "three/addons/": "./vendor/three/examples/jsm/"
+  }
+}
+</script>
+<style>
+  :root {
+    --ink: #2a2440;
+    --ink-mid: #4d4468;
+    --paper: #fdf6e6;
+    --paper-shade: #efe0c4;
+    --pop-magenta: #ff4f9a;
+    --pop-cyan: #3fe0e8;
+    --pop-yellow: #ffd23f;
+    --sky-mid: #79c0ef;
+    --haze: #fbe7cf;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #1a1730;
+    font-family: "Avenir Next", "Segoe UI", system-ui, -apple-system, sans-serif;
+    color: var(--paper);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    overscroll-behavior: none;
+    touch-action: none;
+    user-select: none; -webkit-user-select: none;
+  }
+  #game { position: fixed; inset: 0; }
+  #view { display: block; width: 100%; height: 100%; }
+  /* HUD and menu layers are owned by src/ui/*; they only need a stacking root. */
+  #hud-layer, #menu-layer {
+    position: fixed; inset: 0; pointer-events: none; z-index: 10;
+  }
+  #menu-layer { z-index: 20; }
+  #menu-layer.interactive { pointer-events: auto; }
+
+  /* ---- boot screen: painted, so the very first frame is already on-brand ---- */
+  #boot {
+    position: fixed; inset: 0; z-index: 100;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 22px;
+    background:
+      radial-gradient(120% 90% at 50% 118%, #ffd8a8 0%, #ff9d84 26%, #e0568c 52%, #6b3fa0 78%, #2f2a52 100%);
+    transition: opacity 900ms ease 120ms;
+  }
+  #boot.gone { opacity: 0; pointer-events: none; }
+  #boot::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background-image:
+      radial-gradient(1.5px 1.5px at 20% 30%, rgba(255,255,255,.20), transparent 60%),
+      radial-gradient(1.5px 1.5px at 70% 60%, rgba(255,255,255,.14), transparent 60%),
+      radial-gradient(2px 2px at 45% 80%, rgba(255,255,255,.10), transparent 60%);
+    mix-blend-mode: screen;
+  }
+  #boot-logo {
+    font-size: clamp(34px, 9vw, 92px); line-height: 1.02; text-align: center;
+    font-weight: 800; letter-spacing: .16em; text-transform: uppercase;
+    color: #fff6e2;
+    text-shadow: 0 3px 0 #b03f6a, 0 10px 34px rgba(42,36,64,.55);
+    transform: rotate(-1.6deg);
+  }
+  #boot-sub {
+    font-size: clamp(10px, 1.5vw, 14px); letter-spacing: .42em; text-transform: uppercase;
+    color: #fff0d2; opacity: .85;
+  }
+  #boot-bar {
+    width: min(340px, 62vw); height: 5px; border-radius: 99px;
+    background: rgba(42,36,64,.32); overflow: hidden;
+  }
+  #boot-bar > i {
+    display: block; height: 100%; width: 4%; border-radius: 99px;
+    background: linear-gradient(90deg, var(--pop-yellow), #fff6e2);
+    transition: width 260ms ease;
+  }
+  #boot-status {
+    font-size: 11px; letter-spacing: .18em; text-transform: uppercase;
+    color: #fff0d2; opacity: .7; min-height: 1.2em;
+  }
+  #boot-hint {
+    position: absolute; bottom: 26px; font-size: 11px; letter-spacing: .2em;
+    text-transform: uppercase; color: #fff0d2; opacity: .55;
+  }
+  #fatal {
+    position: fixed; inset: 0; z-index: 200; display: none;
+    padding: 28px; overflow: auto; background: #2a2440f2;
+  }
+  #fatal.show { display: block; }
+  #fatal h1 { font-size: 18px; letter-spacing: .1em; text-transform: uppercase; color: #ffb3c7; }
+  #fatal pre {
+    font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap; color: #ffe9c9; background: #1f1b36; padding: 14px; border-radius: 8px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #boot { transition: none; }
+  }
+</style>
+</head>
+<body>
+<div id="game">
+  <canvas id="view"></canvas>
+  <div id="hud-layer"></div>
+  <div id="menu-layer"></div>
+</div>
+
+<div id="boot">
+  <div id="boot-logo">Overdrive<br>Horizon</div>
+  <div id="boot-sub">one island, one sun, no brakes</div>
+  <div id="boot-bar"><i id="boot-fill"></i></div>
+  <div id="boot-status">waking the island…</div>
+  <div id="boot-hint">press any key or button to begin</div>
+  <script type="module">
+    /* Title-screen petals only: they live inside #boot and stop when it fades. */
+    import { Petals } from './src/fx/titlePetals.js';
+    const boot = document.getElementById('boot');
+    const fx = new Petals(70, boot);
+    let last = performance.now();
+    (function tick(now) {
+      if (!boot.isConnected || boot.classList.contains('gone')) { fx.canvas.remove(); return; }
+      fx.update(Math.min((now - last) / 1000, 0.05), 6, false);
+      last = now;
+      requestAnimationFrame(tick);
+    })(last);
+  </script>
+</div>
+
+<div id="fatal"><h1>The island failed to load</h1><pre id="fatal-msg"></pre></div>
+
+<script type="module">
+  // Surface boot failures instead of showing a blank canvas forever.
+  const fatal = (err) => {
+    const box = document.getElementById('fatal');
+    const msg = document.getElementById('fatal-msg');
+    msg.textContent = (msg.textContent ? msg.textContent + '\n\n' : '') +
+      String((err && err.stack) || err);
+    box.classList.add('show');
+    document.getElementById('boot')?.classList.add('gone');
+  };
+  window.addEventListener('error', (e) => fatal(e.error || e.message));
+  window.addEventListener('unhandledrejection', (e) => fatal(e.reason));
+
+  import('./src/main.js')
+    .then((m) => m.boot({
+      canvas: document.getElementById('view'),
+      hudLayer: document.getElementById('hud-layer'),
+      menuLayer: document.getElementById('menu-layer'),
+      boot: {
+        el: document.getElementById('boot'),
+        fill: document.getElementById('boot-fill'),
+        status: document.getElementById('boot-status'),
+      },
+    }))
+    .catch(fatal);
+</script>
+</body>
+</html>

@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>vehicle dynamics regression</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>
+  html,body{margin:0;background:#2a2440;color:#fdf6e6;font:14px/1.5 ui-monospace,Menlo,monospace}
+  canvas{display:block;margin:0 auto} pre{padding:12px}
+</style>
+</head>
+<body>
+<canvas id="cv" width="1200" height="720"></canvas>
+<pre id="log">booting…</pre>
+<script type="module">
+import * as THREE from 'three';
+import { Vehicle } from '../src/vehicle/vehicle.js';
+import { tuningFor } from '../src/vehicle/tuning.js';
+import { SURFACE, SURFACE_PROPS, HEX } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'run';
+const DT = 1 / 120;
+const UP = new THREE.Vector3(0, 1, 0);
+const AXIS_X = new THREE.Vector3(1, 0, 0);
+const tmp = new THREE.Vector3();
+const normal = new THREE.Vector3();
+
+class TestWorld {
+  constructor() {
+    this.curb = false;
+    this.wall = false;
+    this.wallX = 4;
+    this.heightfield = { height: (x, z) => this.height(x, z) };
+  }
+
+  height(x, z) {
+    if (!this.curb) return 0;
+    return z >= 12 && z <= 12.55 ? 0.16 : 0;
+  }
+
+  groundNormal(x, z, out) {
+    const e = 0.03;
+    const dx = this.height(x + e, z) - this.height(x - e, z);
+    const dz = this.height(x, z + e) - this.height(x, z - e);
+    return out.set(-dx / (2 * e), 1, -dz / (2 * e)).normalize();
+  }
+
+  raycast(origin, dir, maxDist, out) {
+    let wallT = Infinity;
+    if (this.wall && dir.x > 1e-6 && origin.x < this.wallX) {
+      const t = (this.wallX - origin.x) / dir.x;
+      if (t >= 0 && t <= maxDist) wallT = t;
+    }
+    let prevT = 0;
+    let prev = origin.y - this.height(origin.x, origin.z);
+    if (prev <= 0) {
+      out.hit = true;
+      out.distance = 0;
+      out.point.copy(origin);
+      out.point.y = this.height(origin.x, origin.z);
+      this.groundNormal(origin.x, origin.z, out.normal);
+      out.surface = SURFACE.ASPHALT;
+      out.object = null;
+      return true;
+    }
+    const steps = 40;
+    for (let i = 1; i <= steps; i++) {
+      const t = maxDist * i / steps;
+      if (wallT <= t) {
+        out.hit = true;
+        out.distance = wallT;
+        out.point.set(this.wallX, origin.y + dir.y * wallT,
+          origin.z + dir.z * wallT);
+        out.normal.set(-1, 0, 0);
+        out.surface = SURFACE.STONE;
+        out.object = { kind: 'wall' };
+        return true;
+      }
+      const x = origin.x + dir.x * t;
+      const y = origin.y + dir.y * t;
+      const z = origin.z + dir.z * t;
+      const d = y - this.height(x, z);
+      if (prev >= 0 && d <= 0) {
+        let lo = prevT, hi = t;
+        for (let j = 0; j < 12; j++) {
+          const m = (lo + hi) * 0.5;
+          const mx = origin.x + dir.x * m;
+          const my = origin.y + dir.y * m;
+          const mz = origin.z + dir.z * m;
+          if (my - this.height(mx, mz) > 0) lo = m; else hi = m;
+        }
+        out.hit = true;
+        out.distance = hi;
+        out.point.set(origin.x + dir.x * hi, origin.y + dir.y * hi,
+          origin.z + dir.z * hi);
+        out.point.y = this.height(out.point.x, out.point.z);
+        this.groundNormal(out.point.x, out.point.z, out.normal);
+        out.surface = SURFACE.ASPHALT;
+        out.object = null;
+        return true;
+      }
+      prevT = t;
+      prev = d;
+    }
+    if (wallT < Infinity) {
+      out.hit = true;
+      out.distance = wallT;
+      out.point.set(this.wallX, origin.y + dir.y * wallT,
+        origin.z + dir.z * wallT);
+      out.normal.set(-1, 0, 0);
+      out.surface = SURFACE.STONE;
+      out.object = { kind: 'wall' };
+      return true;
+    }
+    out.hit = false;
+    return false;
+  }
+
+  raycastDown(x, y, z, maxDist, out) {
+    const h = this.height(x, z);
+    if (y - h > maxDist) { out.hit = false; return false; }
+    out.hit = true;
+    out.point.set(x, h, z);
+    this.groundNormal(x, z, out.normal);
+    out.distance = y - h;
+    out.surface = SURFACE.ASPHALT;
+    out.object = null;
+    return true;
+  }
+
+  sampleGround(x, z, out) {
+    out.hit = true;
+    out.point.set(x, this.height(x, z), z);
+    this.groundNormal(x, z, out.normal);
+    out.distance = 0;
+    out.surface = SURFACE.ASPHALT;
+    out.object = null;
+    return out;
+  }
+
+  sphereContacts(center, radius, out) {
+    let n = 0;
+    const h = this.height(center.x, center.z);
+    const bottom = center.y - radius;
+    if (bottom < h) {
+      out[n++] = {
+        depth: h - bottom,
+        normal: this.groundNormal(center.x, center.z, new THREE.Vector3()),
+        point: new THREE.Vector3(center.x, h, center.z),
+        surface: SURFACE.ASPHALT,
+        object: null,
+      };
+    }
+    if (this.wall && center.x + radius > this.wallX &&
+        center.x < this.wallX + radius && center.y + radius > 0) {
+      out[n++] = {
+        depth: center.x + radius - this.wallX,
+        normal: new THREE.Vector3(-1, 0, 0),
+        point: new THREE.Vector3(this.wallX, center.y, center.z),
+        surface: SURFACE.STONE,
+        object: { kind: 'wall' },
+      };
+    }
+    return n;
+  }
+
+  surfaceProps(surface) {
+    return SURFACE_PROPS[surface] || SURFACE_PROPS[SURFACE.ASPHALT];
+  }
+
+  waterHeightAt() { return -Infinity; }
+  damageAt() { return 0; }
+  respawnPointNear(x, z, out) {
+    const r = out || { position: new THREE.Vector3(), heading: 0 };
+    r.position.set(x, this.height(x, z) + 1.1, z);
+    r.heading = 0;
+    return r;
+  }
+}
+
+const idleInput = {
+  throttle: 0, brake: 0, steer: 0, handbrake: 0, boost: 0,
+  reset: false, jump: false,
+};
+const state = { vehicles: [], elapsed: 0, frame: 0 };
+
+function makeCar(world, x = 0, y = 1.1, z = 0) {
+  const car = new Vehicle({
+    world, tuning: tuningFor('thunderhead'),
+    position: new THREE.Vector3(x, y, z), heading: 0, index: 0, isPlayer: true,
+  });
+  state.vehicles = [car];
+  return car;
+}
+
+function step(car, seconds, input, sample) {
+  const count = Math.ceil(seconds / DT);
+  for (let i = 0; i < count; i++) {
+    car.setInput(input || idleInput);
+    car.update(DT, state);
+    state.elapsed += DT;
+    state.frame++;
+    if (sample) sample(car, i * DT);
+  }
+}
+
+function settle(car) {
+  step(car, 1.5, idleInput);
+}
+
+function directionTest() {
+  const world = new TestWorld();
+  const car = makeCar(world);
+  settle(car);
+  const launchSamples = [];
+  step(car, 1.6, { ...idleInput, throttle: 1 }, (v, t) => {
+    if ((Math.round(t / DT) % 48) === 0) {
+      launchSamples.push({
+        t: +t.toFixed(2), speed: +v.velocity.dot(v.forward).toFixed(2),
+        rpm: +v.rpm.toFixed(0), gear: v.gear,
+        spin: +v.wheels[2].spin.toFixed(1), fx: +v.wheels[2].fx.toFixed(0),
+        load: +v.wheels[2].load.toFixed(0),
+      });
+    }
+  });
+  const forwardPeak = car.velocity.dot(car.forward);
+  const launchWheels = car.groundedWheels;
+  let reverseTime = Infinity;
+  let reverseGearTime = Infinity;
+  step(car, 3.0, { ...idleInput, brake: 1 }, (v, t) => {
+    if (reverseGearTime === Infinity && v.gear === -1) reverseGearTime = t;
+    if (reverseTime === Infinity && v.gear === -1 && v.velocity.dot(v.forward) < -2) reverseTime = t;
+  });
+  const reversePeak = -car.velocity.dot(car.forward);
+  let forwardTime = Infinity;
+  step(car, 2.5, { ...idleInput, throttle: 1 }, (v, t) => {
+    if (forwardTime === Infinity && v.gear > 0 && v.velocity.dot(v.forward) > 2) forwardTime = t;
+  });
+  const resumed = car.velocity.dot(car.forward);
+  car.dispose();
+  return {
+    forwardPeak, launchWheels, launchSamples, reverseGearTime, reverseTime,
+    reversePeak, forwardTime, resumed,
+  };
+}
+
+function landingTest() {
+  const world = new TestWorld();
+  const car = makeCar(world, 0, 2.05, 0);
+  car.quaternion.setFromAxisAngle(AXIS_X, -Math.PI * 0.43);
+  car.velocity.set(0, 0, 0);
+  car._updateBasis();
+  let recovered = Infinity;
+  let worstTilt = 0;
+  step(car, 2.5, idleInput, (v, t) => {
+    const tilt = Math.acos(Math.max(-1, Math.min(1, v.up.dot(UP))));
+    worstTilt = Math.max(worstTilt, tilt);
+    if (recovered === Infinity && v.up.y > 0.92 &&
+        v.groundedWheels >= 2) recovered = t;
+  });
+  const out = {
+    recovered, upY: car.up.y, wheels: car.groundedWheels,
+    worstTiltDeg: worstTilt * 180 / Math.PI, resets: car._resets,
+  };
+  car.dispose();
+  return out;
+}
+
+function bumpTest() {
+  const world = new TestWorld();
+  world.curb = true;
+  const car = makeCar(world, 0, 1.1, 0);
+  settle(car);
+  car.velocity.set(0, 0, 30);
+  let maxVy = 0;
+  let minUp = 1;
+  let minForward = Infinity;
+  let crossed = false;
+  step(car, 1.3, { ...idleInput, throttle: 0.65 }, (v) => {
+    maxVy = Math.max(maxVy, Math.abs(v.velocity.y));
+    minUp = Math.min(minUp, v.up.y);
+    minForward = Math.min(minForward, v.velocity.dot(v.forward));
+    if (v.position.z > 13) crossed = true;
+  });
+  const out = {
+    crossed, maxVy, minUp, minForward, finalZ: car.position.z,
+    resets: car._resets, recovering: car.recovering,
+  };
+  car.dispose();
+  return out;
+}
+
+function wallTest() {
+  const world = new TestWorld();
+  world.wall = true;
+  const car = makeCar(world, 0, 1.1, 0);
+  settle(car);
+  car.velocity.set(18, 0, 58);
+  let maxX = car.position.x;
+  let minPlanar = Infinity;
+  step(car, 1.0, idleInput, (v) => {
+    maxX = Math.max(maxX, v.position.x);
+    minPlanar = Math.min(minPlanar, Math.hypot(v.velocity.x, v.velocity.z));
+  });
+  const out = {
+    maxX, minPlanar, finalForward: car.velocity.z, finalSide: car.velocity.x,
+    resets: car._resets, recovering: car.recovering,
+  };
+  car.dispose();
+  return out;
+}
+
+const metrics = {
+  direction: directionTest(),
+  landing: landingTest(),
+  bump: bumpTest(),
+  wall: wallTest(),
+};
+
+const checks = [
+  ['forward launch works', metrics.direction.forwardPeak > 5, metrics.direction.forwardPeak],
+  ['forward to reverse completes', metrics.direction.reversePeak > 2 &&
+    metrics.direction.reverseTime < 2.5, metrics.direction.reverseTime],
+  ['reverse to forward completes', metrics.direction.resumed > 2 &&
+    metrics.direction.forwardTime < 1.8, metrics.direction.forwardTime],
+  ['nose-high landing self-levels promptly', metrics.landing.recovered < 0.8 &&
+    metrics.landing.upY > 0.9, metrics.landing.recovered],
+  ['curb is crossed without a launch', metrics.bump.crossed &&
+    metrics.bump.maxVy < 8 && metrics.bump.minUp > 0.55, metrics.bump.maxVy],
+  ['glancing wall impact slides instead of sticking', metrics.wall.maxX < 4.2 &&
+    metrics.wall.finalForward > 10 && !metrics.wall.recovering, metrics.wall.finalForward],
+];
+
+const lines = checks.map(([name, ok, detail]) =>
+  `${ok ? 'PASS' : 'FAIL'}  ${name} (${Number(detail).toFixed(3)})`);
+document.getElementById('log').textContent = lines.join('\n');
+
+const cv = document.getElementById('cv');
+const g = cv.getContext('2d');
+g.fillStyle = HEX.inkDark;
+g.fillRect(0, 0, cv.width, cv.height);
+g.fillStyle = HEX.paper;
+g.font = 'bold 26px ui-monospace,monospace';
+g.fillText('VEHICLE DYNAMICS REGRESSION', 36, 54);
+g.font = '18px ui-monospace,monospace';
+for (let i = 0; i < lines.length; i++) {
+  g.fillStyle = lines[i].startsWith('PASS') ? HEX.popLime : HEX.popRed;
+  g.fillText(lines[i], 42, 105 + i * 42);
+}
+g.fillStyle = HEX.paperShade;
+g.font = '14px ui-monospace,monospace';
+const raw = JSON.stringify(metrics, null, 2).split('\n');
+for (let i = 0; i < raw.length && i < 20; i++) g.fillText(raw[i], 42, 390 + i * 18);
+
+const failures = checks.filter((x) => !x[1]).map((x) => x[0]);
+const report = {
+  name: 'vehicle_dynamics_' + LABEL,
+  pass: checks.length - failures.length,
+  fail: failures.length,
+  failures,
+  metrics,
+  errors: [],
+  shots: ['vehicle_dynamics_' + LABEL],
+};
+await postCanvas(cv, 'vehicle_dynamics_' + LABEL);
+await postReport(report);
+window.__TEST_RESULT__ = report;
+window.__CAPTURE_DONE__ = true;
+</script>
+</body>
+</html>

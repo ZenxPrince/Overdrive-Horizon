@@ -1,0 +1,1762 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>camera — chase camera test bench</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Test bench for src/vehicle/camera.js.
+ *
+ * vehicle.js, vehicleVisual.js and the real island belong to other agents, so
+ * this page stands up the honest minimum of each:
+ *
+ *   - a purpose-built stunt course (long straight, 180 degree hairpin cut into
+ *     a hillside, a kicker with a real ballistic gap, a tunnel in a rock
+ *     cutting, and a building on the inside of a tight corner) baked into a
+ *     TriGrid, wrapped in the same query surface World exposes;
+ *   - a SCRIPTED car: a racing-line speed profile solved from curvature with
+ *     proper braking points, a real drift (facing decoupled from velocity)
+ *     through the hairpin, and a genuine parabola over the jump. Scripting the
+ *     car is deliberate — the camera is what is on trial, and a scripted car
+ *     makes every plot reproducible to the frame.
+ *
+ * Shots
+ *   springtrace  car path vs camera path from above + the look-at target
+ *   fovramp      FOV, speed and camera roll against time
+ *   clearance    tunnel section, top and side, with the occlusion rays drawn
+ *   modes        the same moment in all six camera modes
+ *
+ * Assertions (printed on every plot, and console.error'd on failure so the
+ * capture harness exits non-zero):
+ *   no-clip      camera sphere never intersects geometry, boom never occluded
+ *   max-jump     no frame-to-frame camera move over 3 m
+ *   fov-ramp     FOV monotonic with speed, 58 deg at rest, 88 at top speed
+ *   settle       recovers from a step change inside 0.5 s
+ */
+
+import * as THREE from 'three';
+import { CAPTURE, runCaptureSequence, captureBanner, nextFrame } from '../src/dev/capture.js';
+import { HEX, TIME_OF_DAY, SURFACE } from '../src/art/palette.js';
+import { TriGrid } from '../src/core/trimesh.js';
+import { ChaseCamera } from '../src/vehicle/camera.js';
+import { bus, EV } from '../src/core/events.js';
+import { clamp, clamp01, lerp, smoothstep, fbm2 } from '../src/core/rng.js';
+import { createToonMaterial, updateToonUniforms, TOON_GLOBALS } from '../src/art/toon.js';
+import { Tex } from '../src/core/assets.js';
+
+const PRESET = TIME_OF_DAY.goldenAfternoon;
+const LIN = (h) => new THREE.Color(h).convertSRGBToLinear();
+const GRAV = 22;
+const DT = 1 / 60;
+const W = CAPTURE.enabled ? CAPTURE.width : 1600;
+const H = CAPTURE.enabled ? CAPTURE.height : 900;
+
+// ===========================================================================
+// 1. The course centreline
+// ===========================================================================
+
+const MARK = {};
+const PATH = [];
+
+(function buildPath() {
+  let x = 0, z = 0, h = 0, s = 0;
+  const push = (curv) => PATH.push({ x, z, h, s, curv, gy: 0, y: 0, air: false, carve: 1 });
+  push(0);
+  const straight = (L) => {
+    for (let i = 0; i < L; i++) {
+      x += Math.sin(h); z += Math.cos(h); s += 1; push(0);
+    }
+  };
+  /** dir = +1 turns right (yaw increasing), -1 turns left. */
+  const turn = (deg, R, dir) => {
+    const L = Math.round(deg * Math.PI / 180 * R);
+    for (let i = 0; i < L; i++) {
+      h += dir / R; x += Math.sin(h); z += Math.cos(h); s += 1; push(dir / R);
+    }
+  };
+  const at = () => PATH.length - 1;
+
+  MARK.start = at();
+  straight(215);                     // the long straight: full-throttle FOV ramp
+  MARK.hairpinIn = at();
+  turn(180, 24, +1);                 // hairpin around a hillside
+  MARK.hairpinOut = at();
+  straight(46);
+  MARK.rampIn = at();
+  straight(14);                      // the kicker
+  MARK.rampOut = at();
+  straight(50);                      // the gap the car flies over
+  MARK.airOut = at();
+  straight(34);
+  MARK.tunnelIn = at();
+  straight(62);                      // tunnel through the ridge
+  MARK.tunnelOut = at();
+  straight(34);
+  turn(90, 34, -1);
+  straight(56);
+  MARK.cornerIn = at();
+  turn(90, 17, +1);                  // tight corner around a building
+  MARK.cornerOut = at();
+  straight(78);
+  MARK.end = at();
+})();
+
+// Landmarks derived from the path, so the scenery is always where the road is.
+const hairpinMid = PATH[(MARK.hairpinIn + MARK.hairpinOut) >> 1];
+const hairpinHill = {
+  x: hairpinMid.x - Math.sin(hairpinMid.h + Math.PI / 2) * 24,
+  z: hairpinMid.z - Math.cos(hairpinMid.h + Math.PI / 2) * 24,
+};
+const tunnelMid = PATH[(MARK.tunnelIn + MARK.tunnelOut) >> 1];
+const cornerMid = PATH[(MARK.cornerIn + MARK.cornerOut) >> 1];
+const cornerHub = {
+  x: cornerMid.x + Math.sin(cornerMid.h + Math.PI / 2) * 17,
+  z: cornerMid.z + Math.cos(cornerMid.h + Math.PI / 2) * 17,
+};
+
+const HILLS = [
+  // The hill the hairpin wraps around.
+  { x: hairpinHill.x, z: hairpinHill.z, sx: 30, sz: 30, h: 19 },
+  // The ridge the road cuts through, elongated across the road.
+  {
+    x: tunnelMid.x, z: tunnelMid.z,
+    sx: Math.abs(Math.cos(tunnelMid.h)) * 90 + 26,
+    sz: Math.abs(Math.sin(tunnelMid.h)) * 90 + 26,
+    h: 15,
+  },
+  { x: -120, z: 120, sx: 90, sz: 70, h: 12 },
+  { x: 250, z: 250, sx: 120, sz: 90, h: 16 },
+];
+
+function baseHeight(x, z) {
+  let y = 9 * (fbm2(x * 0.0031, z * 0.0031, 4) - 0.5)
+        + 3.2 * (fbm2(x * 0.0125, z * 0.0125, 3) - 0.5);
+  for (let i = 0; i < HILLS.length; i++) {
+    const m = HILLS[i];
+    const dx = (x - m.x) / m.sx, dz = (z - m.z) / m.sz;
+    y += m.h * Math.exp(-(dx * dx + dz * dz) * 0.5);
+  }
+  return y;
+}
+
+// Road profile: the raw ground under the centreline, smoothed hard so the road
+// never has a kink in it, and with the tunnel ridge ignored so the road bores
+// through it instead of climbing over.
+(function profileRoad() {
+  const raw = new Float64Array(PATH.length);
+  const ridge = HILLS[1];
+  for (let i = 0; i < PATH.length; i++) {
+    const p = PATH[i];
+    const dx = (p.x - ridge.x) / ridge.sx, dz = (p.z - ridge.z) / ridge.sz;
+    raw[i] = baseHeight(p.x, p.z) - ridge.h * Math.exp(-(dx * dx + dz * dz) * 0.5);
+  }
+  const R = 34;
+  for (let i = 0; i < PATH.length; i++) {
+    let sum = 0, n = 0;
+    for (let k = -R; k <= R; k++) {
+      const j = clamp(i + k, 0, PATH.length - 1);
+      const w = 1 - Math.abs(k) / (R + 1);
+      sum += raw[j] * w; n += w;
+    }
+    PATH[i].gy = sum / n;
+    PATH[i].y = PATH[i].gy;
+  }
+})();
+
+// The kicker and the ballistic arc over the gap.
+const RAMP_H = 2.0;
+const LAUNCH_V = 42;
+(function buildJump() {
+  const L = MARK.rampOut - MARK.rampIn;
+  for (let i = MARK.rampIn; i <= MARK.rampOut; i++) {
+    const u = (i - MARK.rampIn) / L;
+    PATH[i].y = PATH[i].gy + RAMP_H * u * u;   // parabolic kicker: C1 lead-in
+  }
+  // Launch state at the lip.
+  const slope = 2 * RAMP_H / L;                 // dy/ds at u = 1
+  const pitch = Math.atan(slope);
+  const vh = LAUNCH_V * Math.cos(pitch);
+  const vy0 = LAUNCH_V * Math.sin(pitch);
+  const y0 = PATH[MARK.rampOut].y;
+  for (let i = MARK.rampOut + 1; i <= MARK.airOut; i++) {
+    const dist = i - MARK.rampOut;
+    const t = dist / vh;
+    const y = y0 + vy0 * t - 0.5 * GRAV * t * t;
+    if (y <= PATH[i].gy) { MARK.landAt = i; break; }
+    PATH[i].y = y;
+    PATH[i].air = true;
+    MARK.landAt = i + 1;
+  }
+})();
+
+// ===========================================================================
+// 2. Terrain carving around the road
+// ===========================================================================
+
+const CARVE_FULL = 8.5, CARVE_OUT = 26;
+const CELL = 24;
+const pathCells = new Map();
+for (let i = 0; i < PATH.length; i += 2) {
+  const p = PATH[i];
+  const key = Math.floor(p.x / CELL) * 8192 + Math.floor(p.z / CELL);
+  let arr = pathCells.get(key);
+  if (!arr) pathCells.set(key, (arr = []));
+  arr.push(i);
+}
+
+const _near = { d: 1e9, gy: 0, idx: 0 };
+function nearestPath(x, z) {
+  const cx = Math.floor(x / CELL), cz = Math.floor(z / CELL);
+  let best = 1e9, bi = -1;
+  for (let ox = -2; ox <= 2; ox++) {
+    for (let oz = -2; oz <= 2; oz++) {
+      const arr = pathCells.get((cx + ox) * 8192 + (cz + oz));
+      if (!arr) continue;
+      for (let k = 0; k < arr.length; k++) {
+        const p = PATH[arr[k]];
+        const dx = p.x - x, dz = p.z - z;
+        const d = dx * dx + dz * dz;
+        if (d < best) { best = d; bi = arr[k]; }
+      }
+    }
+  }
+  _near.d = bi < 0 ? 1e9 : Math.sqrt(best);
+  _near.idx = bi;
+  _near.gy = bi < 0 ? 0 : PATH[bi].gy;
+  return _near;
+}
+
+function groundHeight(x, z) {
+  const n = nearestPath(x, z);
+  const base = baseHeight(x, z);
+  if (n.d > CARVE_OUT) return base;
+  return lerp(base, n.gy, smoothstep(CARVE_OUT, CARVE_FULL, n.d));
+}
+
+// ===========================================================================
+// 3. Scene, meshes, collision
+// ===========================================================================
+
+const scene = new THREE.Scene();
+const tri = new TriGrid(8);
+const disposables = [];
+
+function addToCollision(mesh, surface) {
+  mesh.updateMatrixWorld(true);
+  tri.addGeometry(mesh.geometry, mesh.matrixWorld, surface, mesh);
+}
+
+const bounds = (() => {
+  let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
+  for (const p of PATH) {
+    x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x);
+    z0 = Math.min(z0, p.z); z1 = Math.max(z1, p.z);
+  }
+  return { x0: x0 - 70, x1: x1 + 70, z0: z0 - 70, z1: z1 + 70 };
+})();
+
+function buildTerrain() {
+  const step = 2.5;
+  const nx = Math.ceil((bounds.x1 - bounds.x0) / step);
+  const nz = Math.ceil((bounds.z1 - bounds.z0) / step);
+  const geo = new THREE.PlaneGeometry(nx * step, nz * step, nx, nz);
+  geo.rotateX(-Math.PI / 2);
+  geo.translate((bounds.x0 + bounds.x1) / 2, 0, (bounds.z0 + bounds.z1) / 2);
+  const pos = geo.attributes.position;
+  const col = new Float32Array(pos.count * 3);
+  const cLit = LIN(HEX.grassLit), cMid = LIN(HEX.grassMid);
+  const cDeep = LIN(HEX.grassDeep), cRock = LIN(HEX.rock);
+  const c = new THREE.Color();
+  const hs = new Float32Array(pos.count);
+  for (let i = 0; i < pos.count; i++) {
+    hs[i] = groundHeight(pos.getX(i), pos.getZ(i));
+    pos.setY(i, hs[i]);
+  }
+  for (let i = 0; i < pos.count; i++) {
+    const row = (i / (nx + 1)) | 0, cl = i % (nx + 1);
+    const hx = hs[Math.min(i + 1, pos.count - 1)] - hs[Math.max(i - 1, 0)];
+    const hz = hs[Math.min(i + nx + 1, pos.count - 1)] - hs[Math.max(i - nx - 1, 0)];
+    const slope = clamp01(Math.hypot(hx, hz) / (step * 2) * 1.5);
+    const band = clamp01(hs[i] / 22 + 0.15);
+    c.copy(cMid).lerp(cLit, clamp01(0.55 - band * 0.5) + 0.15 * Math.sin(cl * 0.7 + row * 0.4));
+    c.lerp(cDeep, clamp01(band * 0.8));
+    c.lerp(cRock, slope * 0.85);
+    col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+  }
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  geo.computeVertexNormals();
+  const mat = createToonMaterial({
+    color: new THREE.Color(1, 1, 1), map: Tex.get('grassPainted'),
+    vertexColors: true, steps: 3, roughness: 0.96, rimStrength: 0.25, cache: false,
+  });
+  mat.map.repeat.set(nx * step / 14, nz * step / 14);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  addToCollision(mesh, SURFACE.GRASS);
+  disposables.push(geo, mat);
+  return mesh;
+}
+
+const HALF_W = 5.0;
+function stationFrame(i, out) {
+  const p = PATH[clamp(i, 0, PATH.length - 1)];
+  out.rx = Math.cos(p.h); out.rz = -Math.sin(p.h);   // right = up x forward
+  return p;
+}
+
+function buildRoad() {
+  const verts = [], cols = [], uvs = [], idx = [];
+  const f = { rx: 0, rz: 0 };
+  const cAsp = LIN(HEX.asphalt), cWorn = LIN(HEX.asphaltWorn);
+  const c = new THREE.Color();
+  for (let i = 0; i < PATH.length; i++) {
+    const p = stationFrame(i, f);
+    // The road stays on the ground; only the kicker lifts off it.
+    const inRamp = i >= MARK.rampIn && i <= MARK.rampOut;
+    const y = (inRamp ? p.y : p.gy) + 0.05;
+    for (let side = -1; side <= 1; side += 2) {
+      verts.push(p.x + f.rx * HALF_W * side, y, p.z + f.rz * HALF_W * side);
+      uvs.push(side * 0.5 + 0.5, p.s / 9);
+      c.copy(cAsp).lerp(cWorn, 0.25 + 0.2 * Math.sin(p.s * 0.13));
+      cols.push(c.r, c.g, c.b);
+    }
+    if (i > 0) {
+      const a = (i - 1) * 2;
+      idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  const mat = createToonMaterial({
+    color: new THREE.Color(1, 1, 1), map: Tex.get('asphalt'), vertexColors: true,
+    steps: 3, roughness: 0.94, rimStrength: 0.2, cache: false,
+  });
+  mat.map.repeat.set(1, 1);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  addToCollision(mesh, SURFACE.ASPHALT);
+  disposables.push(geo, mat);
+
+  // Kicker cheeks, so the ramp is a solid object and not a floating carpet.
+  const rv = [], ri = [];
+  for (let i = MARK.rampIn; i <= MARK.rampOut; i++) {
+    const p = stationFrame(i, f);
+    for (let side = -1; side <= 1; side += 2) {
+      rv.push(p.x + f.rx * HALF_W * side, p.y + 0.05, p.z + f.rz * HALF_W * side);
+      rv.push(p.x + f.rx * HALF_W * side, p.gy - 0.1, p.z + f.rz * HALF_W * side);
+    }
+    if (i > MARK.rampIn) {
+      const a = (i - MARK.rampIn - 1) * 4;
+      ri.push(a, a + 1, a + 4, a + 1, a + 5, a + 4);
+      ri.push(a + 2, a + 6, a + 3, a + 3, a + 6, a + 7);
+    }
+  }
+  const rgeo = new THREE.BufferGeometry();
+  rgeo.setAttribute('position', new THREE.Float32BufferAttribute(rv, 3));
+  rgeo.setIndex(ri);
+  rgeo.computeVertexNormals();
+  const rmat = createToonMaterial({
+    color: LIN(HEX.wood), map: Tex.get('woodPlank'), steps: 3, roughness: 0.9, cache: false,
+  });
+  const rmesh = new THREE.Mesh(rgeo, rmat);
+  rmesh.castShadow = rmesh.receiveShadow = true;
+  scene.add(rmesh);
+  addToCollision(rmesh, SURFACE.WOOD);
+  disposables.push(rgeo, rmat);
+
+  // Centre line, a hair above the tarmac.
+  const lv = [], luv = [], li = [];
+  for (let i = 0; i < PATH.length; i++) {
+    const p = stationFrame(i, f);
+    const inRamp = i >= MARK.rampIn && i <= MARK.rampOut;
+    const y = (inRamp ? p.y : p.gy) + 0.075;
+    for (let side = -1; side <= 1; side += 2) {
+      lv.push(p.x + f.rx * 0.22 * side, y, p.z + f.rz * 0.22 * side);
+      luv.push(side * 0.5 + 0.5, p.s / 7);
+    }
+    if (i > 0) {
+      const a = (i - 1) * 2;
+      li.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+  }
+  const lgeo = new THREE.BufferGeometry();
+  lgeo.setAttribute('position', new THREE.Float32BufferAttribute(lv, 3));
+  lgeo.setAttribute('uv', new THREE.Float32BufferAttribute(luv, 2));
+  lgeo.setIndex(li);
+  lgeo.computeVertexNormals();
+  const lmat = createToonMaterial({
+    color: LIN(HEX.roadLine), map: Tex.get('roadLineDash'), transparent: true,
+    steps: 2, roughness: 0.9, outline: false, cache: false,
+  });
+  lmat.depthWrite = false;
+  const lmesh = new THREE.Mesh(lgeo, lmat);
+  lmesh.renderOrder = 2;
+  scene.add(lmesh);
+  disposables.push(lgeo, lmat);
+}
+
+const ARCH_R = 6.2, ARCH_T = 1.4;
+function buildTunnel() {
+  const seg = 14;
+  const verts = [], idx = [], cols = [];
+  const f = { rx: 0, rz: 0 };
+  const cIn = LIN(HEX.rockDeep), cOut = LIN(HEX.rock);
+  const stations = [];
+  for (let i = MARK.tunnelIn; i <= MARK.tunnelOut; i += 2) stations.push(i);
+  const ring = (i, R) => {
+    const p = stationFrame(i, f);
+    const base = [];
+    for (let k = 0; k <= seg; k++) {
+      const a = Math.PI * k / seg;
+      base.push(
+        p.x + f.rx * Math.cos(a) * R,
+        p.gy + Math.sin(a) * R,
+        p.z + f.rz * Math.cos(a) * R);
+    }
+    return base;
+  };
+  const pushRing = (arr, dark) => {
+    for (let k = 0; k <= seg; k++) {
+      verts.push(arr[k * 3], arr[k * 3 + 1], arr[k * 3 + 2]);
+      const c = dark ? cIn : cOut;
+      cols.push(c.r, c.g, c.b);
+    }
+  };
+  // inner bore
+  for (let n = 0; n < stations.length; n++) {
+    pushRing(ring(stations[n], ARCH_R), true);
+    if (n > 0) {
+      const a = (n - 1) * (seg + 1), b = n * (seg + 1);
+      for (let k = 0; k < seg; k++) {
+        idx.push(a + k, b + k, a + k + 1, a + k + 1, b + k, b + k + 1);
+      }
+    }
+  }
+  const innerCount = stations.length * (seg + 1);
+  // outer shell
+  for (let n = 0; n < stations.length; n++) {
+    pushRing(ring(stations[n], ARCH_R + ARCH_T), false);
+    if (n > 0) {
+      const a = innerCount + (n - 1) * (seg + 1), b = innerCount + n * (seg + 1);
+      for (let k = 0; k < seg; k++) {
+        idx.push(a + k, a + k + 1, b + k, a + k + 1, b + k + 1, b + k);
+      }
+    }
+  }
+  // portal faces
+  for (const n of [0, stations.length - 1]) {
+    const a = n * (seg + 1), b = innerCount + n * (seg + 1);
+    for (let k = 0; k < seg; k++) {
+      if (n === 0) idx.push(a + k, a + k + 1, b + k, a + k + 1, b + k + 1, b + k);
+      else idx.push(a + k, b + k, a + k + 1, a + k + 1, b + k, b + k + 1);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  const mat = createToonMaterial({
+    color: new THREE.Color(1, 1, 1), map: Tex.get('cobble'), vertexColors: true,
+    steps: 3, roughness: 0.95, side: THREE.DoubleSide, rimStrength: 0.2, cache: false,
+  });
+  mat.side = THREE.DoubleSide;
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.castShadow = mesh.receiveShadow = true;
+  scene.add(mesh);
+  addToCollision(mesh, SURFACE.STONE);
+  disposables.push(geo, mat);
+}
+
+function buildBuilding() {
+  const g = new THREE.Group();
+  const y = groundHeight(cornerHub.x, cornerHub.z);
+  const bodyGeo = new THREE.BoxGeometry(21, 13, 21);
+  const bodyMat = createToonMaterial({
+    color: LIN(HEX.wallCream), map: Tex.get('plaster'), steps: 3,
+    roughness: 0.92, rimStrength: 0.35, cache: false,
+  });
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  body.position.set(cornerHub.x, y + 6.0, cornerHub.z);
+  body.castShadow = body.receiveShadow = true;
+  g.add(body);
+  const roofGeo = new THREE.BoxGeometry(23.5, 1.1, 23.5);
+  const roofMat = createToonMaterial({
+    color: LIN(HEX.roofTerracotta), map: Tex.get('roofTile'), steps: 3,
+    roughness: 0.85, rimStrength: 0.4, cache: false,
+  });
+  const roof = new THREE.Mesh(roofGeo, roofMat);
+  roof.position.set(cornerHub.x, y + 13.0, cornerHub.z);
+  roof.castShadow = true;
+  g.add(roof);
+  scene.add(g);
+  addToCollision(body, SURFACE.STONE);
+  addToCollision(roof, SURFACE.STONE);
+  disposables.push(bodyGeo, bodyMat, roofGeo, roofMat);
+  return { x: cornerHub.x, z: cornerHub.z, half: 10.5, y0: y, y1: y + 13.5 };
+}
+
+function buildSky() {
+  const geo = new THREE.SphereGeometry(2400, 36, 24);
+  const pos = geo.attributes.position;
+  const col = new Float32Array(pos.count * 3);
+  const zen = LIN(HEX.skyZenith), mid = LIN(HEX.skyMid);
+  const hor = LIN(HEX.skyHorizon), haze = LIN(HEX.skyHaze);
+  const c = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const t = clamp01(pos.getY(i) / 2400 * 0.5 + 0.5);
+    if (t > 0.62) c.copy(mid).lerp(zen, (t - 0.62) / 0.38);
+    else if (t > 0.505) c.copy(hor).lerp(mid, (t - 0.505) / 0.115);
+    else c.copy(haze).lerp(hor, clamp01((t - 0.44) / 0.065));
+    col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+  }
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  const mat = new THREE.MeshBasicMaterial({
+    vertexColors: true, side: THREE.BackSide, fog: false, depthWrite: false,
+  });
+  const dome = new THREE.Mesh(geo, mat);
+  dome.renderOrder = -10;
+  scene.add(dome);
+  disposables.push(geo, mat);
+}
+
+/** Stand-in for vehicleVisual.js: enough car to judge framing by. */
+function buildCarProxy() {
+  const g = new THREE.Group();
+  const paint = LIN('#e0473f'), shade = LIN('#8f2f4a');
+  const bodyMat = createToonMaterial({
+    color: paint, shadeColor: shade, steps: 3, roughness: 0.4,
+    rimStrength: 0.8, cache: false,
+  });
+  const glassMat = createToonMaterial({
+    color: LIN('#9dc9f5'), steps: 2, roughness: 0.15, rimStrength: 1.0,
+    transparent: true, opacity: 0.72, cache: false,
+  });
+  const tyreMat = createToonMaterial({
+    color: LIN('#3a3552'), steps: 2, roughness: 0.95, cache: false,
+  });
+  const lowGeo = new THREE.BoxGeometry(1.86, 0.62, 4.3);
+  const low = new THREE.Mesh(lowGeo, bodyMat);
+  low.position.y = 0.58;
+  g.add(low);
+  const cabGeo = new THREE.BoxGeometry(1.62, 0.56, 2.1);
+  const cab = new THREE.Mesh(cabGeo, glassMat);
+  cab.position.set(0, 1.10, -0.16);
+  g.add(cab);
+  const noseGeo = new THREE.BoxGeometry(1.7, 0.30, 1.1);
+  const nose = new THREE.Mesh(noseGeo, bodyMat);
+  nose.position.set(0, 0.42, 2.0);
+  g.add(nose);
+  const wingGeo = new THREE.BoxGeometry(1.75, 0.10, 0.44);
+  const wing = new THREE.Mesh(wingGeo, bodyMat);
+  wing.position.set(0, 1.12, -2.02);
+  g.add(wing);
+  const wheelGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.32, 16);
+  wheelGeo.rotateZ(Math.PI / 2);
+  for (const sx of [-0.92, 0.92]) {
+    for (const sz of [1.35, -1.35]) {
+      const w = new THREE.Mesh(wheelGeo, tyreMat);
+      w.position.set(sx, 0.42, sz);
+      g.add(w);
+    }
+  }
+  g.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  scene.add(g);
+  disposables.push(lowGeo, cabGeo, noseGeo, wingGeo, wheelGeo, bodyMat, glassMat, tyreMat);
+  return g;
+}
+
+// ===========================================================================
+// 4. The minimal World the camera queries
+// ===========================================================================
+
+function makeHit() {
+  return {
+    hit: false, point: new THREE.Vector3(), normal: new THREE.Vector3(0, 1, 0),
+    distance: Infinity, surface: 0, object: null,
+  };
+}
+const _wh = makeHit();
+const _wdown = new THREE.Vector3(0, -1, 0);
+const _worigin = new THREE.Vector3();
+
+const world = {
+  tri,
+  raycast(origin, dir, maxDist, out) { return tri.raycast(origin, dir, maxDist, out); },
+  raycastDown(x, y, z, maxDist, out, lift = 0.6) {
+    _worigin.set(x, y + lift, z);
+    const ok = tri.raycast(_worigin, _wdown, maxDist + lift, out);
+    if (ok) out.distance -= lift;
+    return ok;
+  },
+  sampleGround(x, z, out) {
+    if (world.raycastDown(x, 400, z, 900, out)) return out;
+    out.hit = true;
+    out.point.set(x, groundHeight(x, z), z);
+    out.normal.set(0, 1, 0);
+    out.surface = SURFACE.GRASS;
+    return out;
+  },
+  sphereContacts(center, radius, out) { return tri.sphereContacts(center, radius, out); },
+  surfaceProps() { return { grip: 1, rollDrag: 1, rumble: 0, skid: 1 }; },
+};
+
+// ===========================================================================
+// 5. The scripted car
+// ===========================================================================
+
+const vLimit = new Float64Array(PATH.length);
+const vProfile = new Float64Array(PATH.length);
+(function solveSpeeds() {
+  const LAT = 21, BRAKE = 17, ACCEL = 12, VMAX = 84;
+  for (let i = 0; i < PATH.length; i++) {
+    const k = Math.abs(PATH[i].curv);
+    vLimit[i] = k > 1e-6 ? clamp(Math.sqrt(LAT / k), 9, VMAX) : VMAX;
+  }
+  // Hold the approach to the kicker at the speed the jump was designed for.
+  for (let i = MARK.rampIn - 80; i <= MARK.airOut; i++) {
+    if (i >= 0) vLimit[i] = Math.min(vLimit[i], LAUNCH_V);
+  }
+  vProfile[PATH.length - 1] = vLimit[PATH.length - 1];
+  for (let i = PATH.length - 2; i >= 0; i--) {
+    vProfile[i] = Math.min(vLimit[i], Math.sqrt(vProfile[i + 1] * vProfile[i + 1] + 2 * BRAKE));
+  }
+  vProfile[0] = 0;
+  for (let i = 1; i < PATH.length; i++) {
+    vProfile[i] = Math.min(vProfile[i], Math.sqrt(vProfile[i - 1] * vProfile[i - 1] + 2 * ACCEL));
+  }
+  // Airborne: horizontal speed is conserved, so the total scales with pitch.
+  for (let i = MARK.rampOut; i <= MARK.landAt; i++) {
+    const a = PATH[Math.max(i - 1, 0)], b = PATH[Math.min(i + 1, PATH.length - 1)];
+    const pitch = Math.atan2(b.y - a.y, 2);
+    vProfile[i] = LAUNCH_V * Math.cos(Math.atan(2 * RAMP_H / (MARK.rampOut - MARK.rampIn)))
+      / Math.max(0.35, Math.cos(pitch));
+  }
+})();
+
+const COURSE_LEN = PATH[PATH.length - 1].s;
+
+class ScriptCar {
+  constructor() {
+    this.position = new THREE.Vector3();
+    this.quaternion = new THREE.Quaternion();
+    this.velocity = new THREE.Vector3();
+    this.forward = new THREE.Vector3(0, 0, 1);
+    this.up = new THREE.Vector3(0, 1, 0);
+    this.right = new THREE.Vector3(1, 0, 0);
+    this.speed = 0;
+    this.speedKmh = 0;
+    this.onGround = true;
+    this.airTime = 0;
+    this.drifting = false;
+    this.driftAngle = 0;
+    this.driftIntensity = 0;
+    this.boosting = false;
+    this.boostAmount = 1;
+    this.wrecked = false;
+    this.s = 0;
+    this.t = 0;
+    this._euler = new THREE.Euler(0, 0, 0, 'YXZ');
+    this._wasAir = false;
+    this._boosted = false;
+    this.setS(0);
+  }
+
+  /** Station lookup with linear interpolation between the 1 m samples. */
+  _sample(s) {
+    const f = clamp(s, 0, COURSE_LEN);
+    const i = Math.min(PATH.length - 2, Math.floor(f));
+    const u = f - i;
+    const a = PATH[i], b = PATH[i + 1];
+    return { i, u, a, b };
+  }
+
+  setS(s, emit = false) {
+    this.s = clamp(s, 0, COURSE_LEN);
+    const { i, u, a, b } = this._sample(this.s);
+    this.position.set(lerp(a.x, b.x, u), lerp(a.y, b.y, u), lerp(a.z, b.z, u));
+    this.position.y += 0.62;                      // wheel radius: car sits on it
+    this.speed = lerp(vProfile[i], vProfile[i + 1], u);
+    this.speedKmh = this.speed * 3.6;
+
+    // Heading of travel, and the 3D tangent (which carries the jump's pitch).
+    let dh = b.h - a.h;
+    while (dh > Math.PI) dh -= Math.PI * 2;
+    while (dh < -Math.PI) dh += Math.PI * 2;
+    const heading = a.h + dh * u;
+    const dy = b.y - a.y;
+    const pitch = Math.atan2(dy, 1);
+
+    // Drift: the tyres give up when the corner asks for more than they have,
+    // and the nose points further into the turn than the car is travelling.
+    const curv = lerp(a.curv, b.curv, u);
+    const demand = Math.abs(curv) * this.speed * this.speed / 21;
+    this.driftIntensity = clamp01((demand - 0.62) / 0.30);
+    this.drifting = this.driftIntensity > 0.15;
+    this.driftAngle = this.driftIntensity * 0.42 * Math.sign(curv || 1);
+
+    this.velocity.set(
+      Math.sin(heading) * Math.cos(pitch), Math.sin(pitch), Math.cos(heading) * Math.cos(pitch))
+      .multiplyScalar(this.speed);
+
+    const air = a.air || b.air;
+    this.onGround = !air;
+    if (air) this.airTime += DT; else this.airTime = 0;
+
+    // Facing = travel + drift yaw, with a little roll into the corner.
+    this._euler.set(air ? pitch * 0.6 : pitch, heading + this.driftAngle,
+      -curv * this.speed * 0.018);
+    this.quaternion.setFromEuler(this._euler);
+    this.forward.set(0, 0, 1).applyQuaternion(this.quaternion);
+    this.up.set(0, 1, 0).applyQuaternion(this.quaternion);
+    this.right.set(1, 0, 0).applyQuaternion(this.quaternion);
+
+    this.boosting = this.s > 40 && this.s < 190;
+    if (emit) {
+      if (air && !this._wasAir) bus.emit(EV.CAR_AIRBORNE, { vehicle: this, speed: this.speed });
+      if (!air && this._wasAir) {
+        bus.emit(EV.CAR_LANDED, {
+          vehicle: this, airTime: this.airTime, speed: this.speed,
+          point: this.position, hard: true,
+        });
+      }
+      if (this.boosting && !this._boosted) {
+        this._boosted = true;
+        bus.emit(EV.BOOST_START, { vehicle: this });
+      }
+      this._wasAir = air;
+    } else {
+      this._wasAir = air;
+    }
+  }
+
+  step(dt, emit = true) {
+    this.t += dt;
+    this.setS(this.s + this.speed * dt, emit);
+    return this.s < COURSE_LEN - 1;
+  }
+
+  reset() {
+    this.s = 0; this.t = 0; this.airTime = 0;
+    this._wasAir = false; this._boosted = false;
+    this.setS(0);
+  }
+}
+
+// ===========================================================================
+// 6. Recording a run
+// ===========================================================================
+
+const probeCam = new THREE.PerspectiveCamera(58, W / H, 0.25, 4000);
+const _pv = new THREE.Vector3();
+const _pd = new THREE.Vector3();
+const _clipHit = makeHit();
+const _clipContacts = [];
+
+/** Is the camera inside, or looking through, the world? */
+function clipCheck(camPos, carPos, pivotUp) {
+  if (tri.sphereContacts(camPos, 0.30, _clipContacts) > 0) return 'inside';
+  _pv.copy(carPos); _pv.y += pivotUp;
+  _pd.subVectors(camPos, _pv);
+  const len = _pd.length();
+  if (len < 0.2) return null;
+  _pd.multiplyScalar(1 / len);
+  if (tri.raycast(_pv, _pd, len - 0.18, _clipHit) && _clipHit.hit) return 'occluded';
+  return null;
+}
+
+function recordRun(mode, opts = {}) {
+  const car = new ScriptCar();
+  const cam = new ChaseCamera({
+    vehicle: car, camera: probeCam, world, bus,
+    settings: { get: (k, d) => (k === 'fov' ? 74 : k === 'cameraShake' ? 1 : d) },
+  });
+  cam.setMode(mode);
+  cam.snap();
+  const frames = [];
+  let prev = null;
+  let maxJump = 0, jumpAt = 0, clips = 0, firstClip = null;
+  const limit = opts.frames || 4000;
+  for (let n = 0; n < limit; n++) {
+    const alive = car.step(DT, opts.emit !== false);
+    cam.update(DT, null);
+    const p = cam.position;
+    if (prev) {
+      const d = Math.hypot(p.x - prev.x, p.y - prev.y, p.z - prev.z);
+      if (d > maxJump) { maxJump = d; jumpAt = car.t; }
+    }
+    prev = { x: p.x, y: p.y, z: p.z };
+    const clip = clipCheck(p, car.position, 0.85);
+    if (clip) { clips++; if (!firstClip) firstClip = { t: car.t, kind: clip, s: car.s }; }
+    frames.push({
+      t: car.t, s: car.s,
+      cx: car.position.x, cy: car.position.y, cz: car.position.z,
+      px: p.x, py: p.y, pz: p.z,
+      lx: cam.lookTarget.x, ly: cam.lookTarget.y, lz: cam.lookTarget.z,
+      fov: cam.fov, speed: car.speed, drift: car.driftIntensity,
+      roll: cam._trim.roll, pitch: cam._trim.pitch + cam._landDip,
+      air: !car.onGround, occluded: cam.stats.occluded, clip: !!clip,
+    });
+    if (!alive) break;
+  }
+  cam.dispose();
+  return { frames, maxJump, jumpAt, clips, firstClip, pulls: cam.stats.clearancePulls };
+}
+
+// ===========================================================================
+// 7. Assertions
+// ===========================================================================
+
+const ASSERTS = [];
+function check(name, pass, detail) {
+  ASSERTS.push({ name, pass, detail });
+  if (!pass) console.error(`camera assert FAILED [${name}] ${detail}`);
+}
+
+function runAssertions(run) {
+  check('no-clip',
+    run.clips === 0,
+    run.clips === 0
+      ? `0 / ${run.frames.length} frames inside or through geometry`
+      : `${run.clips} of ${run.frames.length} frames clipped (first at t=${run.firstClip.t.toFixed(2)}s, ${run.firstClip.kind})`);
+
+  check('max-jump', run.maxJump <= 3.0,
+    `largest frame-to-frame camera move ${run.maxJump.toFixed(2)} m at t=${run.jumpAt.toFixed(2)}s (limit 3.00 m)`);
+
+  // --- FOV ramp: monotonic with speed, on a clean boost-free sweep ----------
+  const sweepCar = new ScriptCar();
+  const sweepCam = new ChaseCamera({
+    vehicle: sweepCar, camera: new THREE.PerspectiveCamera(58, 1.78, 0.25, 4000),
+    world: null, bus: null,
+    settings: { get: (k, d) => (k === 'fov' ? 74 : d) },
+  });
+  sweepCar.position.set(0, 400, 0);
+  sweepCar.velocity.set(0, 0, 0);
+  sweepCar.driftIntensity = 0;
+  sweepCar.onGround = true;
+  sweepCar.airTime = 0;
+  sweepCar.step = () => true;
+  sweepCar.setS = () => {};
+  sweepCam.snap();
+  let mono = true, worst = 0, prevFov = -1;
+  const fovSweep = [];
+  for (let n = 0; n < 1500; n++) {
+    sweepCar.speed = clamp01(n / 1200) * 92;
+    sweepCar.velocity.set(0, 0, sweepCar.speed);
+    sweepCam.update(DT, null);
+    if (prevFov >= 0 && sweepCam.fov < prevFov - 1e-6) {
+      mono = false;
+      worst = Math.max(worst, prevFov - sweepCam.fov);
+    }
+    prevFov = sweepCam.fov;
+    fovSweep.push({ speed: sweepCar.speed, fov: sweepCam.fov });
+  }
+  const fovRest = fovSweep[0].fov;
+  const fovTop = fovSweep[fovSweep.length - 1].fov;
+  check('fov-monotonic', mono,
+    mono ? `FOV rises without a single reversal over 0 to 92 m/s`
+         : `FOV reversed by up to ${worst.toFixed(3)} deg`);
+  check('fov-range', Math.abs(fovRest - 58) < 1.0 && Math.abs(fovTop - 88) < 1.0,
+    `${fovRest.toFixed(1)} deg at rest, ${fovTop.toFixed(1)} deg at top speed (spec 58 / 88)`);
+  sweepCam.dispose();
+
+  // --- step response --------------------------------------------------------
+  const stepCar = new ScriptCar();
+  stepCar.step = () => true;
+  stepCar.setS = () => {};
+  stepCar.position.set(0, 300, 0);
+  stepCar.velocity.set(0, 0, 12);
+  stepCar.speed = 12;
+  const stepCam = new ChaseCamera({
+    vehicle: stepCar, camera: new THREE.PerspectiveCamera(58, 1.78, 0.25, 4000),
+    world: null, bus: null, settings: { get: (k, d) => d },
+  });
+  stepCam.snap();
+  for (let n = 0; n < 60; n++) stepCam.update(DT, null);
+  const STEP = 8;
+  stepCar.position.x += STEP;                    // an 8 m sideways step change
+  const trace = [];
+  for (let n = 0; n < 180; n++) {
+    stepCam.update(DT, null);
+    trace.push({ t: n * DT, x: stepCam.position.x, y: stepCam.position.y, z: stepCam.position.z });
+  }
+  const fin = trace[trace.length - 1];
+  let settleT = Infinity;
+  for (let n = 0; n < trace.length; n++) {
+    const e = Math.hypot(trace[n].x - fin.x, trace[n].y - fin.y, trace[n].z - fin.z);
+    if (e < STEP * 0.05) {
+      let ok = true;
+      for (let m = n; m < trace.length; m++) {
+        const e2 = Math.hypot(trace[m].x - fin.x, trace[m].y - fin.y, trace[m].z - fin.z);
+        if (e2 >= STEP * 0.05) { ok = false; break; }
+      }
+      if (ok) { settleT = trace[n].t; break; }
+    }
+  }
+  // Critical damping means the approach is one-sided: prove there is no
+  // overshoot rather than just a fast settle.
+  let overshoot = 0;
+  for (const p of trace) overshoot = Math.max(overshoot, p.x - fin.x);
+  check('settle', settleT <= 0.5 && overshoot < STEP * 0.01,
+    `8 m step settled to 5% in ${settleT === Infinity ? '>3' : settleT.toFixed(3)} s, overshoot ${overshoot.toFixed(3)} m`);
+  stepCam.dispose();
+
+  // --- the cutaway / slow-motion path must stay finite ----------------------
+  const dramaCar = new ScriptCar();
+  const dramaCam = new ChaseCamera({
+    vehicle: dramaCar, camera: new THREE.PerspectiveCamera(58, 1.78, 0.25, 4000),
+    world, bus, settings: { get: (k, d) => d },
+  });
+  dramaCam.snap();
+  const victim = { position: new THREE.Vector3() };
+  let finite = true, minScale = 1, dramaJump = 0;
+  let prevP = dramaCam.position.clone();
+  for (let n = 0; n < 420; n++) {
+    dramaCar.step(DT, false);
+    if (n === 60) {
+      victim.position.copy(dramaCar.position).add(new THREE.Vector3(14, 0, 22));
+      bus.emit(EV.TAKEDOWN, { attacker: dramaCar, victim, point: victim.position });
+    }
+    if (n === 200) bus.emit(EV.CAR_IMPACT, { vehicle: dramaCar, speed: 38, severity: 0.9 });
+    dramaCam.update(DT, null);
+    const p = dramaCam.position;
+    if (!isFinite(p.x + p.y + p.z + dramaCam.fov)) finite = false;
+    dramaJump = Math.max(dramaJump, p.distanceTo(prevP));
+    prevP.copy(p);
+    minScale = Math.min(minScale, dramaCam.timeScale);
+  }
+  check('drama', finite && minScale < 0.6 && dramaJump <= 3.0,
+    `takedown + heavy impact: timeScale dipped to ${minScale.toFixed(2)}, largest swing ${dramaJump.toFixed(2)} m, all finite`);
+  dramaCam.dispose();
+
+  return { fovSweep, stepTrace: trace, settleT, stepFinal: fin };
+}
+
+// ===========================================================================
+// 8. Plotting kit
+// ===========================================================================
+
+const plot = document.createElement('canvas');
+plot.width = W; plot.height = H;
+const g2 = plot.getContext('2d');
+
+const INK = HEX.inkDark, INK2 = HEX.inkMid, PAPER = HEX.paper, PAPER2 = HEX.paperShade;
+const CAR_C = '#2a2440', CAM_C = HEX.popMagenta, LOOK_C = '#0d8fa0';
+const ROAD_C = '#b9b6c8';
+
+function panel(x, y, w, h, title, sub) {
+  g2.fillStyle = '#ffffff';
+  g2.globalAlpha = 0.55;
+  g2.fillRect(x, y, w, h);
+  g2.globalAlpha = 1;
+  g2.strokeStyle = INK2;
+  g2.lineWidth = 1.2;
+  g2.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  if (title) {
+    g2.fillStyle = INK;
+    g2.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
+    g2.fillText(title, x + 12, y + 21);
+  }
+  if (sub) {
+    g2.fillStyle = INK2;
+    g2.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    g2.fillText(sub, x + 12, y + 37);
+  }
+}
+
+function background() {
+  g2.fillStyle = PAPER;
+  g2.fillRect(0, 0, W, H);
+  // A faint warm wash so the plots sit on paper, not on a spreadsheet.
+  const grad = g2.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, 'rgba(255,207,135,0.16)');
+  grad.addColorStop(1, 'rgba(139,92,246,0.07)');
+  g2.fillStyle = grad;
+  g2.fillRect(0, 0, W, H);
+}
+
+function header(title, subtitle) {
+  g2.fillStyle = INK;
+  g2.font = '600 22px ui-monospace, SFMono-Regular, Menlo, monospace';
+  g2.fillText(title, 22, 32);
+  g2.fillStyle = INK2;
+  g2.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
+  g2.fillText(subtitle, 22, 51);
+}
+
+function assertPanel(x, y, w) {
+  const rows = ASSERTS.length;
+  const h = 30 + rows * 19;
+  g2.fillStyle = '#ffffff';
+  g2.globalAlpha = 0.7;
+  g2.fillRect(x, y, w, h);
+  g2.globalAlpha = 1;
+  g2.strokeStyle = INK2;
+  g2.lineWidth = 1.2;
+  g2.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  g2.font = '600 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+  g2.fillStyle = INK;
+  g2.fillText('ASSERTIONS', x + 10, y + 19);
+  g2.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+  for (let i = 0; i < rows; i++) {
+    const a = ASSERTS[i];
+    const yy = y + 38 + i * 19;
+    g2.fillStyle = a.pass ? '#2f7f52' : '#c0303f';
+    g2.fillText(a.pass ? 'PASS' : 'FAIL', x + 10, yy);
+    g2.fillStyle = INK;
+    g2.fillText(a.name, x + 52, yy);
+    g2.fillStyle = INK2;
+    g2.fillText(a.detail, x + 150, yy);
+  }
+  return h;
+}
+
+function makeMap(x0, z0, x1, z1, px, py, pw, ph) {
+  const sx = pw / (x1 - x0), sz = ph / (z1 - z0);
+  const s = Math.min(sx, sz);
+  const ox = px + (pw - (x1 - x0) * s) / 2;
+  const oy = py + (ph - (z1 - z0) * s) / 2;
+  return {
+    s,
+    // World +Z points up the page, +X to the right.
+    X: (x) => ox + (x - x0) * s,
+    Y: (z) => oy + ph - (ph - (z1 - z0) * s) / 2 - (z - z0) * s -
+      (ph - (z1 - z0) * s) / 2,
+  };
+}
+
+function strokePath(pts, color, width, dash) {
+  if (!pts.length) return;
+  g2.save();
+  g2.strokeStyle = color;
+  g2.lineWidth = width;
+  g2.lineJoin = 'round';
+  g2.lineCap = 'round';
+  if (dash) g2.setLineDash(dash);
+  g2.beginPath();
+  g2.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) g2.lineTo(pts[i][0], pts[i][1]);
+  g2.stroke();
+  g2.restore();
+}
+
+function tag(x, y, text, color) {
+  g2.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+  const w = g2.measureText(text).width + 10;
+  g2.fillStyle = 'rgba(253,246,230,0.88)';
+  g2.fillRect(x - 2, y - 11, w, 15);
+  g2.fillStyle = color || INK;
+  g2.fillText(text, x + 3, y);
+}
+
+function legend(x, y, items) {
+  g2.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+  let yy = y;
+  for (const [color, label, dash] of items) {
+    g2.save();
+    g2.strokeStyle = color;
+    g2.lineWidth = 2.4;
+    if (dash) g2.setLineDash(dash);
+    g2.beginPath();
+    g2.moveTo(x, yy - 4);
+    g2.lineTo(x + 24, yy - 4);
+    g2.stroke();
+    g2.restore();
+    g2.fillStyle = INK;
+    g2.fillText(label, x + 32, yy);
+    yy += 17;
+  }
+}
+
+// ===========================================================================
+// 9. The four shots
+// ===========================================================================
+
+let RUN = null;
+let EXTRA = null;
+let modePoses = null;
+
+function drawSpringTrace() {
+  background();
+  header('SPRING TRACE — car path vs camera path, from above',
+    'critically damped follow (zeta = 1). The camera trails on the straights and cuts inside the ' +
+    'hairpin as the boom yaws toward the direction of travel; the cyan spokes are the look-at target leading the car.');
+
+  const f = RUN.frames;
+  let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
+  for (const p of f) {
+    x0 = Math.min(x0, p.cx, p.px, p.lx); x1 = Math.max(x1, p.cx, p.px, p.lx);
+    z0 = Math.min(z0, p.cz, p.pz, p.lz); z1 = Math.max(z1, p.cz, p.pz, p.lz);
+  }
+  x0 -= 18; x1 += 18; z0 -= 18; z1 += 18;
+
+  const PX = 22, PY = 68, PW = 1030, PH = 806;
+  panel(PX, PY, PW, PH, null);
+  const m = makeMap(x0, z0, x1, z1, PX + 10, PY + 10, PW - 20, PH - 20);
+
+  // Road corridor.
+  g2.save();
+  g2.strokeStyle = ROAD_C;
+  g2.lineWidth = HALF_W * 2 * m.s;
+  g2.lineJoin = 'round';
+  g2.lineCap = 'round';
+  g2.beginPath();
+  for (let i = 0; i < PATH.length; i += 3) {
+    const p = PATH[i];
+    if (i === 0) g2.moveTo(m.X(p.x), m.Y(p.z)); else g2.lineTo(m.X(p.x), m.Y(p.z));
+  }
+  g2.stroke();
+  g2.restore();
+
+  // Tunnel span and the building, so the plot reads as a place.
+  g2.save();
+  g2.strokeStyle = 'rgba(90,88,150,0.55)';
+  g2.lineWidth = (ARCH_R + ARCH_T) * 2 * m.s;
+  g2.beginPath();
+  for (let i = MARK.tunnelIn; i <= MARK.tunnelOut; i += 3) {
+    const p = PATH[i];
+    if (i === MARK.tunnelIn) g2.moveTo(m.X(p.x), m.Y(p.z)); else g2.lineTo(m.X(p.x), m.Y(p.z));
+  }
+  g2.stroke();
+  g2.restore();
+  g2.fillStyle = 'rgba(201,96,63,0.55)';
+  g2.fillRect(m.X(cornerHub.x - 10.5), m.Y(cornerHub.z + 10.5), 21 * m.s, 21 * m.s);
+
+  // Look-at spokes first, so the two paths draw over them.
+  g2.save();
+  g2.strokeStyle = 'rgba(13,143,160,0.5)';
+  g2.lineWidth = 1;
+  for (let i = 0; i < f.length; i += 14) {
+    const p = f[i];
+    g2.beginPath();
+    g2.moveTo(m.X(p.px), m.Y(p.pz));
+    g2.lineTo(m.X(p.lx), m.Y(p.lz));
+    g2.stroke();
+  }
+  g2.restore();
+  g2.fillStyle = LOOK_C;
+  for (let i = 0; i < f.length; i += 14) {
+    const p = f[i];
+    g2.beginPath();
+    g2.arc(m.X(p.lx), m.Y(p.lz), 1.6, 0, 6.2832);
+    g2.fill();
+  }
+
+  strokePath(f.map((p) => [m.X(p.cx), m.Y(p.cz)]), CAR_C, 2.4);
+  strokePath(f.map((p) => [m.X(p.px), m.Y(p.pz)]), CAM_C, 2.0);
+
+  // Where the drift is strongest, mark the boom yaw.
+  let driftIdx = 0;
+  for (let i = 0; i < f.length; i++) if (f[i].drift > f[driftIdx].drift) driftIdx = i;
+  const d = f[driftIdx];
+  g2.strokeStyle = '#ff8a3d';
+  g2.lineWidth = 2;
+  g2.beginPath();
+  g2.moveTo(m.X(d.px), m.Y(d.pz));
+  g2.lineTo(m.X(d.cx), m.Y(d.cz));
+  g2.stroke();
+  tag(m.X(d.px) + 6, m.Y(d.pz) - 6, `boom at peak drift (${(d.drift * 100) | 0}%)`, '#b0521f');
+
+  const label = (idx, text) => {
+    const p = PATH[idx];
+    tag(m.X(p.x) + 8, m.Y(p.z), text, INK);
+  };
+  label(60, 'STRAIGHT');
+  label((MARK.hairpinIn + MARK.hairpinOut) >> 1, 'HAIRPIN');
+  label(MARK.rampIn, 'KICKER');
+  label((MARK.rampOut + MARK.landAt) >> 1, 'AIR');
+  label(MARK.tunnelIn, 'TUNNEL');
+  label(MARK.cornerIn, 'BUILDING');
+
+  legend(PX + PW - 250, PY + 26, [
+    [CAR_C, 'car', null],
+    [CAM_C, 'camera', null],
+    ['rgba(13,143,160,0.8)', 'look-at target', null],
+  ]);
+
+  // --- right column: lag over time ------------------------------------------
+  const QX = 1072, QY = 68, QW = 506, QH = 300;
+  panel(QX, QY, QW, QH, 'FOLLOW LAG', 'distance from the camera to the car, metres');
+  const lag = f.map((p) => Math.hypot(p.px - p.cx, p.py - p.cy, p.pz - p.cz));
+  const lagMax = Math.max(...lag) * 1.1;
+  const gx = QX + 46, gy = QY + 54, gw = QW - 64, gh = QH - 84;
+  g2.strokeStyle = 'rgba(77,68,104,0.25)';
+  g2.lineWidth = 1;
+  for (let k = 0; k <= 4; k++) {
+    const yy = gy + gh - gh * k / 4;
+    g2.beginPath(); g2.moveTo(gx, yy); g2.lineTo(gx + gw, yy); g2.stroke();
+    g2.fillStyle = INK2;
+    g2.font = '10px ui-monospace, monospace';
+    g2.fillText((lagMax * k / 4).toFixed(0), QX + 16, yy + 3);
+  }
+  const tMax = f[f.length - 1].t;
+  strokePath(f.map((p, i) => [gx + gw * p.t / tMax, gy + gh - gh * lag[i] / lagMax]), CAM_C, 1.8);
+  strokePath(f.map((p) => [gx + gw * p.t / tMax, gy + gh - gh * (p.speed / 92) * (92 / lagMax) * 0.16]),
+    '#c9a23f', 1.2, [4, 3]);
+  g2.fillStyle = INK2;
+  g2.font = '10px ui-monospace, monospace';
+  g2.fillText('0 s', gx, gy + gh + 14);
+  g2.fillText(tMax.toFixed(0) + ' s', gx + gw - 22, gy + gh + 14);
+  legend(gx + 6, gy + 14, [[CAM_C, 'boom length (m)', null], ['#c9a23f', 'speed (scaled)', [4, 3]]]);
+
+  // --- step response --------------------------------------------------------
+  const SX = 1072, SY = 386, SW = 506, SH = 200;
+  panel(SX, SY, SW, SH, 'STEP RESPONSE', '8 m lateral step change — no overshoot, settled in ' +
+    (EXTRA.settleT === Infinity ? '>3' : EXTRA.settleT.toFixed(2)) + ' s');
+  const tr = EXTRA.stepTrace;
+  const x00 = tr[0].x, x11 = EXTRA.stepFinal.x;
+  const sgx = SX + 20, sgy = SY + 52, sgw = SW - 40, sgh = SH - 76;
+  g2.strokeStyle = 'rgba(77,68,104,0.3)';
+  g2.setLineDash([3, 3]);
+  g2.beginPath(); g2.moveTo(sgx, sgy); g2.lineTo(sgx + sgw, sgy); g2.stroke();
+  g2.setLineDash([]);
+  g2.fillStyle = INK2;
+  g2.font = '10px ui-monospace, monospace';
+  g2.fillText('target', sgx + sgw - 40, sgy - 4);
+  strokePath(tr.map((p, i) => [
+    sgx + sgw * (i / (tr.length - 1)),
+    sgy + sgh - sgh * clamp01((p.x - x00) / (x11 - x00 || 1)),
+  ]), CAM_C, 2);
+  if (EXTRA.settleT < 3) {
+    const sxp = sgx + sgw * (EXTRA.settleT / (tr.length * DT));
+    g2.strokeStyle = '#2f7f52';
+    g2.beginPath(); g2.moveTo(sxp, sgy - 6); g2.lineTo(sxp, sgy + sgh); g2.stroke();
+    tag(sxp + 4, sgy + 12, EXTRA.settleT.toFixed(2) + ' s', '#2f7f52');
+  }
+  g2.fillStyle = INK2;
+  g2.fillText('0 s', sgx, sgy + sgh + 14);
+  g2.fillText((tr.length * DT).toFixed(1) + ' s', sgx + sgw - 26, sgy + sgh + 14);
+
+  assertPanel(1072, 604, 506);
+}
+
+function drawFovRamp() {
+  background();
+  header('FOV RAMP — field of view, speed and camera roll against time',
+    'FOV eases from 58 deg at rest to 88 deg at top speed, smoothed; the boost kick at t~1 s adds ' +
+    '5.5 deg and settles. Roll leans a few degrees against the corner.');
+
+  const f = RUN.frames;
+  const tMax = f[f.length - 1].t;
+  const PX = 22, PY = 74, PW = 1556, PH = 470;
+  panel(PX, PY, PW, PH, null);
+  const gx = PX + 62, gy = PY + 24, gw = PW - 124, gh = PH - 66;
+
+  // grid
+  g2.strokeStyle = 'rgba(77,68,104,0.16)';
+  g2.lineWidth = 1;
+  for (let k = 0; k <= 6; k++) {
+    const yy = gy + gh * k / 6;
+    g2.beginPath(); g2.moveTo(gx, yy); g2.lineTo(gx + gw, yy); g2.stroke();
+  }
+  for (let t = 0; t <= tMax; t += 2) {
+    const xx = gx + gw * t / tMax;
+    g2.beginPath(); g2.moveTo(xx, gy); g2.lineTo(xx, gy + gh); g2.stroke();
+    g2.fillStyle = INK2;
+    g2.font = '10px ui-monospace, monospace';
+    g2.fillText(t + 's', xx - 6, gy + gh + 15);
+  }
+
+  // section bands
+  const bands = [
+    [0, MARK.hairpinIn, 'STRAIGHT', 'rgba(255,210,63,0.10)'],
+    [MARK.hairpinIn, MARK.hairpinOut, 'HAIRPIN', 'rgba(255,79,154,0.10)'],
+    [MARK.rampIn, MARK.landAt, 'JUMP', 'rgba(63,224,232,0.13)'],
+    [MARK.tunnelIn, MARK.tunnelOut, 'TUNNEL', 'rgba(90,88,150,0.16)'],
+    [MARK.cornerIn, MARK.cornerOut, 'BUILDING', 'rgba(201,96,63,0.13)'],
+  ];
+  const tAtS = (s) => {
+    for (let i = 0; i < f.length; i++) if (f[i].s >= s) return f[i].t;
+    return tMax;
+  };
+  for (const [i0, i1, name, col] of bands) {
+    const a = gx + gw * tAtS(PATH[i0].s) / tMax;
+    const b = gx + gw * tAtS(PATH[i1].s) / tMax;
+    g2.fillStyle = col;
+    g2.fillRect(a, gy, b - a, gh);
+    g2.fillStyle = INK2;
+    g2.font = '600 10px ui-monospace, monospace';
+    g2.fillText(name, a + 4, gy + 13);
+  }
+
+  // FOV axis 40..100
+  const fovY = (v) => gy + gh - gh * clamp01((v - 40) / 60);
+  g2.strokeStyle = 'rgba(77,68,104,0.35)';
+  for (let v = 40; v <= 100; v += 10) {
+    const yy = fovY(v);
+    g2.fillStyle = INK2;
+    g2.font = '10px ui-monospace, monospace';
+    g2.fillText(v + '°', PX + 26, yy + 3);
+  }
+  // speed axis on the right, 0..92
+  const spY = (v) => gy + gh - gh * clamp01(v / 92);
+  for (let v = 0; v <= 90; v += 30) {
+    g2.fillStyle = '#8a6b28';
+    g2.font = '10px ui-monospace, monospace';
+    g2.fillText((v * 3.6).toFixed(0), gx + gw + 8, spY(v) + 3);
+  }
+  g2.fillStyle = '#8a6b28';
+  g2.fillText('km/h', gx + gw + 8, gy + 12);
+  g2.fillStyle = INK2;
+  g2.fillText('FOV', PX + 26, gy + 12);
+
+  // reference lines at 58 and 88
+  g2.save();
+  g2.setLineDash([5, 4]);
+  g2.strokeStyle = 'rgba(42,36,64,0.35)';
+  for (const v of [58, 88]) {
+    g2.beginPath(); g2.moveTo(gx, fovY(v)); g2.lineTo(gx + gw, fovY(v)); g2.stroke();
+    tag(gx + 4, fovY(v) - 4, v + '° spec', INK2);
+  }
+  g2.restore();
+
+  strokePath(f.map((p) => [gx + gw * p.t / tMax, spY(p.speed)]), '#c9a23f', 1.6, [5, 4]);
+  strokePath(f.map((p) => [gx + gw * p.t / tMax, fovY(p.fov)]), CAM_C, 2.4);
+  // roll, in degrees, on its own +-8 scale centred at the mid line
+  const rollY = (r) => gy + gh * 0.5 - (r * 180 / Math.PI) / 8 * (gh * 0.16);
+  strokePath(f.map((p) => [gx + gw * p.t / tMax, rollY(p.roll)]), '#2f7f9e', 1.5);
+  strokePath(f.map((p) => [gx + gw * p.t / tMax, rollY(p.pitch)]), '#7a4fbf', 1.2, [3, 3]);
+
+  legend(gx + 14, gy + 34, [
+    [CAM_C, 'camera FOV (deg)', null],
+    ['#c9a23f', 'car speed', [5, 4]],
+    ['#2f7f9e', 'camera roll (deg, +-8 scale)', null],
+    ['#7a4fbf', 'camera pitch trim', [3, 3]],
+  ]);
+
+  // --- steady-state curve ---------------------------------------------------
+  const CX = 22, CY = 560, CW = 500, CH = 314;
+  panel(CX, CY, CW, CH, 'STEADY-STATE RAMP', 'boost-free sweep: FOV against speed, must never reverse');
+  const cgx = CX + 52, cgy = CY + 52, cgw = CW - 76, cgh = CH - 92;
+  g2.strokeStyle = 'rgba(77,68,104,0.18)';
+  for (let k = 0; k <= 5; k++) {
+    const yy = cgy + cgh * k / 5;
+    g2.beginPath(); g2.moveTo(cgx, yy); g2.lineTo(cgx + cgw, yy); g2.stroke();
+  }
+  const sw = EXTRA.fovSweep;
+  strokePath(sw.map((p) => [
+    cgx + cgw * clamp01(p.speed / 92),
+    cgy + cgh - cgh * clamp01((p.fov - 52) / 42),
+  ]), CAM_C, 2.4);
+  g2.fillStyle = INK2;
+  g2.font = '10px ui-monospace, monospace';
+  g2.fillText('0', cgx - 4, cgy + cgh + 15);
+  g2.fillText('92 m/s', cgx + cgw - 34, cgy + cgh + 15);
+  g2.fillText('94°', CX + 16, cgy + 4);
+  g2.fillText('52°', CX + 16, cgy + cgh + 4);
+  tag(cgx + 6, cgy + cgh - cgh * ((58 - 52) / 42) - 6, '58° at rest', INK2);
+  tag(cgx + cgw - 120, cgy + cgh - cgh * ((88 - 52) / 42) - 6, '88° at top speed', INK2);
+
+  assertPanel(546, 560, 1032);
+}
+
+function drawClearance() {
+  background();
+  header('CLEARANCE — the tunnel cutting, from above and from the side',
+    'grey spokes are the occlusion probes from the car to the camera each frame. The boom is lifted ' +
+    'where it can be and shortened where it cannot, and is re-verified after the spring has run.');
+
+  const f = RUN.frames;
+  const i0 = MARK.tunnelIn - 62, i1 = MARK.tunnelOut + 46;
+  const sub = f.filter((p) => p.s >= PATH[i0].s && p.s <= PATH[i1].s);
+  const along = (p) => {
+    // Distance along the road, measured from the tunnel entrance.
+    return p.s - PATH[MARK.tunnelIn].s;
+  };
+
+  // --- top-down --------------------------------------------------------------
+  const PX = 22, PY = 74, PW = 1556, PH = 372;
+  panel(PX, PY, PW, PH, 'PLAN', 'terrain shaded by height; the rock cutting is 15 m above the road');
+  const axis = tunnelMid.h;                        // the tunnel runs along -Z here
+  const cs = Math.cos(axis), sn = Math.sin(axis);
+  const ox = PATH[MARK.tunnelIn].x, oz = PATH[MARK.tunnelIn].z;
+  // Road-aligned frame: u = along the road, v = across it.
+  const toU = (x, z) => (x - ox) * sn + (z - oz) * cs;
+  const toV = (x, z) => (x - ox) * cs - (z - oz) * sn;
+  const uMin = toU(PATH[i0].x, PATH[i0].z), uMax = toU(PATH[i1].x, PATH[i1].z);
+  const vSpan = 34;
+  const gx = PX + 18, gy = PY + 48, gw = PW - 36, gh = PH - 76;
+  const UX = (u) => gx + gw * (u - uMin) / (uMax - uMin);
+  const VY = (v) => gy + gh * 0.5 + v * (gh / (vSpan * 2));
+
+  // terrain field
+  const stepPx = 4;
+  for (let sxp = 0; sxp < gw; sxp += stepPx) {
+    for (let syp = 0; syp < gh; syp += stepPx) {
+      const u = uMin + (uMax - uMin) * (sxp / gw);
+      const v = (syp - gh * 0.5) / (gh / (vSpan * 2));
+      const x = ox + u * sn + v * cs;
+      const z = oz + u * cs - v * sn;
+      const hgt = groundHeight(x, z);
+      const road = PATH[MARK.tunnelIn].gy;
+      const k = clamp01((hgt - road) / 15);
+      const r = lerp(232, 122, k), gg = lerp(224, 116, k), b = lerp(196, 150, k);
+      g2.fillStyle = `rgb(${r | 0},${gg | 0},${b | 0})`;
+      g2.fillRect(gx + sxp, gy + syp, stepPx, stepPx);
+    }
+  }
+  // arch footprint
+  g2.fillStyle = 'rgba(42,36,64,0.16)';
+  g2.fillRect(UX(0), VY(-ARCH_R - ARCH_T), UX(toU(PATH[MARK.tunnelOut].x, PATH[MARK.tunnelOut].z)) - UX(0),
+    (ARCH_R + ARCH_T) * 2 * (gh / (vSpan * 2)));
+  g2.strokeStyle = 'rgba(42,36,64,0.6)';
+  g2.lineWidth = 1.4;
+  g2.strokeRect(UX(0), VY(-ARCH_R), UX(toU(PATH[MARK.tunnelOut].x, PATH[MARK.tunnelOut].z)) - UX(0),
+    ARCH_R * 2 * (gh / (vSpan * 2)));
+  tag(UX(4), VY(-ARCH_R) - 6, 'TUNNEL BORE  R = 6.2 m', INK);
+
+  // probes
+  g2.save();
+  g2.strokeStyle = 'rgba(42,36,64,0.30)';
+  g2.lineWidth = 1;
+  for (let i = 0; i < sub.length; i += 3) {
+    const p = sub[i];
+    g2.beginPath();
+    g2.moveTo(UX(toU(p.cx, p.cz)), VY(toV(p.cx, p.cz)));
+    g2.lineTo(UX(toU(p.px, p.pz)), VY(toV(p.px, p.pz)));
+    g2.stroke();
+  }
+  g2.restore();
+  strokePath(sub.map((p) => [UX(toU(p.cx, p.cz)), VY(toV(p.cx, p.cz))]), CAR_C, 2.4);
+  strokePath(sub.map((p) => [UX(toU(p.px, p.pz)), VY(toV(p.px, p.pz))]), CAM_C, 2.2);
+  for (const p of sub) {
+    if (!p.occluded) continue;
+    g2.fillStyle = 'rgba(255,138,61,0.9)';
+    g2.fillRect(UX(toU(p.px, p.pz)) - 1.2, VY(toV(p.px, p.pz)) - 1.2, 2.4, 2.4);
+  }
+  legend(gx + 10, gy + 20, [
+    [CAR_C, 'car', null], [CAM_C, 'camera', null],
+    ['rgba(42,36,64,0.4)', 'occlusion probe', null],
+    ['rgba(255,138,61,0.9)', 'frames where the probe hit (boom resolved)', null],
+  ]);
+
+  // --- side view -------------------------------------------------------------
+  const SX = 22, SY = 462, SW = 1556, SH = 250;
+  panel(SX, SY, SW, SH, 'SECTION', 'height above the road, along the same span');
+  const sgx = SX + 18, sgy = SY + 46, sgw = SW - 36, sgh = SH - 74;
+  const road = PATH[MARK.tunnelIn].gy;
+  const yTop = 19, yBot = -2;
+  const YY = (y) => sgy + sgh - sgh * ((y - road) - yBot) / (yTop - yBot);
+  // terrain profile on the centre-line
+  const prof = [];
+  for (let u = uMin; u <= uMax; u += 1) {
+    const x = ox + u * sn, z = oz + u * cs;
+    prof.push([UX(u), YY(groundHeight(x, z))]);
+  }
+  g2.fillStyle = 'rgba(154,151,168,0.45)';
+  g2.beginPath();
+  g2.moveTo(prof[0][0], sgy + sgh);
+  for (const p of prof) g2.lineTo(p[0], p[1]);
+  g2.lineTo(prof[prof.length - 1][0], sgy + sgh);
+  g2.closePath();
+  g2.fill();
+  strokePath(prof, 'rgba(92,90,120,0.9)', 1.5);
+  // arch roof line
+  const au0 = 0, au1 = toU(PATH[MARK.tunnelOut].x, PATH[MARK.tunnelOut].z);
+  g2.strokeStyle = INK;
+  g2.lineWidth = 2;
+  g2.beginPath();
+  g2.moveTo(UX(au0), YY(road));
+  g2.lineTo(UX(au0), YY(road + ARCH_R));
+  g2.lineTo(UX(au1), YY(road + ARCH_R));
+  g2.lineTo(UX(au1), YY(road));
+  g2.stroke();
+  tag(UX(au0) + 8, YY(road + ARCH_R) - 6, 'arch crown 6.2 m', INK);
+  // road line
+  g2.strokeStyle = 'rgba(42,36,64,0.5)';
+  g2.setLineDash([6, 4]);
+  g2.beginPath(); g2.moveTo(sgx, YY(road)); g2.lineTo(sgx + sgw, YY(road)); g2.stroke();
+  g2.setLineDash([]);
+  // probes + paths
+  g2.save();
+  g2.strokeStyle = 'rgba(42,36,64,0.28)';
+  g2.lineWidth = 1;
+  for (let i = 0; i < sub.length; i += 3) {
+    const p = sub[i];
+    g2.beginPath();
+    g2.moveTo(UX(toU(p.cx, p.cz)), YY(p.cy + 0.85));
+    g2.lineTo(UX(toU(p.px, p.pz)), YY(p.py));
+    g2.stroke();
+  }
+  g2.restore();
+  strokePath(sub.map((p) => [UX(toU(p.cx, p.cz)), YY(p.cy)]), CAR_C, 2.4);
+  strokePath(sub.map((p) => [UX(toU(p.px, p.pz)), YY(p.py)]), CAM_C, 2.2);
+  g2.fillStyle = INK2;
+  g2.font = '10px ui-monospace, monospace';
+  for (let y = 0; y <= 15; y += 5) g2.fillText(y + ' m', sgx - 2, YY(road + y) - 3);
+
+  assertPanel(22, 726, 1556);
+}
+
+// --- 3D rendering -----------------------------------------------------------
+
+const glCanvas = document.createElement('canvas');
+const renderer = new THREE.WebGLRenderer({
+  canvas: glCanvas, antialias: !CAPTURE.enabled, alpha: false,
+  powerPreference: 'high-performance', preserveDrawingBuffer: true, stencil: false,
+});
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.06;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const sun = new THREE.DirectionalLight(PRESET.sunColor, 2.6);
+sun.position.copy(PRESET.sunDirection).multiplyScalar(260);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 700;
+const sc = sun.shadow.camera;
+sc.left = -110; sc.right = 110; sc.top = 110; sc.bottom = -110;
+sun.shadow.bias = -0.0006;
+sun.shadow.normalBias = 0.05;
+scene.add(sun);
+scene.add(new THREE.HemisphereLight(PRESET.ambientSky, PRESET.ambientGround, 1.0));
+scene.background = PRESET.hazeColor.clone();
+
+const viewCam = new THREE.PerspectiveCamera(58, 16 / 9, 0.25, 4000);
+
+const MODE_LIST = ['chase', 'close', 'hood', 'bumper', 'cinematic', 'orbit'];
+const MODE_NOTE = {
+  chase: 'default — 8.6 m boom, drift-aware yaw',
+  close: 'tighter and lower, quicker spring',
+  hood: 'on the bonnet, rolls with the shell',
+  bumper: 'very low, wide, fastest-feeling',
+  cinematic: 'wide, laggy, offset, more roll',
+  orbit: 'slow turntable, car detail / photo',
+};
+
+/** Simulate up to `t` in a given mode and return the resulting camera pose. */
+function poseFor(mode, tTarget) {
+  const car = new ScriptCar();
+  const cam = new ChaseCamera({
+    vehicle: car, camera: viewCam, world, bus: null,
+    settings: { get: (k, d) => (k === 'fov' ? 74 : d) },
+  });
+  cam.setMode(mode);
+  cam.snap();
+  const n = Math.round(tTarget / DT);
+  for (let i = 0; i < n; i++) {
+    car.step(DT, false);
+    cam.update(DT, null);
+  }
+  const out = {
+    pos: cam.position.clone(),
+    quat: viewCam.quaternion.clone(),
+    fov: cam.fov,
+    carPos: car.position.clone(),
+    carQuat: car.quaternion.clone(),
+    drift: car.driftIntensity,
+    speed: car.speed,
+  };
+  cam.dispose();
+  return out;
+}
+
+let carProxy = null;
+
+function drawModes() {
+  background();
+  header('MODES — the same instant of the hairpin exit, in all six camera modes',
+    `car at ${(modePoses.speed * 3.6).toFixed(0)} km/h, ${(modePoses.drift * 100) | 0}% drift. ` +
+    'photo mode is a free-fly and has no follow pose, so it is not framed here.');
+
+  const cols = 3, rows = 2;
+  const cw = Math.floor((W - 30 - (cols - 1) * 8) / cols);
+  const ch = Math.floor((H - 108 - 130 - (rows - 1) * 8) / rows);
+  renderer.setPixelRatio(1);
+  renderer.setSize(cw, ch, false);
+  viewCam.aspect = cw / ch;
+
+  for (let i = 0; i < MODE_LIST.length; i++) {
+    const mode = MODE_LIST[i];
+    const pose = modePoses.byMode[mode];
+    carProxy.position.copy(pose.carPos);
+    carProxy.quaternion.copy(pose.carQuat);
+    carProxy.position.y -= 0.62;
+    viewCam.position.copy(pose.pos);
+    viewCam.quaternion.copy(pose.quat);
+    viewCam.fov = pose.fov;
+    viewCam.updateProjectionMatrix();
+    viewCam.updateMatrixWorld();
+    sun.position.copy(pose.carPos).addScaledVector(PRESET.sunDirection, 240);
+    sun.target.position.copy(pose.carPos);
+    sun.target.updateMatrixWorld();
+    updateToonUniforms(PRESET, 6.0, viewCam);
+    TOON_GLOBALS.hazeDensity.value = 0.0011;
+    renderer.render(scene, viewCam);
+
+    const cx = 15 + (i % cols) * (cw + 8);
+    const cy = 96 + Math.floor(i / cols) * (ch + 8);
+    g2.drawImage(glCanvas, cx, cy, cw, ch);
+    g2.strokeStyle = INK2;
+    g2.lineWidth = 1.2;
+    g2.strokeRect(cx + 0.5, cy + 0.5, cw - 1, ch - 1);
+    g2.fillStyle = 'rgba(42,36,64,0.78)';
+    g2.fillRect(cx, cy + ch - 34, cw, 34);
+    g2.fillStyle = HEX.paper;
+    g2.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
+    g2.fillText(mode.toUpperCase(), cx + 10, cy + ch - 16);
+    g2.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    g2.fillStyle = 'rgba(253,246,230,0.75)';
+    g2.fillText(MODE_NOTE[mode], cx + 10, cy + ch - 4);
+    g2.fillStyle = HEX.popYellow;
+    g2.font = '600 12px ui-monospace, monospace';
+    g2.fillText(`${pose.fov.toFixed(0)}° FOV`, cx + cw - 76, cy + ch - 16);
+  }
+  assertPanel(15, H - 128, W - 30);
+}
+
+// ===========================================================================
+// 10. Boot
+// ===========================================================================
+
+async function boot() {
+  const banner = CAPTURE.enabled ? captureBanner('capturing camera…') : null;
+  buildSky();
+  buildTerrain();
+  buildRoad();
+  buildTunnel();
+  buildBuilding();
+  carProxy = buildCarProxy();
+  tri.build();
+
+  RUN = recordRun('chase');
+  EXTRA = runAssertions(RUN);
+
+  // The moment for the mosaic: peak drift on the hairpin exit.
+  let best = 0;
+  for (let i = 0; i < RUN.frames.length; i++) {
+    if (RUN.frames[i].drift > RUN.frames[best].drift) best = i;
+  }
+  const tMoment = RUN.frames[Math.min(RUN.frames.length - 1, best + 26)].t;
+  modePoses = { byMode: {}, drift: 0, speed: 0 };
+  for (const m of MODE_LIST) {
+    const p = poseFor(m, tMoment);
+    modePoses.byMode[m] = p;
+    modePoses.drift = p.drift;
+    modePoses.speed = p.speed;
+  }
+
+  console.log('[camera] frames', RUN.frames.length, 'clips', RUN.clips,
+    'maxJump', RUN.maxJump.toFixed(2), 'tris', tri.triangleCount);
+
+  const shots = {
+    modes: { draw: drawModes },
+    springtrace: { draw: drawSpringTrace },
+    fovramp: { draw: drawFovRamp },
+    clearance: { draw: drawClearance },
+  };
+
+  window.__TEST_RESULT__ = {
+    pass: ASSERTS.every((a) => a.pass),
+    asserts: ASSERTS,
+    frames: RUN.frames.length,
+    clips: RUN.clips,
+    maxJump: RUN.maxJump,
+  };
+
+  if (CAPTURE.enabled) {
+    document.body.style.cssText = 'margin:0;overflow:hidden;background:' + HEX.paper;
+    plot.style.cssText = `display:block;width:${W}px;height:${H}px`;
+    document.body.appendChild(plot);
+    let current = null;
+    await runCaptureSequence({
+      canvas: plot,
+      shots,
+      prefix: 'cam_',
+      setup: (name, shot) => { current = shot; shot.draw(); },
+      step: () => {},
+      render: () => { if (current) current.draw(); },
+    });
+    if (banner) banner.textContent = 'camera: done';
+  } else {
+    liveMode(shots);
+  }
+}
+
+/** Interactive mode for a human: drive the course, press 1-7 / P. */
+function liveMode(shots) {
+  document.body.style.cssText = 'margin:0;overflow:hidden;background:' + HEX.paper;
+  glCanvas.style.cssText = 'display:block;width:100vw;height:100vh';
+  plot.style.cssText = 'display:none;position:fixed;left:0;top:0;width:100vw;height:auto;z-index:9';
+  document.body.appendChild(glCanvas);
+  document.body.appendChild(plot);
+  const hud = document.createElement('div');
+  hud.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:20;font:12px ui-monospace,monospace;' +
+    'color:#fdf6e6;background:#2a2440cc;padding:6px 10px;border-radius:5px;white-space:pre';
+  document.body.appendChild(hud);
+
+  const car = new ScriptCar();
+  const cam = new ChaseCamera({ vehicle: car, camera: viewCam, world, bus });
+  cam.snap();
+  const modes = ['chase', 'close', 'hood', 'bumper', 'cinematic', 'orbit', 'photo'];
+  let showPlot = -1;
+  addEventListener('keydown', (e) => {
+    const n = parseInt(e.key, 10);
+    if (n >= 1 && n <= 7) cam.setMode(modes[n - 1]);
+    if (e.key === 'c') cam.cycleMode();
+    if (e.key === 'k') cam.shake(1, 500);
+    if (e.key === 'p') {
+      showPlot = (showPlot + 1) % 5;
+      const names = Object.keys(shots);
+      if (showPlot === 4) { plot.style.display = 'none'; showPlot = -1; }
+      else { shots[names[showPlot]].draw(); plot.style.display = 'block'; }
+    }
+  });
+  const resize = () => {
+    renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+    renderer.setSize(innerWidth, innerHeight, false);
+    viewCam.aspect = innerWidth / innerHeight;
+    viewCam.updateProjectionMatrix();
+  };
+  addEventListener('resize', resize);
+  resize();
+  let last = performance.now();
+  const loop = () => {
+    const now = performance.now();
+    const dt = Math.min((now - last) / 1000, 0.05);
+    last = now;
+    if (!car.step(dt, true)) car.reset();
+    cam.update(dt, null);
+    carProxy.position.copy(car.position);
+    carProxy.position.y -= 0.62;
+    carProxy.quaternion.copy(car.quaternion);
+    sun.position.copy(car.position).addScaledVector(PRESET.sunDirection, 240);
+    sun.target.position.copy(car.position);
+    sun.target.updateMatrixWorld();
+    updateToonUniforms(PRESET, now / 1000, viewCam);
+    TOON_GLOBALS.hazeDensity.value = 0.0011;
+    renderer.render(scene, viewCam);
+    hud.textContent =
+      `${cam.mode}  ${(car.speed * 3.6).toFixed(0)} km/h  fov ${cam.fov.toFixed(1)}  ` +
+      `drift ${(car.driftIntensity * 100) | 0}%  timeScale ${cam.timeScale.toFixed(2)}\n` +
+      `1-7 modes · c cycle · k shake · p plots`;
+    requestAnimationFrame(loop);
+  };
+  loop();
+}
+
+boot().catch((err) => {
+  console.error('camera bench: boot threw', err);
+  const box = document.createElement('pre');
+  box.textContent = String((err && err.stack) || err);
+  box.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:9999;margin:0;padding:10px;' +
+    'font:11px ui-monospace,monospace;white-space:pre-wrap;background:#3a1f2fee;color:#ffd7d7';
+  document.body.appendChild(box);
+});
+</script>
+</body>
+</html>

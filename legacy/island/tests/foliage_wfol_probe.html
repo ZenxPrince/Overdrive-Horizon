@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>tree collider cap probe (agent wfol)</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>html,body{margin:0;background:#1a1730;color:#fdf6e6;font:12px/1.4 ui-monospace,Menlo,monospace}#log{padding:10px;white-space:pre-wrap}</style>
+</head>
+<body>
+<canvas id="cv" width="640" height="200"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+/**
+ * READ-ONLY probe for W19. Walks every road sample, parks the foliage camera
+ * there, forces an LOD/collider refresh, and asks: is there a tree the car
+ * could hit that has NO collider?
+ *
+ * "Eligible" = a tree _syncColliders would register if the cap allowed it
+ * (trunk radius >= 0.16). A phantom = an eligible tree inside the collider
+ * radius with no active collider.
+ */
+import * as THREE from 'three';
+import { World } from '../src/world/world.js';
+import { HEX } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'wfol';
+const STEP_M = 12;          // road sample spacing
+const NEAR_M = 20;          // "a tree within 20 m lacks a collider"
+
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+
+function pct(arr, p) {
+  if (!arr.length) return 0;
+  const i = Math.min(arr.length - 1, Math.max(0, Math.round((arr.length - 1) * p)));
+  return arr[i];
+}
+
+async function run() {
+  say('building world…');
+  const gl = document.createElement('canvas');
+  let renderer = null;
+  try { renderer = new THREE.WebGLRenderer({ canvas: gl, powerPreference: 'low-power' }); } catch {}
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+  const TIER = qs.get('tier') || 'medium';
+  Settings.set('quality', TIER);
+  const world = new World({ scene, renderer, camera, seed: 'sunset-runners', quality: TIER });
+  await world.build(() => {});
+  say('built. missing: ' + (world.missing.join(', ') || 'none'));
+
+  const fol = world.foliage;
+  const net = world.network;
+  if (!fol || !net) throw new Error('no foliage or no network');
+
+  const R = {
+    name: 'folprobe_' + LABEL,
+    tier: TIER,
+    colliderRadius: fol.colliderRadius,
+    colliderCap: fol.colliderCap,
+    treeTotal: fol.treeCount !== undefined ? fol.treeCount : (fol.treePos.length / 3) | 0,
+    samples: 0,
+    // headline metrics
+    badSamples20: 0,          // road samples with an eligible tree < 20 m and no collider
+    nearestPhantom: 1e9,      // worst case: closest tree the car can drive through
+    nearestPhantomAt: null,
+    phantomSamples: 0,        // samples with ANY phantom inside the collider radius
+    capHitSamples: 0,         // samples where want > cap
+    colliderMin: 1e9, colliderMax: 0, colliderMean: 0,
+    wantMin: 1e9, wantMax: 0,
+    worstSamples: [],
+    errors,
+  };
+
+  // Per-tree eligibility (mirrors _syncColliders' r < 0.16 skip).
+  const nTrees = (fol.treePos.length / 3) | 0;
+  const eligible = new Uint8Array(nTrees);
+  for (let t = 0; t < nTrees; t++) {
+    const k = fol.kinds[fol.treeKind[t]];
+    const s = fol.treeScale[t];
+    const r = k.geo.trunkRadius * s * (k.geo.clump ? 1.5 : 1.05);
+    eligible[t] = r >= 0.16 ? 1 : 0;
+  }
+  R.eligibleTrees = eligible.reduce((a, b) => a + b, 0);
+
+  // Road samples.
+  const pts = [];
+  const out = {};
+  for (const e of net.graph.edges) {
+    const len = net.edgeLength(e.id);
+    if (!len || len < 2) continue;
+    const n = Math.max(2, Math.ceil(len / STEP_M));
+    for (let i = 0; i <= n; i++) {
+      const s = net.sample(e.id, i / n, out);
+      if (!s || !s.point) break;
+      pts.push({ edge: e.id, x: s.point.x, y: s.point.y, z: s.point.z });
+    }
+  }
+  say('road samples: ' + pts.length);
+
+  const probeCam = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+  fol.setCamera(probeCam);
+
+  const colCounts = [];
+  const radius = fol.colliderRadius;
+  const R2 = radius * radius;
+  let colSum = 0;
+
+  for (const p of pts) {
+    probeCam.position.set(p.x, p.y + 1.5, p.z);
+    probeCam.updateMatrixWorld(true);
+    fol._refreshTimer = 10;              // force a refresh at this station
+    fol._lastRefresh.set(1e9, 1e9, 1e9);
+    fol.update(0.1, null);
+
+    const active = fol._activeColliders;
+    R.samples++;
+    colCounts.push(active.size);
+    colSum += active.size;
+    if (active.size < R.colliderMin) R.colliderMin = active.size;
+    if (active.size > R.colliderMax) R.colliderMax = active.size;
+
+    // How many eligible trees are inside the radius (the "want" pressure)?
+    let want = 0, phantoms = 0, nearest = 1e9, nearestT = -1;
+    for (let t = 0; t < nTrees; t++) {
+      if (!eligible[t]) continue;
+      const dx = fol.treePos[t * 3] - p.x;
+      const dz = fol.treePos[t * 3 + 2] - p.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 > R2) continue;
+      want++;
+      if (!active.has(t)) {
+        phantoms++;
+        if (d2 < nearest) { nearest = d2; nearestT = t; }
+      }
+    }
+    if (want < R.wantMin) R.wantMin = want;
+    if (want > R.wantMax) R.wantMax = want;
+    if (want > fol.colliderCap) R.capHitSamples++;
+    if (phantoms > 0) {
+      R.phantomSamples++;
+      const d = Math.sqrt(nearest);
+      if (d < NEAR_M) R.badSamples20++;
+      if (d < R.nearestPhantom) {
+        R.nearestPhantom = d;
+        R.nearestPhantomAt = {
+          edge: p.edge, x: +p.x.toFixed(1), z: +p.z.toFixed(1),
+          tree: nearestT,
+          tx: +fol.treePos[nearestT * 3].toFixed(1),
+          tz: +fol.treePos[nearestT * 3 + 2].toFixed(1),
+          want, active: active.size,
+        };
+      }
+      if (d < 40) {
+        R.worstSamples.push({ edge: p.edge, x: +p.x.toFixed(1), z: +p.z.toFixed(1),
+          dist: +d.toFixed(2), want, active: active.size, phantoms });
+      }
+    }
+  }
+
+  colCounts.sort((a, b) => a - b);
+  R.colliderMean = +(colSum / Math.max(1, R.samples)).toFixed(1);
+  R.colliderMedian = pct(colCounts, 0.5);
+  R.colliderP99 = pct(colCounts, 0.99);
+  R.nearestPhantom = R.nearestPhantom > 1e8 ? null : +R.nearestPhantom.toFixed(2);
+  R.worstSamples.sort((a, b) => a.dist - b.dist);
+  R.worstSamples = R.worstSamples.slice(0, 40);
+  R.pass = R.badSamples20 === 0;
+
+  say('radius=' + R.colliderRadius + ' cap=' + R.colliderCap);
+  say('samples=' + R.samples + ' want[min..max]=' + R.wantMin + '..' + R.wantMax +
+      ' capHitSamples=' + R.capHitSamples);
+  say('colliders min/med/mean/max = ' + R.colliderMin + '/' + R.colliderMedian + '/' +
+      R.colliderMean + '/' + R.colliderMax);
+  say('phantomSamples=' + R.phantomSamples + '  badSamples20=' + R.badSamples20 +
+      '  nearestPhantom=' + R.nearestPhantom);
+  say('nearestPhantomAt ' + JSON.stringify(R.nearestPhantomAt));
+
+  const cv = document.getElementById('cv');
+  const g2 = cv.getContext('2d');
+  g2.fillStyle = HEX.inkDark; g2.fillRect(0, 0, cv.width, cv.height);
+  g2.fillStyle = R.pass ? HEX.leafMid || '#8fd694' : HEX.popYellow;
+  g2.font = '18px monospace';
+  g2.fillText('folprobe ' + LABEL, 12, 34);
+  g2.fillText('bad<20m: ' + R.badSamples20 + '   nearest phantom: ' + R.nearestPhantom + ' m', 12, 66);
+  g2.fillText('colliders med ' + R.colliderMedian + ' max ' + R.colliderMax, 12, 98);
+  g2.fillText('want max ' + R.wantMax + ' capHit ' + R.capHitSamples + '/' + R.samples, 12, 130);
+  window.__TEST_RESULT__ = R;
+  await postCanvas(cv, 'folprobe_report_' + LABEL);
+  await postReport(R);
+  window.__CAPTURE_DONE__ = true;
+  say('DONE');
+}
+
+run().catch(async (err) => {
+  say('FATAL ' + (err && err.stack || err));
+  await postReport({ name: 'folprobe_' + LABEL, fatal: String(err && err.stack || err) });
+  window.__CAPTURE_DONE__ = true;
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>bridge auditor pass 3</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>html,body{margin:0;background:#1a1730;color:#fdf6e6;font:12px/1.45 ui-monospace,Menlo,monospace}#log{padding:12px;white-space:pre-wrap}</style>
+</head>
+<body>
+<canvas id="cv" width="600" height="200"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+import * as THREE from 'three';
+import { World, makeHit } from '../src/world/world.js';
+import { SURFACE } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'ev3';
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+const hit = makeHit();
+const r2 = (v) => +(+v).toFixed(2);
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+
+async function run() {
+  const gl = document.createElement('canvas');
+  let renderer = null;
+  try { renderer = new THREE.WebGLRenderer({ canvas: gl, powerPreference: 'low-power' }); } catch {}
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+  Settings.set('quality', 'medium');
+  const world = new World({ scene, renderer, camera, seed: 'sunset-runners', quality: 'medium' });
+  await world.build(() => {});
+  const net = world.network, roads = world.roads, hf = world.heightfield;
+  const rep = { name: 'bridges3_' + LABEL, pass: 0, fail: 0, failures: [], errors, out: {} };
+  const _c = new THREE.Vector3();
+  const contacts = new Array(48);
+
+  // ---- 1. does the parapet actually stop a car? --------------------------
+  const guard = {};
+  for (const id of ['H05', 'B01', 'R01', 'K06', 'K08']) {
+    const e = net.edgeById.get(id);
+    const g = e.geo;
+    const timber = e.kind === 'boardwalk', roof = e.kind === 'rooftop';
+    const parapetH = timber ? 0.0 : (roof ? 0.55 : 0.95);
+    let guarded = 0, unguarded = 0, run = 0, worstRun = 0, worstRunAt = 0, worstDrop = 0;
+    for (let s = 1; s < e.length - 1; s += 1) {
+      const f = roads._frame(e, s, {});
+      const dy = roads._surfaceY(e, f, 0);
+      let ok = true;
+      for (const sgn of [-1, 1]) {
+        const u = sgn * (g.shelf + 0.30);
+        _c.set(f.x + f.rx * u, dy + 0.55, f.z + f.rz * u);
+        const n = world.sphereContacts(_c, 0.5, contacts);
+        if (n === 0) ok = false;
+      }
+      if (ok) { guarded++; if (run > worstRun) { worstRun = run; worstRunAt = s - run; } run = 0; }
+      else {
+        unguarded++; run++;
+        const drop = dy - hf.height(f.x, f.z);
+        if (drop > worstDrop) worstDrop = drop;
+      }
+    }
+    if (run > worstRun) { worstRun = run; worstRunAt = e.length - 1 - run; }
+    guard[id] = {
+      parapetH, guarded_m: guarded, unguarded_m: unguarded,
+      unguardedPct: r2(100 * unguarded / (guarded + unguarded)),
+      longestUnguardedRun_m: worstRun, at_s: r2(worstRunAt),
+      worstDropInUnguarded_m: r2(worstDrop),
+    };
+  }
+  rep.out.parapetCollision = guard;
+
+  // ---- 2. K06 deck footprint over the town streets -----------------------
+  const k06 = net.edgeById.get('K06');
+  const foot = {};
+  for (const oid of ['T03', 'T04', 'T05', 'T16', 'T17', 'T21', 'K01', 'K13']) {
+    const o = net.edgeById.get(oid);
+    if (!o) continue;
+    let overlap = 0, minClear = 1e9, minAt = null;
+    for (let j = 0; j < o.n; j++) {
+      // nearest point on K06 in plan
+      let bd = 1e9, bi = -1;
+      for (let i = 0; i < k06.n; i++) {
+        const d = Math.hypot(k06.px[i] - o.px[j], k06.pz[i] - o.pz[j]);
+        if (d < bd) { bd = d; bi = i; }
+      }
+      if (bd > k06.geo.hw + 0.35) continue;      // deck slab does not cover it
+      overlap += o.ds;
+      const soffit = k06.py[bi] - 0.6;           // rooftop deckT = 0.6
+      const clear = soffit - o.py[j];
+      if (clear < minClear) { minClear = clear; minAt = { sOther: r2(j * o.ds), sK06: r2(bi * k06.ds), planD: r2(bd), clear: r2(clear) }; }
+    }
+    foot[oid] = overlap > 0
+      ? { deckOverStreet_m: r2(overlap), minSoffitClearance_m: r2(minClear), at: minAt, kind: o.kind, width: o.width }
+      : 'no deck overhead';
+  }
+  rep.out.K06_deckOverStreets = foot;
+
+  // ---- 3. junction fan boundary reconstruction ---------------------------
+  const fan = {};
+  for (const nid of ['c_bs', 'c_be', 'c_hw', 't_b', 't_c', 't_f', 'f_d', 'r_a']) {
+    const node = net.nodes.get(nid);
+    if (!node) continue;
+    const links = node.edges.slice();
+    for (const l of links) {
+      l._s = l.atStart ? l.edge.trimA : l.edge.length - l.edge.trimB;
+      l._phi = Math.atan2(l.tan.z, l.tan.x);
+    }
+    links.sort((a, b) => a._phi - b._phi);
+    const boundary = [];
+    const scratch = [];
+    const arcs = [];
+    for (let k = 0; k < links.length; k++) {
+      const l = links[k];
+      roads._sectionPoints(l.edge, l._s, scratch);
+      const ordered = l.atStart ? scratch.slice().reverse() : scratch.slice();
+      for (const p of ordered) boundary.push({ x: p.x, y: p.y, z: p.z, src: l.edge.id });
+      const nx = links[(k + 1) % links.length];
+      const a0 = boundary[boundary.length - 1];
+      roads._sectionPoints(nx.edge, nx._s, scratch);
+      const nOrdered = nx.atStart ? scratch.slice().reverse() : scratch.slice();
+      const a1 = nOrdered[0];
+      const r0 = Math.hypot(a0.x - node.x, a0.z - node.z);
+      const r1 = Math.hypot(a1.x - node.x, a1.z - node.z);
+      let p0 = Math.atan2(a0.z - node.z, a0.x - node.x);
+      let p1 = Math.atan2(a1.z - node.z, a1.x - node.x);
+      while (p1 < p0) p1 += Math.PI * 2;
+      const gapDeg = (p1 - p0) * 57.2958;
+      const steps = clamp(Math.round(gapDeg / 22), 1, 6);
+      let arcMaxTerrLift = 0;
+      for (let i = 1; i < steps; i++) {
+        const t = i / steps;
+        const ang = p0 + (p1 - p0) * t;
+        const rr = (r0 + (r1 - r0) * t) * 1.02;
+        const x = node.x + Math.cos(ang) * rr, z = node.z + Math.sin(ang) * rr;
+        const ty = roads._terrain(x, z) + 0.02;
+        const sm = t * t * t * (t * (t * 6 - 15) + 10);
+        const lin = a0.y + (a1.y - a0.y) * sm;
+        const y = Math.max(lin, ty);
+        if (ty > lin) arcMaxTerrLift = Math.max(arcMaxTerrLift, ty - lin);
+        boundary.push({ x, y, z, src: 'arc:' + l.edge.id + '>' + nx.edge.id, terrWon: ty > lin });
+      }
+      arcs.push({ from: l.edge.id, to: nx.edge.id, gapDeg: r2(gapDeg), steps, r0: r2(r0), r1: r2(r1), maxTerrLift_m: r2(arcMaxTerrLift) });
+    }
+    let hi = -1e9, hiRec = null, lo = 1e9, loRec = null;
+    for (const b of boundary) {
+      const dy = b.y - node.y;
+      const rr = Math.hypot(b.x - node.x, b.z - node.z);
+      if (dy > hi) { hi = dy; hiRec = { src: b.src, dy: r2(dy), r: r2(rr), y: r2(b.y) }; }
+      if (dy < lo) { lo = dy; loRec = { src: b.src, dy: r2(dy), r: r2(rr), y: r2(b.y) }; }
+    }
+    fan[nid] = {
+      nodeY: r2(node.y), radius: r2(node.radius), degree: node.degree,
+      cyOffset: r2(0.022 * Math.max(...links.map((l) => l.edge.geo.hw)) * 0.55),
+      boundaryPoints: boundary.length,
+      highest: hiRec, lowest: loRec,
+      boundarySpread_m: r2(hi - lo),
+      arcs,
+    };
+  }
+  rep.out.junctionFans = fan;
+
+  // ---- 4. what is under each bridge deck? --------------------------------
+  const under = {};
+  for (const id of ['H05', 'B01', 'R01', 'K06', 'K08']) {
+    const e = net.edgeById.get(id);
+    const list = [];
+    for (const o of net.edges) {
+      if (o === e) continue;
+      let bestC = 1e9, rec = null;
+      for (let i = 0; i < e.n; i += 2) {
+        for (let j = 0; j < o.n; j += 2) {
+          const d = Math.hypot(e.px[i] - o.px[j], e.pz[i] - o.pz[j]);
+          if (d > e.geo.hw + o.geo.hw) continue;
+          const c = e.py[i] - o.py[j];
+          if (c < bestC) { bestC = c; rec = { other: o.id, name: o.name, planD: r2(d), clear: r2(c), sBridge: r2(i * e.ds) }; }
+        }
+      }
+      if (rec && rec.clear < 25) list.push(rec);
+    }
+    list.sort((a, b) => a.clear - b.clear);
+    under[id] = list;
+  }
+  rep.out.roadsUnderDeck = under;
+
+  // ---- 5. K08 dead end: can you stop? ------------------------------------
+  const k08 = net.edgeById.get('K08');
+  const f8 = roads._frame(k08, k08.length, {});
+  const endProbe = [];
+  for (let d = -3; d <= 8; d += 0.5) {
+    const x = f8.x + f8.tx * d, z = f8.z + f8.tz * d;
+    _c.set(x, k08.py[k08.n - 1] + 0.6, z);
+    const n = world.sphereContacts(_c, 0.6, contacts);
+    endProbe.push([d, n, r2(hf.height(x, z))]);
+  }
+  rep.out.K08_endContacts = endProbe;
+
+  window.__TEST_RESULT__ = rep;
+  const cv = document.getElementById('cv');
+  const g2 = cv.getContext('2d');
+  g2.fillStyle = '#1a1730'; g2.fillRect(0, 0, 600, 200);
+  g2.fillStyle = '#fdf6e6'; g2.font = '16px ui-monospace,monospace';
+  g2.fillText('bridge audit pass3 ' + LABEL, 16, 40);
+  await postCanvas(cv, `bridges3_report_${LABEL}`);
+  await postReport(rep);
+  window.__CAPTURE_DONE__ = true;
+  say('DONE');
+}
+run().catch((err) => {
+  say('FATAL ' + (err && err.stack || err));
+  window.__TEST_RESULT__ = { name: 'bridges3_' + LABEL, pass: 0, fail: 1, failures: ['threw ' + err], errors: [String(err)] };
+  postReport(window.__TEST_RESULT__).then(() => { window.__CAPTURE_DONE__ = true; });
+});
+</script>
+</body>
+</html>

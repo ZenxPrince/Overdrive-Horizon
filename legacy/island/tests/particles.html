@@ -1,0 +1,857 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Particles — preview</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "../vendor/three/build/three.module.js",
+    "three/addons/": "../vendor/three/examples/jsm/"
+  }
+}
+</script>
+<style>html,body{margin:0;height:100%;background:#241c38;overflow:hidden}</style>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { COL, HEX, TIME_OF_DAY, lerpTimeOfDay } from '../src/art/palette.js';
+import { createToonMaterial, updateToonUniforms, TOON_GLOBALS } from '../src/art/toon.js';
+import { Tex } from '../src/core/assets.js';
+import { makeRng } from '../src/core/rng.js';
+import { ParticleSystem, PARTICLE_KINDS } from '../src/fx/particles.js';
+
+// ---------------------------------------------------------------------------
+// Stage description
+// ---------------------------------------------------------------------------
+
+// Golden hour pushed a third of the way to the Paprika sunset: the key is still
+// high enough (≈24°) to model a form, but warm enough — and the shadows violet
+// enough — that the warm/cool split and the backlit rim both read clearly.
+const PRESET = lerpTimeOfDay(TIME_OF_DAY.goldenAfternoon, TIME_OF_DAY.paprikaSunset, 0.20, {});
+
+// The island preset's haze is tuned for kilometre-scale vistas. On a 300 m
+// reference stage that same density turns every neutral surface warm-cream
+// within 60 m, so the ground, the kerbs and the rocks all collapse into one
+// orange value and pale smoke has nothing to read against. Thin the air right
+// down; the distant ridge asks for its own haze multiplier, so the horizon
+// still dissolves into the sky instead of cutting a hard silhouette.
+PRESET.hazeDensity = 0.00030;
+
+// Rebalance key against fill for a CLOSE stage. The island presets carry a
+// ~1.7:1 key-to-fill ratio, which is right when half the frame is sky and the
+// subject is a hillside a kilometre off. At 20 m, with every surface facing the
+// same sun, that ratio pushes every mid albedo — violet asphalt, viridian
+// grass, grey stone alike — into one warm olive-tan, and a stage with a single
+// hue has no warm/cool axis left for the smoke to sit on. Pulling the key down
+// and the cool sky fill up puts the shadowed faces back into indigo, which is
+// what separates them from the sunlit ones by HUE and not merely by value.
+PRESET.sunIntensity = 2.45;
+PRESET.ambientIntensity = 1.5;
+PRESET.ambientSky = TIME_OF_DAY.goldenAfternoon.ambientSky.clone()
+  .lerp(TIME_OF_DAY.paprikaSunset.ambientSky, 0.35);
+
+const STATIONS = [
+  { id: 'smoke',  pos: [-24, 0,  11], title: 'SMOKE',  sub: 'tyreSmoke · exhaustPuff · impactPuff' },
+  { id: 'sparks', pos: [  0, 0,  11], title: 'SPARKS', sub: 'sparks · hotSparks · emberRise' },
+  { id: 'debris', pos: [ 24, 0,  11], title: 'DEBRIS', sub: 'debrisChunk · glassShard · woodSplinter · paperScrap' },
+  { id: 'boost',  pos: [-24, 0, -15], title: 'BOOST',  sub: 'boostFlame · boostRing · shockwave · speedLine' },
+  { id: 'water',  pos: [  0, 0, -15], title: 'WATER',  sub: 'waterSpray · splashRing · dirtSpray · sandPlume · grassClipping' },
+  { id: 'flora',  pos: [ 24, 0, -15], title: 'FLORA',  sub: 'leaf · blossom · confetti · driftRibbon · dustDevil' },
+];
+
+// Each camera sits on the far side of the sun azimuth from its station, so the
+// key light is behind the subject and the rim/scatter terms are what you see.
+const SHOTS = {
+  // Three-quarter BACK light, not dead-on back light. The sun sits about 49°
+  // off this view axis: far enough behind the plume for the scatter rim to
+  // fire, far enough to the side that the near shoulder still catches the warm
+  // key directly. Pointing the camera straight into the sun (the old framing,
+  // ~28° off axis) put every billboard's shaded face toward the lens, and a
+  // plume with no lit side is a grey lump however good the rim is.
+  // Raised and pulled back along the same bearing so the SPARKS station's kerb
+  // ring (8 m away, on this line of sight) drops below the bottom of frame
+  // instead of slicing an orange diagonal across the foreground.
+  smoke:  { pos: [1.5, 9.0, 18.5], target: [-24.0, 5.2, 11.5], fov: 34, at: 4.0 },
+  sparks: { pos: [  8.1, 3.2, 19.9], target: [  0.0, 1.9, 11.0], fov: 34, at: 4.0 },
+  debris: { pos: [ 32.1, 3.6, 19.9], target: [ 24.0, 1.7, 11.0], fov: 36, at: 4.0 },
+  boost:  { pos: [-14.2, 4.4, -4.6], target: [-24.0, 2.0, -15.0], fov: 40, at: 4.0 },
+  water:  { pos: [  8.1, 3.5, -6.1], target: [  0.0, 1.9, -15.0], fov: 38, at: 4.0 },
+  all:    { pos: [  0.0, 18.5, 53.0], target: [  0.0, 3.8, -4.0], fov: 37, at: 5.0 },
+};
+for (const k of Object.keys(SHOTS)) SHOTS[k].setup = () => resetStats();
+
+let particles = null;
+let depthRT = null;
+let hudMesh = null;
+let hudCtx = null;
+let hudTex = null;
+let stage = null;
+let sunGlow = null;
+const rng = makeRng('particle-preview');
+
+// Rolling instrumentation, kept in preallocated scalars.
+let msAccum = 0, msFrames = 0, msParticles = 0, lastMs = 0, lastPMs = 0;
+// Rolling window, not since-reset. A continuously-emitting station with a 3 s
+// particle life takes several seconds to reach its plateau, so min/max measured
+// from frame zero always straddles the ramp and always reads "settling" — which
+// says nothing about whether slots leak. What actually proves the free list is
+// sound is that the count stops drifting ONCE it has plateaued, so measure the
+// spread over the most recent WINDOW frames only. Preallocated ring: the leak
+// check must not itself allocate.
+// 40 frames: long enough that a slot leak of even one particle per frame would
+// show as a 40-wide spread, short enough that the window actually FILLS inside
+// a capture shot's run. A 90-frame window never filled, so the readout sat on
+// "settling" forever and asserted nothing.
+const WINDOW = 40;
+const countRing = new Float64Array(WINDOW);
+let ringFill = 0, ringAt = 0, countDrift = NaN;
+let countMin = 1e9, countMax = 0, countSamples = 0, countSum = 0;
+let heapStart = 0, heapNow = 0, heapFrames = 0;
+let hudTimer = 0;
+let settleFrames = 0;
+let benchUs = 0;
+
+/** Called by every shot's setup so the numbers describe THAT shot. */
+function resetStats() {
+  countMin = 1e9; countMax = 0; countSamples = 0; countSum = 0;
+  ringFill = 0; ringAt = 0;
+  heapStart = 0; heapFrames = 0; settleFrames = 0;
+  msAccum = 0; msFrames = 0; msParticles = 0;
+}
+const statScratch = {};
+const _dbSize = new THREE.Vector2();
+const _v = new THREE.Vector3();
+
+// ---------------------------------------------------------------------------
+
+/** Gouache-flat sky bands. Vertical gradient only — no rings around the dome. */
+function paintedSky(scene) {
+  const cv = document.createElement('canvas');
+  cv.width = 8; cv.height = 512;
+  const g = cv.getContext('2d');
+  const grd = g.createLinearGradient(0, 0, 0, 512);
+  grd.addColorStop(0.00, '#2f6fc8');
+  grd.addColorStop(0.22, '#5c8fd8');
+  grd.addColorStop(0.44, '#9fa8dc');
+  grd.addColorStop(0.62, '#d6a7bc');
+  grd.addColorStop(0.78, '#f8c39a');
+  grd.addColorStop(0.91, '#ffdfb4');
+  grd.addColorStop(1.00, '#f4e2c8');
+  g.fillStyle = grd;
+  g.fillRect(0, 0, 8, 512);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  const dome = new THREE.Mesh(
+    new THREE.SphereGeometry(1200, 32, 24),
+    new THREE.MeshBasicMaterial({ map: tex, side: THREE.BackSide, depthWrite: false, fog: false })
+  );
+  dome.renderOrder = -10;
+  dome.frustumCulled = false;
+  scene.add(dome);
+  return dome;
+}
+
+/** A modest sun: a small warm core with a wide, very low-density bloom. */
+function sunSprite(scene, dir) {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 256;
+  const g = cv.getContext('2d');
+  const grd = g.createRadialGradient(128, 128, 2, 128, 128, 128);
+  grd.addColorStop(0.00, 'rgba(255,248,226,0.95)');
+  grd.addColorStop(0.09, 'rgba(255,224,168,0.55)');
+  grd.addColorStop(0.24, 'rgba(255,178,132,0.18)');
+  grd.addColorStop(0.55, 'rgba(240,140,140,0.05)');
+  grd.addColorStop(1.00, 'rgba(224,86,140,0)');
+  g.fillStyle = grd;
+  g.fillRect(0, 0, 256, 256);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const m = new THREE.Mesh(
+    new THREE.PlaneGeometry(90, 90),
+    new THREE.MeshBasicMaterial({
+      map: tex, transparent: true, depthWrite: false, depthTest: false,
+      blending: THREE.AdditiveBlending, fog: false, opacity: 0.85,
+    })
+  );
+  m.position.copy(dir).multiplyScalar(600);
+  m.renderOrder = -9;
+  m.frustumCulled = false;
+  scene.add(m);
+  return m;
+}
+
+/** A low ridge on the horizon so the frame has a background plane to read. */
+function distantRidge(scene) {
+  const r = makeRng('ridge');
+  const R = 250, seg = 128;
+  const pos = [];
+  const idx = [];
+  for (let i = 0; i <= seg; i++) {
+    const a = (i / seg) * Math.PI * 2;
+    const h = 9 + 16 * Math.pow(Math.abs(Math.sin(a * 1.7 + 0.6)), 1.4)
+      + 7 * Math.abs(Math.sin(a * 4.3 - 1.1)) + r.range(-1.2, 1.2);
+    pos.push(Math.cos(a) * R, -1.0, Math.sin(a) * R);
+    pos.push(Math.cos(a) * R, h, Math.sin(a) * R);
+  }
+  for (let i = 0; i < seg; i++) {
+    const a0 = i * 2, b0 = i * 2 + 1, a1 = i * 2 + 2, b1 = i * 2 + 3;
+    idx.push(a0, a1, b1, a0, b1, b0);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  // Thinning the stage's air (above) also stopped the ridge receding, leaving a
+  // hard rust band cutting the sky — commandment 4. Give this one material a
+  // large haze multiplier so the horizon still dissolves while the near ground
+  // stays clear: aerial perspective belongs to the distance, not to the pad
+  // fifteen metres away.
+  const mesh = new THREE.Mesh(geo, createToonMaterial({
+    color: COL.grassDeep, steps: 2, rimStrength: 0.9, rimColor: COL.sunWarm,
+    outline: false, dither: false, side: THREE.DoubleSide, hazeAmount: 9.0,
+  }));
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+  return mesh;
+}
+
+function buildStage(scene) {
+  const root = new THREE.Group();
+
+  // Ground: worn asphalt, painted, so soft depth fade has something to eat into.
+  //
+  // Deliberately the DARKEST, COOLEST thing in the frame. Smoke is a pale warm
+  // mass and sparks are hot cream; both need a deep indigo field underneath or
+  // they sit at the same value as the floor and the plume stops being an
+  // object. `inkDark` rather than `asphaltDark` because even asphalt's violet
+  // reads as mid-tan once a golden key at intensity 3+ lands on it.
+  const groundTex = Tex.get('asphaltWorn', { repeat: [26, 26] });
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(340, 340, 1, 1),
+    createToonMaterial({
+      color: COL.inkDark, map: groundTex, steps: 3, rimStrength: 0.15,
+      outline: false, dither: true, hazeAmount: 0.55,
+    })
+  );
+  ground.rotation.x = -Math.PI / 2;
+  ground.receiveShadow = true;
+  root.add(ground);
+
+  // A grass apron so the frame is not one flat value edge to edge. Deep
+  // viridian: the one genuinely COOL, genuinely saturated hue on the stage,
+  // holding the far end of the warm/cool axis against the sunset horizon.
+  const apron = new THREE.Mesh(
+    new THREE.RingGeometry(78, 300, 64, 1),
+    createToonMaterial({
+      color: COL.leafDeep, map: Tex.get('grassPainted', { repeat: [46, 46] }),
+      steps: 3, rimStrength: 0.25, outline: false, hazeAmount: 0.8,
+    })
+  );
+  apron.rotation.x = -Math.PI / 2;
+  apron.position.y = 0.02;
+  apron.receiveShadow = true;
+  root.add(apron);
+
+  // Blocks: give every station a foreground occluder and a shadow catcher, and
+  // prove the soft depth fade by letting smoke wrap around them.
+  const blockMat = createToonMaterial({
+    color: COL.wallOchre, map: Tex.get('plaster', { repeat: [2, 2] }),
+    steps: 3, rimStrength: 0.7, outline: false,
+  });
+  // Warm stone rim around a dark cool disc. The bright kerb draws a lit ellipse
+  // that frames each station's effect, while the pad inside stays dark enough
+  // for pale smoke and hot sparks to read against it.
+  const kerbMat = createToonMaterial({
+    color: COL.curb, map: Tex.get('cobble', { repeat: [7, 7] }),
+    steps: 3, rimStrength: 0.55, outline: false, hazeAmount: 0.55,
+  });
+  // Saturated indigo rather than ink: multiplied by the cobble map an already
+  // near-black base lands on actual black, which is commandment 1. A deep
+  // BLUE-violet stays dark enough to throw pale smoke forward while keeping
+  // an identifiable hue.
+  const padMat = createToonMaterial({
+    color: COL.inkMid, map: Tex.get('asphaltWorn', { repeat: [9, 9] }),
+    steps: 3, rimStrength: 0.3, outline: false, hazeAmount: 0.4,
+  });
+  const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+
+  for (const st of STATIONS) {
+    const [sx, , sz] = st.pos;
+    const g = new THREE.Group();
+    g.position.set(sx, 0, sz);
+
+    // Low kerb ring: the plane the particles sit on reads as a surface.
+    const kerb = new THREE.Mesh(new THREE.CylinderGeometry(4.7, 4.9, 0.22, 40, 1, true), kerbMat);
+    kerb.position.y = 0.11;
+    kerb.receiveShadow = true;
+    kerb.castShadow = true;
+    g.add(kerb);
+
+    const pad = new THREE.Mesh(new THREE.CylinderGeometry(4.7, 4.7, 0.2, 40), padMat);
+    pad.position.y = 0.1;
+    pad.receiveShadow = true;
+    g.add(pad);
+
+    // Occluders BEHIND the station relative to every camera (all of which
+    // approach from +X/+Z), so particles have geometry to dissolve into
+    // without a block ever standing in front of the subject.
+    const AZ = [3.55, 4.55, 2.55];
+    for (let i = 0; i < 3; i++) {
+      const h = 2.0 + rng.next() * 2.8;
+      const b = new THREE.Mesh(boxGeo, blockMat);
+      const a = AZ[i] + rng.range(-0.14, 0.14);
+      const rad = 6.9 + rng.next() * 1.6;
+      b.position.set(Math.cos(a) * rad, h * 0.5, Math.sin(a) * rad);
+      b.scale.set(1.6 + rng.next() * 1.8, h, 1.3 + rng.next() * 1.5);
+      b.rotation.y = rng.range(0, Math.PI);
+      b.castShadow = true;
+      b.receiveShadow = true;
+      g.add(b);
+    }
+    root.add(g);
+    // Off to the near-left of every camera so it never covers the action.
+    g.add(labelSprite(st.title, st.sub, 0, 6.9, -7.2));
+  }
+
+  scatterGround(root);
+  scene.add(root);
+  return root;
+}
+
+/**
+ * Instanced pebbles. Cheap, but it stops the stage floor from reading as one
+ * empty value, and it gives the low sun something to cast little shadows off —
+ * which is most of what sells a ground plane.
+ */
+function scatterGround(root) {
+  const r = makeRng('scatter');
+  const N = 620;
+  const rockGeo = new THREE.IcosahedronGeometry(0.5, 0);
+  const rockMat = createToonMaterial({
+    color: COL.rockDeep, steps: 3, rimStrength: 0.7, rimColor: COL.sunWarm,
+    outline: false, flatShading: true,
+  });
+  const rocks = new THREE.InstancedMesh(rockGeo, rockMat, N);
+  rocks.castShadow = true;
+  rocks.receiveShadow = true;
+
+  const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion();
+  const p = new THREE.Vector3();
+  const sc = new THREE.Vector3();
+  for (let i = 0; i < N; i++) {
+    // Poisson-ish: reject anything that lands on a station pad.
+    let x = 0, z = 0, ok = false;
+    for (let tries = 0; tries < 12 && !ok; tries++) {
+      const a = r.range(0, Math.PI * 2);
+      const rad = 9 + 118 * Math.sqrt(r.next());
+      x = Math.cos(a) * rad;
+      z = Math.sin(a) * rad - 2;
+      ok = true;
+      for (const st2 of STATIONS) {
+        const dx = x - st2.pos[0], dz = z - st2.pos[2];
+        if (dx * dx + dz * dz < 90) { ok = false; break; }
+      }
+    }
+    const s = r.range(0.22, 1.35);
+    q.setFromEuler(new THREE.Euler(r.range(0, 3), r.range(0, 6.3), r.range(0, 3)));
+    p.set(x, s * 0.22, z);
+    sc.set(s, s * r.range(0.5, 0.9), s);
+    rocks.setMatrixAt(i, m.compose(p, q, sc));
+  }
+  rocks.instanceMatrix.needsUpdate = true;
+  root.add(rocks);
+}
+
+/** Station label: a big word that survives the wide shot, plus the kind list. */
+function labelSprite(title, sub, x, y, z) {
+  const cv = document.createElement('canvas');
+  cv.width = 1024; cv.height = 256;
+  const g = cv.getContext('2d');
+  g.fillStyle = 'rgba(38,30,58,0.72)';
+  roundRect(g, 8, 8, 1008, 240, 20);
+  g.fill();
+  g.strokeStyle = 'rgba(253,246,230,0.5)';
+  g.lineWidth = 4;
+  roundRect(g, 8, 8, 1008, 240, 20);
+  g.stroke();
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.font = '700 116px "Avenir Next", "Segoe UI", system-ui, sans-serif';
+  g.fillStyle = HEX.popYellow;
+  g.fillText(title, 512, 86);
+  g.font = '500 40px ui-monospace, Menlo, monospace';
+  g.fillStyle = HEX.paper;
+  let s = sub;
+  while (g.measureText(s).width > 970 && s.length > 8) s = s.slice(0, -2);
+  g.fillText(s, 512, 186);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const spr = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: tex, transparent: true, depthWrite: false, fog: false,
+  }));
+  spr.scale.set(7.6, 1.9, 1);
+  spr.position.set(x, y, z);
+  spr.renderOrder = 8;
+  return spr;
+}
+
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+// ---------------------------------------------------------------------------
+// Corner readout — drawn into the WebGL frame so it survives the capture.
+// ---------------------------------------------------------------------------
+
+function buildHud(camera) {
+  const cv = document.createElement('canvas');
+  cv.width = 1024; cv.height = 232;
+  hudCtx = cv.getContext('2d');
+  hudTex = new THREE.CanvasTexture(cv);
+  hudTex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.MeshBasicMaterial({
+    map: hudTex, transparent: true, depthTest: false, depthWrite: false, fog: false,
+  });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 232 / 1024), mat);
+  mesh.renderOrder = 999;
+  mesh.frustumCulled = false;
+  camera.add(mesh);
+  layoutHud(camera);
+  return mesh;
+}
+
+/**
+ * Re-anchor the readout to the bottom-left of the frame. Recomputed every
+ * frame because each capture shot uses its own field of view.
+ */
+function layoutHud(camera) {
+  if (!hudMesh) return;
+  const dist = 1.0;
+  const h = 2 * dist * Math.tan((camera.fov * Math.PI) / 360);
+  const w = h * camera.aspect;
+  const panelW = w * 0.42;
+  const panelH = panelW * (232 / 1024);
+  hudMesh.scale.set(panelW, panelW, 1);
+  hudMesh.position.set(-w * 0.5 + panelW * 0.5 + w * 0.012,
+    -h * 0.5 + panelH * 0.5 + h * 0.018, -dist);
+}
+
+function drawHud() {
+  if (!hudCtx || !particles) return;
+  const g = hudCtx;
+  g.clearRect(0, 0, 1024, 232);
+  g.fillStyle = 'rgba(42,36,64,0.72)';
+  roundRect(g, 4, 4, 1016, 224, 12);
+  g.fill();
+  g.strokeStyle = 'rgba(253,246,230,0.35)';
+  g.lineWidth = 2;
+  roundRect(g, 4, 4, 1016, 224, 12);
+  g.stroke();
+
+  const s = particles.stats(statScratch);
+  const mean = countSamples ? countSum / countSamples : 0;
+  const spread = countSamples ? countMax - countMin : 0;
+  // Drift under one particle per frame of window is noise, not a leak.
+  const stable = countSamples >= WINDOW && Math.abs(countDrift) < Math.max(12, mean * 0.02);
+  const heapMB = heapNow ? (heapNow / 1048576).toFixed(1) : 0;
+  const dHeap = heapStart ? heapNow - heapStart : 0;
+
+  const rows = [
+    ['ACTIVE', `${s.total} / ${s.capacity}  ·  soft ${s.soft} chip ${s.chip} add ${s.additive}`],
+    ['DRAW', `3 calls  ·  frame ${lastMs.toFixed(2)} ms  ·  update ${benchUs.toFixed(1)} us/f`],
+    ['STABLE', `${countSamples}f · mean ${mean.toFixed(0)} ±${(spread / 2) | 0} · drift ${Number.isNaN(countDrift) ? '--' : (countDrift >= 0 ? '+' : '') + countDrift.toFixed(1)}  ${stable ? '→ NO LEAK' : '→ settling'}`],
+    ['HEAP', heapNow
+      ? `${heapMB} MB  ·  ${dHeap >= 0 ? '+' : ''}${(dHeap / 1024).toFixed(0)} KB over ${heapFrames}f${dHeap < 0 ? ' (GC)' : ''}`
+      : 'performance.memory unavailable'],
+  ];
+  g.textBaseline = 'middle';
+  for (let i = 0; i < rows.length; i++) {
+    const y = 34 + i * 52;
+    g.font = '700 24px ui-monospace, "SF Mono", Menlo, monospace';
+    g.fillStyle = HEX.popCyan;
+    g.textAlign = 'left';
+    g.fillText(rows[i][0], 22, y);
+    g.font = '400 24px ui-monospace, "SF Mono", Menlo, monospace';
+    g.fillStyle = i === 2 && stable ? HEX.popLime : HEX.paper;
+    g.fillText(rows[i][1], 132, y);
+  }
+  hudTex.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------------------
+// Emission — every kind, continuously, from its own station
+// ---------------------------------------------------------------------------
+
+const emitScratch = {
+  position: new THREE.Vector3(),
+  velocity: new THREE.Vector3(),
+  direction: new THREE.Vector3(),
+  count: 1,
+};
+
+// Station lookup, built once — emitAll must not allocate.
+const st = Object.create(null);
+for (const s of STATIONS) st[s.id] = s.pos;
+
+function emitAll(dt, elapsed) {
+  const P = particles;
+  const o = emitScratch;
+
+  // --- SMOKE ---------------------------------------------------------------
+  {
+    const [x, , z] = st.smoke;
+    // A burnout: two contact patches, smoke streaming off the back of the car.
+    for (let w = -1; w <= 1; w += 2) {
+      o.position.set(x + w * 0.82, 0.22, z + 1.4 + Math.sin(elapsed * 1.7 + w) * 0.25);
+      o.velocity.set(Math.sin(elapsed * 0.8 + w) * 0.9, 0.4, 2.6);
+      o.direction.set(0, 1, 0.35);
+      o.count = 3;
+      P.emit('tyreSmoke', o);
+    }
+    o.position.set(x + 1.6, 0.55, z - 1.9);
+    o.velocity.set(0, 0, 0);
+    o.direction.set(0.2, 0.1, -1);
+    o.count = 1;
+    P.emit('exhaustPuff', o);
+    if (Math.floor(elapsed * 1.4) !== Math.floor((elapsed - dt) * 1.4)) {
+      o.position.set(x - 2.4, 0.5, z - 1.2);
+      o.direction.set(0, 0.4, 0);
+      o.count = 9;
+      P.emit('impactPuff', o);
+    }
+  }
+
+  // --- SPARKS --------------------------------------------------------------
+  {
+    const [x, , z] = st.sparks;
+    o.position.set(x - 1.4 + Math.sin(elapsed * 2.3) * 1.1, 0.42, z + 0.6);
+    o.velocity.set(0, 0, 0);
+    o.direction.set(Math.cos(elapsed * 1.1) * 0.5, 0.45, 1);
+    o.count = 5;
+    o.groundY = 0.22;
+    P.emit('sparks', o);
+    if (Math.floor(elapsed * 1.1) !== Math.floor((elapsed - dt) * 1.1)) {
+      o.position.set(x + 1.6, 0.7, z - 0.8);
+      o.direction.set(0, 0.7, 0);
+      o.count = 22;
+      P.emit('hotSparks', o);
+    }
+    o.groundY = undefined;
+    o.position.set(x, 0.9, z);
+    o.direction.set(0, 1, 0);
+    o.count = 2;
+    P.emit('emberRise', o);
+  }
+
+  // --- DEBRIS --------------------------------------------------------------
+  {
+    const [x, , z] = st.debris;
+    const beat = Math.floor(elapsed * 2.2);
+    if (beat !== Math.floor((elapsed - dt) * 2.2)) {
+      o.velocity.set(0, 0, 0);
+      o.direction.set(0, 0.8, 0);
+      o.groundY = 0.22;
+      const which = beat % 4;
+      if (which === 0) { o.position.set(x - 2.2, 0.7, z); o.count = 10; P.emit('debrisChunk', o); }
+      else if (which === 1) { o.position.set(x - 0.6, 1.0, z + 0.6); o.count = 16; P.emit('glassShard', o); }
+      else if (which === 2) { o.position.set(x + 1.0, 0.8, z - 0.4); o.count = 12; P.emit('woodSplinter', o); }
+      else { o.position.set(x + 2.4, 1.2, z + 0.3); o.count = 9; P.emit('paperScrap', o); }
+      o.groundY = undefined;
+    }
+  }
+
+  // --- BOOST ---------------------------------------------------------------
+  {
+    const [x, , z] = st.boost;
+    // Broadside to the boost camera, which sits at (-14.2, 4.4, -4.6) looking
+    // at (-24, 2, -15) — a view axis of about (-0.68, -0.17, -0.72). This is
+    // its screen-right, cross(viewDir, up). Firing along +X/+Z instead pointed
+    // the jet almost straight down the barrel of the lens, where a
+    // velocity-stretched quad projects to a foreshortened wedge and a row of
+    // flame tongues reads as scattered glass.
+    o.velocity.set(0, 0, 0);
+    o.direction.set(0.72, 0.06, -0.68);
+    o.count = 2;
+    o.position.set(x - 0.55, 0.7, z - 0.4);
+    P.emit('boostFlame', o);
+    o.position.set(x + 0.25, 0.7, z - 1.05);
+    P.emit('boostFlame', o);
+    const beat = Math.floor(elapsed * 3.0);
+    if (beat !== Math.floor((elapsed - dt) * 3.0)) {
+      o.position.set(x - 0.15, 0.7, z - 0.7);
+      o.count = 1;
+      P.emit('boostRing', o);
+    }
+    if (Math.floor(elapsed * 1.5) !== Math.floor((elapsed - dt) * 1.5)) {
+      o.position.set(x + 0.4, 0.06, z + 1.4);
+      o.direction.set(0, 1, 0);
+      o.count = 1;
+      P.emit('shockwave', o);
+    }
+    // Screen-space streaks anchored to points around the station.
+    if (rng.chance(0.5)) {
+      o.position.set(x + rng.range(-10, 10), rng.range(0.4, 8), z + rng.range(-9, 9));
+      o.count = 1;
+      P.emit('speedLine', o);
+    }
+  }
+
+  // --- WATER ---------------------------------------------------------------
+  {
+    const [x, , z] = st.water;
+    o.position.set(x - 1.6, 0.18, z + 1.0);
+    o.velocity.set(0, 0, 0);
+    o.direction.set(-0.35, 0.75, 1);
+    o.count = 4;
+    P.emit('waterSpray', o);
+    if (Math.floor(elapsed * 1.6) !== Math.floor((elapsed - dt) * 1.6)) {
+      o.position.set(x - 1.6, 0.06, z + 1.0);
+      o.direction.set(0, 1, 0);
+      o.count = 1;
+      P.emit('splashRing', o);
+    }
+    o.position.set(x + 1.4, 0.2, z + 0.6);
+    o.direction.set(0.45, 0.5, 1);
+    o.count = 3;
+    P.emit('dirtSpray', o);
+    o.position.set(x + 2.8, 0.2, z - 0.9);
+    o.direction.set(0.6, 0.5, -1);
+    o.count = 2;
+    P.emit('sandPlume', o);
+    o.position.set(x - 3.0, 0.2, z - 0.9);
+    o.direction.set(-0.5, 0.6, -1);
+    o.count = 3;
+    o.groundY = 0.02;
+    P.emit('grassClipping', o);
+    o.groundY = undefined;
+  }
+
+  // --- FLORA ---------------------------------------------------------------
+  {
+    const [x, , z] = st.flora;
+    o.position.set(x - 1.5, 5.4, z);
+    o.velocity.set(0, 0, 0);
+    o.direction.set(0, 0.3, 0);
+    o.count = 2;
+    P.emit('leaf', o);
+    o.position.set(x + 1.5, 5.6, z);
+    o.count = 3;
+    P.emit('blossom', o);
+    if (Math.floor(elapsed * 0.9) !== Math.floor((elapsed - dt) * 0.9)) {
+      o.position.set(x, 3.6, z - 1.4);
+      o.direction.set(0, 1, 0);
+      o.count = 16;
+      P.emit('confetti', o);
+    }
+    o.position.set(x - 3.4 + Math.sin(elapsed) * 1.2, 0.08, z + 2.2);
+    o.direction.set(Math.sin(elapsed * 0.8), 0, Math.cos(elapsed * 0.8));
+    o.count = 1;
+    P.emit('driftRibbon', o);
+    o.position.set(x + 3.6, 0.4, z + 2.0);
+    o.direction.set(0, 1, 0);
+    o.count = 2;
+    P.emit('dustDevil', o);
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+previewPage({
+  title: 'Particles',
+  shots: SHOTS,
+  prefix: 'part_',
+  background: HEX.skyHaze,
+  cameraPos: SHOTS.all.pos,
+  cameraTarget: SHOTS.all.target,
+  fov: 46,
+  near: 0.1,
+  far: 3000,
+  defaultLights: true,
+
+  async init(ctx) {
+    const { scene, renderer, camera } = ctx;
+
+    updateToonUniforms(PRESET, 0, camera);
+    scene.background = PRESET.skyHorizon.clone();
+
+    paintedSky(scene);
+    distantRidge(scene);
+    sunGlow = sunSprite(scene, PRESET.sunDirection);
+
+    // Match the preview's shadow-casting light to the art-directed sun so cast
+    // shadows and the toon key agree.
+    if (ctx.sun) {
+      ctx.sun.position.copy(PRESET.sunDirection).multiplyScalar(140);
+      ctx.sun.color.copy(PRESET.sunColor);
+      ctx.sun.intensity = 1.0;
+      ctx.sun.shadow.camera.left = -70;
+      ctx.sun.shadow.camera.right = 70;
+      ctx.sun.shadow.camera.top = 70;
+      ctx.sun.shadow.camera.bottom = -70;
+      ctx.sun.shadow.camera.far = 400;
+      ctx.sun.shadow.camera.updateProjectionMatrix();
+    }
+    if (ctx.hemi) {
+      ctx.hemi.color.copy(PRESET.ambientSky);
+      ctx.hemi.groundColor.copy(PRESET.ambientGround);
+      ctx.hemi.intensity = 0.55;
+    }
+
+    stage = buildStage(scene);
+
+    particles = new ParticleSystem({ scene, quality: 'high', camera, renderer });
+    window.__PARTICLES__ = particles;
+
+    // --- soft depth fade needs a scene depth buffer -------------------------
+    renderer.getDrawingBufferSize(_dbSize);
+    const dt2 = new THREE.DepthTexture(_dbSize.x, _dbSize.y);
+    dt2.type = THREE.UnsignedIntType;
+    depthRT = new THREE.WebGLRenderTarget(_dbSize.x, _dbSize.y, {
+      depthTexture: dt2, depthBuffer: true, stencilBuffer: false,
+    });
+    particles.setDepthTexture(dt2, camera);
+    particles.setSize(_dbSize.x, _dbSize.y);
+
+    // The camera must be in the graph for its HUD child to be drawn.
+    scene.add(camera);
+    hudMesh = buildHud(camera);
+
+    // performance.now() is clamped to ~100 us in headless Chrome, so a
+    // per-frame timing of a 30 us function always reads zero. Time a long run
+    // of real emit+update cycles once instead, and report the true per-frame
+    // cost at a representative live count.
+    {
+      const N = 400;
+      for (let i = 0; i < 60; i++) { emitAll(0.016666, i * 0.016666); particles.update(0.016666, null); }
+      const b0 = performance.now();
+      for (let i = 0; i < N; i++) {
+        emitAll(0.016666, (60 + i) * 0.016666);
+        particles.update(0.016666, null);
+      }
+      benchUs = ((performance.now() - b0) / N) * 1000;
+      console.log(`bench: emit+update ${benchUs.toFixed(1)} us/frame at ${particles.activeCount} live particles`);
+      particles.clear();
+    }
+
+    // Sanity: every contracted kind must be emittable.
+    const missing = [];
+    for (const k of PARTICLE_KINDS) {
+      const before = particles.activeCount;
+      particles.emit(k, { position: _v.set(0, -400, 0), count: 1 });
+      if (particles.activeCount === before) missing.push(k);
+    }
+    particles.clear();
+    const ok = missing.length === 0;
+    window.__TEST_RESULT__ = {
+      pass: ok,
+      kinds: PARTICLE_KINDS.length,
+      missing,
+    };
+    console.log(ok
+      ? `PASS: all ${PARTICLE_KINDS.length} PARTICLE_KINDS emit`
+      : `FAIL: kinds did not emit: ${missing.join(', ')}`);
+  },
+
+  update(dt, ctx) {
+    const t0 = performance.now();
+    const { scene, renderer, camera } = ctx;
+
+    updateToonUniforms(PRESET, ctx.elapsed, camera);
+    if (sunGlow) sunGlow.position.copy(PRESET.sunDirection).multiplyScalar(600).add(camera.position);
+    layoutHud(camera);
+
+    emitAll(dt, ctx.elapsed);
+
+    const p0 = performance.now();
+    particles.update(dt, { dt, elapsed: ctx.elapsed, camera });
+    msParticles += performance.now() - p0;
+
+    // Keep the depth target matched to the backbuffer.
+    renderer.getDrawingBufferSize(_dbSize);
+    if (depthRT && (depthRT.width !== _dbSize.x || depthRT.height !== _dbSize.y)) {
+      depthRT.setSize(_dbSize.x, _dbSize.y);
+      particles.setSize(_dbSize.x, _dbSize.y);
+    }
+
+    // Depth pre-pass: everything except the particles and the HUD overlay, so
+    // the soft fade has a real scene depth to dissolve against.
+    if (depthRT) {
+      particles.root.visible = false;
+      if (hudMesh) hudMesh.visible = false;
+      const prevTarget = renderer.getRenderTarget();
+      renderer.setRenderTarget(depthRT);
+      renderer.clear(true, true, false);
+      renderer.render(scene, camera);
+      renderer.setRenderTarget(prevTarget);
+      particles.root.visible = true;
+      if (hudMesh) hudMesh.visible = true;
+    }
+
+    // --- instrumentation ----------------------------------------------------
+    // Skip the first 40 frames of each shot: the pools are still filling, and
+    // a count that has not reached steady state says nothing about leaks.
+    settleFrames++;
+    if (settleFrames > 40) {
+      const n = particles.activeCount;
+      countRing[ringAt] = n;
+      ringAt = (ringAt + 1) % WINDOW;
+      if (ringFill < WINDOW) ringFill++;
+      countMin = 1e9; countMax = 0; countSum = 0;
+      for (let i = 0; i < ringFill; i++) {
+        const v = countRing[i];
+        if (v < countMin) countMin = v;
+        if (v > countMax) countMax = v;
+        countSum += v;
+      }
+      countSamples = ringFill;
+
+      // Leaked slots show up as DRIFT, not as spread. A station emitting a
+      // burst on a beat makes the live count swing by a third of its mean
+      // forever, which a min/max test reports as a failure while nothing is
+      // wrong; a free list that loses slots instead climbs monotonically.
+      // So compare the mean of the older half of the window against the newer
+      // half, walking the ring oldest-first.
+      if (ringFill === WINDOW) {
+        const half = WINDOW >> 1;
+        let oldSum = 0, newSum = 0;
+        for (let i = 0; i < WINDOW; i++) {
+          const v = countRing[(ringAt + i) % WINDOW];
+          if (i < half) oldSum += v; else newSum += v;
+        }
+        countDrift = (newSum - oldSum) / half;
+      } else {
+        countDrift = NaN;
+      }
+      if (performance.memory) {
+        if (!heapStart) heapStart = performance.memory.usedJSHeapSize;
+        else heapFrames++;
+        heapNow = performance.memory.usedJSHeapSize;
+      }
+    }
+
+    msAccum += performance.now() - t0;
+    msFrames++;
+    hudTimer += dt;
+    if (hudTimer > 0.2) {
+      lastMs = msAccum / msFrames;
+      lastPMs = msParticles / msFrames;
+      msAccum = 0; msParticles = 0; msFrames = 0;
+      hudTimer = 0;
+      drawHud();
+    }
+  },
+});
+</script>
+</body>
+</html>

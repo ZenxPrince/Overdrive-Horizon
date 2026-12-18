@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>which town carve buries H01 (agent h01)</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>html,body{margin:0;background:#1a1730;color:#fdf6e6;font:12px/1.4 ui-monospace,Menlo,monospace}#log{padding:10px;white-space:pre-wrap}</style>
+</head>
+<body>
+<canvas id="cv" width="600" height="160"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+/**
+ * READ-ONLY. Wraps the heightfield's carve API (on the INSTANCE, not the class
+ * source) so every TownSystem carve is logged, then reports which ones reach
+ * the H01 / T01 carriageway and by how much they move the corridor floor.
+ */
+import * as THREE from 'three';
+import { TriGrid, ColliderSet } from '../src/core/trimesh.js';
+import { Heightfield } from '../src/world/heightfield.js';
+import { RoadNetwork, ROAD_GRAPH } from '../src/world/roadgraph.js';
+import { RoadSystem } from '../src/world/roads.js';
+import { TownSystem } from '../src/world/town.js';
+import { HEX } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+import { makeRng } from '../src/core/rng.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'h01';
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+const r2 = (v) => (v === null || v === undefined || !isFinite(v)) ? v : +(+v).toFixed(2);
+const r3 = (v) => (v === null || v === undefined || !isFinite(v)) ? v : +(+v).toFixed(3);
+const FR = {};
+
+// probe points: H01 worst (deck-burial + shelf gap) and T01 worst
+const PROBES = [
+  { tag: 'H01@169.65', x: -673.6, z: -308.3 },
+  { tag: 'H01@171.28', x: -673.12, z: -309.67 },
+  { tag: 'H01@150', x: -676.2, z: -288.5 },
+  { tag: 'H01@190', x: -669.4, z: -328.0 },
+  { tag: 'T01@78', x: -629.66, z: -209.77 },
+];
+
+function segDist2(ax, az, bx, bz, x, z) {
+  const dx = bx - ax, dz = bz - az;
+  const L2 = dx * dx + dz * dz || 1e-9;
+  let t = ((x - ax) * dx + (z - az) * dz) / L2;
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  const px = ax + dx * t, pz = az + dz * t;
+  return { d: Math.hypot(x - px, z - pz), t, y: null, px, pz };
+}
+
+async function run() {
+  Settings.set('quality', 'medium');
+  const scene = new THREE.Scene();
+  const tri = new TriGrid(8);
+  const colliders = new ColliderSet();
+  const rng = makeRng('sunset-runners');
+
+  const hf = new Heightfield({ seed: 'sunset-runners', size: 1800, resolution: 513 });
+  const net = new RoadNetwork(ROAD_GRAPH, hf);
+  const roads = new RoadSystem({
+    network: net, heightfield: hf, scene,
+    collision: { tri, colliders }, quality: 'medium',
+  });
+  hf.finalize();
+
+  const R = {
+    name: 'h01town_' + LABEL,
+    before: {}, after: {}, carves: [], townCarveCount: 0, errors,
+  };
+  const be = net.edgeById.get('H01');
+  const g = be.geo;
+  const readProbes = (dst) => {
+    for (const p of PROBES) dst[p.tag] = r2(hf.height(p.x, p.z));
+    // shelf point of the worst station
+    roads._frame(be, 169.65, FR);
+    dst.deck169 = r2(roads._surfaceY(be, FR, 0));
+    dst.terr169 = r2(hf.height(FR.x, FR.z));
+    dst.shelfR169 = r2(roads._shelfY(be, FR, 1));
+    dst.terrShelfR169 = r2(hf.height(FR.x + FR.rx * g.shelf, FR.z + FR.rz * g.shelf));
+  };
+  readProbes(R.before);
+
+  // ---- instrument the heightfield instance (test harness only) -------------
+  const log = [];
+  const origRoad = hf.carveRoad.bind(hf);
+  const origFlat = hf.carveFlat.bind(hf);
+  hf.carveRoad = function (centerline, width, blend) {
+    const pts = [];
+    for (const p of centerline) pts.push([p.x, p.y, p.z]);
+    log.push({ kind: 'road', width, blend, pts });
+    return origRoad(centerline, width, blend);
+  };
+  hf.carveFlat = function (x, z, radius, y, blend) {
+    log.push({ kind: 'flat', x, z, radius, y, blend });
+    return origFlat(x, z, radius, y, blend);
+  };
+
+  say('town…');
+  // eslint-disable-next-line no-unused-vars
+  const town = new TownSystem({
+    scene, collision: { tri, colliders }, heightfield: hf,
+    network: net, rng: rng.fork('town'), quality: 'medium',
+  });
+  hf.finalize();
+  readProbes(R.after);
+  R.townCarveCount = log.length;
+  R.townInfo = { quayX: r2(town.quayX), quayY: r2(town.quayY), shoreX: r2(town.shoreX),
+    inlandEnd: r2(town.inlandEnd), streets: town.streets.length };
+
+  // ---- which logged carves reach each probe point --------------------------
+  R.hits = {};
+  for (const p of PROBES) {
+    const list = [];
+    log.forEach((c, i) => {
+      if (c.kind === 'flat') {
+        const reach = Math.max(0.5, c.radius) + Math.max(0.5, c.blend);
+        const d = Math.hypot(p.x - c.x, p.z - c.z);
+        if (d < reach) {
+          list.push({ i, kind: 'flat', d: r2(d), reach: r2(reach), y: r2(c.y),
+            w: r3(1 - smootherstep(Math.max(0.5, c.radius), reach, d)) });
+        }
+      } else {
+        const halfW = Math.max(1, c.width * 0.5);
+        const reach = halfW + Math.max(0.5, c.blend);
+        let best = null, sumW = 0, sumWY = 0;
+        for (let s = 0; s < c.pts.length - 1; s++) {
+          const a = c.pts[s], b = c.pts[s + 1];
+          const sd = segDist2(a[0], a[2], b[0], b[2], p.x, p.z);
+          if (sd.d >= reach) continue;
+          const w = 1 - smootherstep(halfW, reach, sd.d);
+          const y = a[1] + (b[1] - a[1]) * sd.t;
+          sumW += w; sumWY += w * y;
+          if (!best || sd.d < best.d) best = { d: r2(sd.d), y: r2(y) };
+        }
+        if (best) {
+          list.push({ i, kind: 'road', width: r2(c.width), blend: r2(c.blend),
+            reach: r2(reach), nearest: best, sumW: r3(sumW),
+            meanY: r2(sumWY / (sumW || 1)) });
+        }
+      }
+    });
+    R.hits[p.tag] = list;
+  }
+
+  // ---- FULL CONFLICT MAP: every town carve vs every road-graph edge --------
+  // For each logged town carve, find the worst place where its target height
+  // disagrees with a road corridor it reaches into.
+  R.conflicts = [];
+  const roadEdges = net.edges.filter((e) => !e.geo.elevated);
+  log.forEach((c, i) => {
+    let worst = null;
+    const samples = [];
+    if (c.kind === 'road') {
+      const halfW = Math.max(1, c.width * 0.5);
+      const reach = halfW + Math.max(0.5, c.blend);
+      for (let s = 0; s < c.pts.length - 1; s++) {
+        const a = c.pts[s], b = c.pts[s + 1];
+        for (let f = 0; f < 1; f += 0.25) {
+          samples.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f,
+            a[2] + (b[2] - a[2]) * f, reach]);
+        }
+      }
+    } else {
+      const reach = Math.max(0.5, c.radius) + Math.max(0.5, c.blend);
+      for (let k = 0; k < 16; k++) {
+        const th = k / 16 * Math.PI * 2;
+        samples.push([c.x + Math.cos(th) * c.radius * 0.5, c.y,
+          c.z + Math.sin(th) * c.radius * 0.5, reach]);
+      }
+      samples.push([c.x, c.y, c.z, reach]);
+    }
+    for (const [sx, sy, sz, reach] of samples) {
+      for (const e of roadEdges) {
+        const eg = e.geo;
+        const clear = (eg.shelf + eg.shoulder + eg.carvePad) + reach;
+        let best = Infinity, bs = 0;
+        for (let k = 0; k < e.n - 1; k += 2) {
+          const sd = segDist2(e.px[k], e.pz[k], e.px[Math.min(k + 2, e.n - 1)],
+            e.pz[Math.min(k + 2, e.n - 1)], sx, sz);
+          if (sd.d < best) { best = sd.d; bs = k * e.ds; }
+        }
+        if (best >= clear) continue;
+        roads._frame(e, Math.min(bs, e.length - 1e-4), FR);
+        const dy = sy - roads._carveY(e, FR);
+        if (!worst || dy > worst.dy) {
+          worst = { edge: e.id, name: e.name, s: r2(bs), d: r2(best),
+            clearNeeded: r2(clear), townY: r2(sy), roadCarveY: r2(roads._carveY(e, FR)),
+            dy: r2(dy), x: r2(sx), z: r2(sz) };
+        }
+      }
+    }
+    if (worst && worst.dy > 0.5) {
+      R.conflicts.push(Object.assign({ carve: i, kind: c.kind,
+        width: c.width ? r2(c.width) : null, radius: c.radius ? r2(c.radius) : null,
+        blend: r2(c.blend) }, worst));
+    }
+  });
+  R.conflicts.sort((a, b) => b.dy - a.dy);
+
+  // road-side reference: what H01 itself wants at each probe
+  R.roadTargets = {};
+  for (const p of PROBES) {
+    let best = Infinity, bs = 0;
+    for (let i = 0; i < be.n - 1; i++) {
+      const sd = segDist2(be.px[i], be.pz[i], be.px[i + 1], be.pz[i + 1], p.x, p.z);
+      if (sd.d < best) { best = sd.d; bs = (i + sd.t) * be.ds; }
+    }
+    roads._frame(be, Math.min(bs, be.length - 1e-4), FR);
+    R.roadTargets[p.tag] = { s: r2(bs), d: r2(best),
+      carveY: r2(roads._carveY(be, FR)), deck: r2(roads._surfaceY(be, FR, 0)) };
+  }
+
+  const scan = roads._scanSeams(0.25);
+  R.scanAfterTown = { maxEdgeGap: r3(scan.maxEdgeGap), worstGap: scan.worstGap };
+  say('before ' + JSON.stringify(R.before));
+  say('after  ' + JSON.stringify(R.after));
+  say('carves ' + R.townCarveCount + ' ' + JSON.stringify(R.townInfo));
+  for (const k of Object.keys(R.hits)) say(k + ' <- ' + JSON.stringify(R.hits[k]));
+
+  const cv = document.getElementById('cv');
+  const g2 = cv.getContext('2d');
+  g2.fillStyle = HEX.inkDark; g2.fillRect(0, 0, cv.width, cv.height);
+  g2.fillStyle = HEX.popYellow; g2.font = '17px monospace';
+  g2.fillText('town carves ' + R.townCarveCount, 12, 40);
+  g2.fillText('H01 gap ' + R.scanAfterTown.maxEdgeGap, 12, 70);
+  window.__TEST_RESULT__ = R;
+  await postCanvas(cv, 'h01town_' + LABEL);
+  await postReport(R);
+  window.__CAPTURE_DONE__ = true;
+  say('DONE');
+}
+
+function smootherstep(a, b, x) {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a || 1e-9)));
+  return t * t * t * (t * (t * 6 - 15) + 10);
+}
+
+run().catch(async (err) => {
+  say('FATAL ' + (err && err.stack || err));
+  await postReport({ name: 'h01town_' + LABEL, fatal: String(err && err.stack || err), errors });
+  window.__CAPTURE_DONE__ = true;
+});
+</script>
+</body>
+</html>

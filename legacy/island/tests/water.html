@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>water — stylised sea, river and paddies</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Test bench for src/art/water.js.
+ *
+ * Five shots, each isolating one claim the module makes:
+ *   sea     — beach to horizon: depth bands widen into the haze, no hard skyline
+ *   shore   — close on the foam lines: broken concentric brush strokes on sand
+ *   river   — the plunge pool and the rapids below the fall
+ *   paddy   — flooded terraces: mirror sky, visible bed, reflected bunds
+ *   reflect — low across the water toward the sun: the warm glitter band
+ *
+ * Everything outside water.js — the terrain, the sky dome, the sun rig — is
+ * scaffolding that exists only so the water has a world to sit in. It is
+ * deliberately simple; terrain.js and sky.js own the real versions.
+ */
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { HEX, COL, TIME_OF_DAY, SURFACE } from '../src/art/palette.js';
+import { fbm2, clamp, clamp01, lerp, smoothstep } from '../src/core/rng.js';
+import { createToonMaterial, updateToonUniforms, TOON_GLOBALS } from '../src/art/toon.js';
+import { Heightfield } from '../src/world/heightfield.js';
+import { WaterSystem, WATER_SKY_GLSL, WATER_NOISE_GLSL } from '../src/art/water.js';
+
+const PRESET = TIME_OF_DAY.goldenAfternoon;
+const lin = (h) => new THREE.Color(h).convertSRGBToLinear();
+
+let hf = null;
+let water = null;
+let terrainMesh = null;
+let terrainMat = null;
+let dome = null;
+let domeMat = null;
+let ctxRef = null;
+
+// ---------------------------------------------------------------------------
+// Sky dome — the SAME painted-sky function the water reflects, so the sea and
+// the sky can never disagree about what is above the horizon.
+// ---------------------------------------------------------------------------
+
+/**
+ * The colour toon.js fades distant geometry to. The dome's horizon band is set
+ * to exactly this, which is what lets the sea dissolve into the sky with no
+ * line at all.
+ */
+function hazeHorizon(preset) {
+  const c = preset.hazeColor.clone();
+  const l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+  c.setRGB(l + (c.r - l) * 1.12, l + (c.g - l) * 1.12, l + (c.b - l) * 1.12);
+  // AMB_GAIN (0.34) * the haze gain toon.js uses.
+  c.multiplyScalar(preset.ambientIntensity * 0.34 * 2.35);
+  return c;
+}
+
+function buildDome(scene) {
+  const geo = new THREE.SphereGeometry(15000, 48, 32);
+  const mat = new THREE.ShaderMaterial({
+    name: 'previewSky',
+    side: THREE.BackSide,
+    depthWrite: false,
+    depthTest: false,
+    fog: false,
+    uniforms: {
+      uTop: { value: PRESET.skyTop.clone() },
+      uMid: { value: PRESET.skyMid.clone() },
+      uHor: { value: hazeHorizon(PRESET) },
+      uSunDir: { value: PRESET.sunDirection.clone() },
+      uSunCol: { value: PRESET.sunColor.clone().multiplyScalar(PRESET.sunIntensity * 0.30) },
+      uCloudLit: { value: lin(HEX.cloudLit) },
+      uCloudShade: { value: lin(HEX.cloudShadow) },
+      uTime: { value: 0 },
+    },
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = position;
+        vec4 mv = modelViewMatrix * vec4( position, 1.0 );
+        gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: `
+      varying vec3 vDir;
+      uniform vec3 uTop, uMid, uHor, uSunDir, uSunCol, uCloudLit, uCloudShade;
+      uniform float uTime;
+      ${WATER_NOISE_GLSL}
+      ${WATER_SKY_GLSL}
+      void main() {
+        vec3 d = normalize( vDir );
+        vec3 c = waterSkyColor( d, uTop, uMid, uHor, uSunDir, uSunCol );
+        // Gouache cumulus: flat sheets with a hard-ish edge and a warm rim.
+        float y = max( d.y, 0.035 );
+        vec2 cp = d.xz / y * 1.6 + vec2( uTime * 0.004, 0.0 );
+        float n = wFbm( cp * 0.55 ) * 0.65 + wFbm( cp * 1.7 + 4.0 ) * 0.35;
+        float deck = smoothstep( 0.02, 0.22, d.y );
+        float body = smoothstep( 0.545, 0.585, n ) * deck;
+        float core = smoothstep( 0.615, 0.645, n ) * deck;
+        float sunAmt = clamp( dot( d, normalize( uSunDir ) ) * 0.5 + 0.5, 0.0, 1.0 );
+        vec3 cloud = mix( uCloudShade, uCloudLit, core * 0.75 + 0.25 );
+        cloud = mix( cloud, cloud * 1.15 + uSunCol * 0.35, sunAmt * 0.55 );
+        c = mix( c, cloud, body * 0.88 );
+        // Rim light on the cloud edge facing the sun.
+        c += uSunCol * ( body - core ) * sunAmt * 0.30;
+        gl_FragColor = vec4( c, 1.0 );
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+  });
+  const m = new THREE.Mesh(geo, mat);
+  m.name = 'skyDome';
+  m.frustumCulled = false;
+  m.renderOrder = -100;
+  scene.add(m);
+  dome = m;
+  domeMat = mat;
+}
+
+// ---------------------------------------------------------------------------
+// Scaffolding terrain
+// ---------------------------------------------------------------------------
+
+const _n = new THREE.Vector3();
+
+/**
+ * Painted terrain colour. Blends are CONTINUOUS functions of height/slope with
+ * noise jitter rather than a switch on `surfaceAt`, because a discrete surface
+ * id sampled on a mesh grid draws a staircase along every grass/sand boundary.
+ */
+function terrainColor(x, z, h, slope, out) {
+  const mott = fbm2(x * 0.021 + 3.1, z * 0.021 - 7.7, 3);
+  const broad = fbm2(x * 0.0045 - 11.2, z * 0.0045 + 2.4, 3);
+  const jit = (mott - 0.5) * 3.4 + (broad - 0.5) * 5.0;
+
+  // Sea floor: read THROUGH the water, so it stays light and warm near the
+  // shore and only cools as it drops away.
+  if (h < 0.05) {
+    out.copy(COL.sand).lerp(COL.cliffWarm, mott * 0.30);
+    out.lerp(COL.rockDeep, clamp01(-h / 26));
+    return out;
+  }
+
+  const dry = clamp01(broad * 1.3 - 0.2);
+  _c1.copy(COL.grassMid).lerp(COL.grassLit, clamp01(mott * 1.25 - 0.1));
+  _c1.lerp(COL.grassDeep, clamp01(slope * 1.5));
+  _c1.lerp(COL.grassDry, dry * 0.35);
+  if (h > 118) _c1.lerp(COL.rock, smoothstep(118, 176, h));
+
+  // Rock takes over on anything steep, and warms toward the waterline.
+  out.copy(COL.rock).lerp(COL.rockDeep, clamp01(slope * 1.1 + mott * 0.3));
+  out.lerp(COL.cliffWarm, clamp01(0.45 - h / 220) * 0.6);
+  out.lerp(_c1, 1 - smoothstep(0.42, 0.74, slope));
+
+  // Beach: a noisy band above the waterline, killed on steep ground. The band
+  // must saturate to 1 near the water or grass bleeds into the sand and the
+  // whole beach goes khaki.
+  const sandW = clamp01(smoothstep(5.6, 1.6, h - jit * 0.45) * 1.25)
+    * (1 - smoothstep(0.24, 0.50, slope));
+  const fine = fbm2(x * 0.14 + 21.7, z * 0.14 - 5.3, 2);
+  _c1.copy(COL.sand).lerp(COL.wallOchre, mott * 0.40);
+  _c1.lerp(COL.cliffWarm, clamp01(fine * 0.9 - 0.4) * 0.22);
+  // Damp sand right at the waterline reads a shade deeper and warmer.
+  _c1.lerp(COL.earth, smoothstep(2.2, 0.1, h) * 0.14);
+  out.lerp(_c1, sandW);
+
+  // A whisper of contour banding on every 3.3 m terrace riser. Invisible on a
+  // hillside, but it makes the farm valley read as cut steps.
+  const band = Math.abs((h / 3.3) % 1 - 0.5) * 2;
+  out.multiplyScalar(1 + (band - 0.5) * 0.055 * (1 - smoothstep(0.1, 0.3, slope)));
+  return out;
+}
+const _c1 = new THREE.Color();
+const _c2 = new THREE.Color();
+
+/**
+ * A grid warped so samples crowd around the shot's focal point: 1.5 m at the
+ * centre, ~10 m at the island edge, in one seamless mesh. Rebuilt per shot,
+ * which is far cheaper than a real LOD system and good enough for a bench.
+ */
+function buildTerrain(scene, cx, cz, N = 256, range = 900) {
+  if (terrainMesh) {
+    scene.remove(terrainMesh);
+    terrainMesh.geometry.dispose();
+    terrainMesh = null;
+  }
+  const vn = (N + 1) * (N + 1);
+  const pos = new Float32Array(vn * 3);
+  const col = new Float32Array(vn * 3);
+  const idx = new Uint32Array(N * N * 6);
+
+  const warp = (t) => {
+    const s = t * 2 - 1;
+    const a = Math.abs(s);
+    return Math.sign(s) * (0.22 * a + 0.78 * Math.pow(a, 2.4)) * range;
+  };
+
+  let p = 0;
+  for (let k = 0; k <= N; k++) {
+    const z = clamp(cz + warp(k / N), -898, 898);
+    for (let i = 0; i <= N; i++) {
+      const x = clamp(cx + warp(i / N), -898, 898);
+      const h = hf.height(x, z);
+      pos[p * 3] = x; pos[p * 3 + 1] = h; pos[p * 3 + 2] = z;
+      terrainColor(x, z, h, hf.slope(x, z), _c2);
+      col[p * 3] = _c2.r; col[p * 3 + 1] = _c2.g; col[p * 3 + 2] = _c2.b;
+      p++;
+    }
+  }
+  let q = 0;
+  for (let k = 0; k < N; k++) {
+    for (let i = 0; i < N; i++) {
+      const a = k * (N + 1) + i;
+      const b = a + N + 1;
+      idx[q++] = a; idx[q++] = b; idx[q++] = a + 1;
+      idx[q++] = a + 1; idx[q++] = b; idx[q++] = b + 1;
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  geo.setIndex(new THREE.BufferAttribute(idx, 1));
+  geo.computeVertexNormals();
+  geo.computeBoundingSphere();
+
+  if (!terrainMat) {
+    terrainMat = createToonMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      steps: 3,
+      bandSoft: 0.05,
+      wrap: 0.45,
+      wrapGlow: 0.32,
+      shadeSat: 1.55,
+      rimStrength: 0.25,
+      fog: false,
+    });
+  }
+  const mesh = new THREE.Mesh(geo, terrainMat);
+  mesh.name = 'benchTerrain';
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  terrainMesh = mesh;
+}
+
+// ---------------------------------------------------------------------------
+// Coast finding — shots are framed on the terrain we actually generated, never
+// on hardcoded coordinates that a seed change could put in a cliff.
+// ---------------------------------------------------------------------------
+
+/** March outward along an azimuth until the terrain dips under sea level. */
+function coastAlong(ang) {
+  const dx = Math.cos(ang), dz = Math.sin(ang);
+  let prev = 0;
+  for (let r = 120; r < 1250; r += 4) {
+    const h = hf.height(dx * r, dz * r);
+    if (h < 0 && prev >= 0 && r > 130) {
+      let lo = r - 4, hi = r;
+      for (let it = 0; it < 26; it++) {
+        const m = (lo + hi) * 0.5;
+        if (hf.height(dx * m, dz * m) >= 0) lo = m; else hi = m;
+      }
+      const rr = (lo + hi) * 0.5;
+      return { x: dx * rr, z: dz * rr, r: rr, dx, dz };
+    }
+    prev = h;
+  }
+  return null;
+}
+
+/**
+ * The best beach in a sector: a shallow sandy waterline the foam can run up,
+ * with genuinely deep water not far offshore so the depth bands have something
+ * to say. A steep headland scores badly on both counts.
+ */
+function findBeach(a0, a1, requireDeep = true) {
+  let best = null, bestScore = -1e9;
+  for (let i = 0; i <= 160; i++) {
+    const ang = lerp(a0, a1, i / 160);
+    const c = coastAlong(ang);
+    if (!c) continue;
+    const inX = c.x - c.dx * 26, inZ = c.z - c.dz * 26;
+    if (hf.surfaceAt(inX, inZ) !== SURFACE.SAND) continue;
+    const g = hf.gradient(c.x, c.z);
+    const dune = hf.height(inX, inZ);
+    const deep = -hf.height(c.x + c.dx * 300, c.z + c.dz * 300);
+    if (requireDeep && deep < 9) continue;
+    const score = 0.7 / (g + 0.03) + Math.min(deep, 45) * 1.1 - Math.abs(dune - 1.8) * 2.5;
+    if (score > bestScore) { bestScore = score; best = c; best.deep = deep; }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------------------
+// Shots
+// ---------------------------------------------------------------------------
+
+let beach = null;
+
+function poseSun(target, extent) {
+  const s = ctxRef.sun;
+  if (!s) return;
+  s.position.copy(PRESET.sunDirection).multiplyScalar(420).add(target);
+  s.target.position.copy(target);
+  s.target.updateMatrixWorld();
+  s.color.copy(PRESET.sunColor);
+  s.intensity = PRESET.sunIntensity;
+  const cam = s.shadow.camera;
+  cam.left = -extent; cam.right = extent;
+  cam.top = extent; cam.bottom = -extent;
+  cam.near = 1; cam.far = 1400;
+  cam.updateProjectionMatrix();
+  s.shadow.needsUpdate = true;
+}
+
+let dbgQuad = null;
+
+function place(ctx, px, py, pz, tx, ty, tz, fov) {
+  if (dbgQuad) {
+    ctx.scene.remove(dbgQuad);
+    dbgQuad.geometry.dispose();
+    dbgQuad.material.dispose();
+    dbgQuad = null;
+  }
+  ctx.camera.position.set(px, py, pz);
+  ctx.controls.target.set(tx, ty, tz);
+  ctx.camera.lookAt(tx, ty, tz);
+  ctx.camera.fov = fov;
+  ctx.camera.updateProjectionMatrix();
+}
+
+/** Sun azimuth as a unit XZ vector pointing TOWARD the sun. */
+function sunAz() {
+  const d = PRESET.sunDirection;
+  const l = Math.hypot(d.x, d.z) || 1;
+  return { x: d.x / l, z: d.z / l };
+}
+
+const shots = {
+  /** Diagnostic: the baked field, straight off the GPU. Not part of the set. */
+  dbgfield: {
+    pos: [0, 0, 5], target: [0, 0, 0], fov: 50,
+    async setup(ctx) {
+      const g = new THREE.PlaneGeometry(2, 2);
+      const m = new THREE.ShaderMaterial({
+        uniforms: { uF: { value: water.fieldTex } },
+        vertexShader: 'varying vec2 vU; void main(){ vU=uv; gl_Position=vec4(position.xy,0.0,1.0); }',
+        fragmentShader: 'uniform sampler2D uF; varying vec2 vU; void main(){ vec4 t=texture2D(uF,vU);' +
+          ' gl_FragColor=vec4( clamp(t.r/60.0,0.0,1.0), clamp(t.g/40.0,0.0,1.0), clamp(-t.r/60.0,0.0,1.0), 1.0 ); }',
+        depthTest: false, depthWrite: false,
+      });
+      const q = new THREE.Mesh(g, m);
+      q.frustumCulled = false;
+      q.renderOrder = 999;
+      ctx.scene.add(q);
+      dbgQuad = q;
+    },
+  },
+
+  sea: {
+    pos: [0, 6, 0], target: [0, 0, -100], fov: 52,
+    async setup(ctx) {
+      const b = beach;
+      // Almost at the waterline: the beach is a foreground strip, not the shot.
+      const ix = b.x - b.dx * 7, iz = b.z - b.dz * 7;
+      buildTerrain(ctx.scene, b.x, b.z, 256, 900);
+      water.time = 7.4;
+      const ey = Math.max(hf.height(ix, iz), 0) + 2.1;
+      const sx = -b.dz, sz = b.dx;
+      place(ctx, ix + sx * 9, ey, iz + sz * 9,
+        b.x + b.dx * 520 + sx * 60, 1.2, b.z + b.dz * 520 + sz * 60, 55);
+      poseSun(new THREE.Vector3(b.x, 0, b.z), 220);
+    },
+  },
+
+  shore: {
+    pos: [0, 3, 0], target: [0, 0, -10], fov: 38,
+    async setup(ctx) {
+      const b = beach;
+      const ix = b.x - b.dx * 13, iz = b.z - b.dz * 13;
+      buildTerrain(ctx.scene, b.x, b.z, 256, 900);
+      water.time = 11.8;
+      const ey = Math.max(hf.height(ix, iz), 0) + 3.4;
+      // Look along the beach at a shallow angle so the foam lines read as a
+      // sequence of strokes rather than as stacked horizontal bars.
+      const sx = -b.dz, sz = b.dx;
+      place(ctx, ix + sx * 24, ey, iz + sz * 24,
+        b.x + b.dx * 10 - sx * 20, 0.0, b.z + b.dz * 10 - sz * 20, 34);
+      poseSun(new THREE.Vector3(b.x, 0, b.z), 90);
+    },
+  },
+
+  river: {
+    pos: [0, 20, 0], target: [0, 0, 0], fov: 46,
+    async setup(ctx) {
+      const st = water.riverStations;
+      const fa = water.anchors.waterfall;
+      let i = 0;
+      if (fa && st) {
+        for (let k = 1; k < st.length; k++) {
+          if (Math.hypot(st[k].x - fa.x, st[k].z - fa.z) < 3) { i = k; break; }
+        }
+      }
+      const below = st ? st[Math.min(i + 10, st.length - 1)] : null;
+      const c = below || water.anchors.river || { x: 120, y: 30, z: 120 };
+      buildTerrain(ctx.scene, c.x, c.z, 256, 900);
+      water.time = 5.2;
+      // Three-quarter from below: the fall reads as a sheet with depth, and the
+      // rapids run out of frame toward the camera.
+      const dx = below ? below.dx : 0, dz = below ? below.dz : 1;
+      const px = -dz, pz = dx;
+      place(ctx,
+        c.x + dx * 34 + px * 26, c.y + 9, c.z + dz * 34 + pz * 26,
+        fa ? fa.x : c.x, (fa ? fa.y : c.y) - 11, fa ? fa.z : c.z, 50);
+      poseSun(new THREE.Vector3(c.x, c.y, c.z), 110);
+    },
+  },
+
+  paddy: {
+    pos: [0, 30, 0], target: [0, 0, 0], fov: 44,
+    async setup(ctx) {
+      const a = water.anchors.paddy || { x: -40, y: 30, z: 40 };
+      buildTerrain(ctx.scene, a.x, a.z, 256, 900);
+      water.time = 3.1;
+      const s = sunAz();
+      // Low three-quarter into the sun, close enough that a terrace fills the
+      // frame and the sky lands in the water.
+      place(ctx,
+        a.x - s.x * 46 + s.z * 30, a.y + 16, a.z - s.z * 46 - s.x * 30,
+        a.x + s.x * 42, a.y - 1.5, a.z + s.z * 42, 48);
+      poseSun(new THREE.Vector3(a.x, a.y, a.z), 150);
+    },
+  },
+
+  reflect: {
+    pos: [0, 2, 0], target: [0, 0, -100], fov: 40,
+    async setup(ctx) {
+      const b = beach;
+      buildTerrain(ctx.scene, b.x, b.z, 256, 900);
+      water.time = 9.0;
+      const s = sunAz();
+      // Just off the sand, eye almost on the water, looking straight at the sun.
+      place(ctx,
+        b.x + b.dx * 26, 1.15, b.z + b.dz * 26,
+        b.x + s.x * 1400, 62, b.z + s.z * 1400, 42);
+      poseSun(new THREE.Vector3(b.x, 0, b.z), 220);
+    },
+  },
+};
+
+// ---------------------------------------------------------------------------
+
+previewPage({
+  title: 'Water',
+  prefix: 'water_',
+  shots,
+  background: HEX.skyHaze,
+  near: 0.5,
+  far: 20000,
+  cameraPos: [0, 40, 400],
+  cameraTarget: [0, 0, 0],
+  fov: 52,
+
+  async init(ctx) {
+    ctxRef = ctx;
+    ctx.scene.background = hazeHorizon(PRESET);
+
+    hf = new Heightfield({ seed: 'sunset-runners', size: 1800, resolution: 513 });
+    hf.finalize();
+
+    buildDome(ctx.scene);
+
+    water = new WaterSystem({
+      scene: ctx.scene,
+      renderer: ctx.renderer,
+      heightfield: hf,
+      quality: 'high',
+      camera: ctx.camera,
+    });
+    window.__WATER__ = water;
+
+    // Northern half: the sheltered, sandy side of the island.
+    beach = findBeach(-Math.PI * 0.98, -Math.PI * 0.02)
+      || findBeach(-Math.PI, Math.PI)
+      || findBeach(-Math.PI, Math.PI, false)
+      || { x: 0, z: -800, dx: 0, dz: -1, r: 800, deep: 20 };
+
+    buildTerrain(ctx.scene, beach.x, beach.z, 256, 900);
+    updateToonUniforms(PRESET, 0, ctx.camera);
+    poseSun(new THREE.Vector3(beach.x, 0, beach.z), 200);
+
+    // A couple of standing splashes so the ring pool is exercised in-frame.
+    water.splash(new THREE.Vector3(beach.x + beach.dx * 12, 0, beach.z + beach.dz * 12), 1.6);
+    water.splash(new THREE.Vector3(beach.x + beach.dx * 24, 0, beach.z + beach.dz * 30), 2.2);
+
+    console.log('[water bench] beach', beach.x.toFixed(1), beach.z.toFixed(1),
+      'plots', (water._plots || []).length,
+      'riverStations', (water.riverStations || []).length,
+      'anchors', JSON.stringify(water.anchors));
+  },
+
+  update(dt, ctx) {
+    updateToonUniforms(PRESET, ctx.elapsed, ctx.camera);
+    if (domeMat) domeMat.uniforms.uTime.value = ctx.elapsed;
+    if (dome) dome.position.copy(ctx.camera.position);
+    if (water) {
+      water.update(dt, { timeOfDay: PRESET });
+      // Keep the ring pool alive so the shots always contain a live splash.
+      if ((ctx.frame % 47) === 0 && beach) {
+        const t = ctx.frame * 0.017;
+        water.splash(new THREE.Vector3(
+          beach.x + beach.dx * (10 + 18 * Math.abs(Math.sin(t))) - beach.dz * 14 * Math.cos(t * 1.7),
+          0,
+          beach.z + beach.dz * (10 + 18 * Math.abs(Math.sin(t))) + beach.dx * 14 * Math.cos(t * 1.7),
+        ), 1.1 + 0.8 * Math.abs(Math.sin(t * 2.3)));
+      }
+    }
+  },
+});
+</script>
+</body>
+</html>

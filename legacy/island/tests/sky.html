@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>sky — dome, cumulus, sun, cascades</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Test bench for src/art/sky.js.
+ *
+ * The scene is deliberately plain — rolling ground, a cluster of cel-shaded
+ * blocks, a tall spire, boulders and cone trees. Its only jobs are to give the
+ * shadow cascades something to draw, to put a silhouette on the horizon so the
+ * sky/terrain join can be judged, and to prove the sky's ambient and key light
+ * actually light the world.
+ *
+ * Shots:
+ *   afternoon — goldenAfternoon, sun high-left, the default look of the game
+ *   sunset    — paprikaSunset, camera pointed straight into the sun disc
+ *   storm     — stormBreak, low cover and the distant rain veil
+ *   noon      — clearNoon, deep zenith and short hard shadows
+ *   clouds    — camera pitched 35 degrees up, cumulus filling the frame
+ */
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { COL, HEX, TIME_OF_DAY } from '../src/art/palette.js';
+import { makeRng, fbm2, ridged2, smoothstep } from '../src/core/rng.js';
+import { createToonMaterial, attachOutline, createFoliageToonMaterial,
+  applyToonShadowFix } from '../src/art/toon.js';
+import { SkySystem } from '../src/art/sky.js';
+
+let sky = null;
+const rng = makeRng('skybench');
+
+// ---------------------------------------------------------------------------
+// Reference scene
+// ---------------------------------------------------------------------------
+
+/**
+ * Ground height. Three deliberate zones, because a sky is only as good as the
+ * silhouette it is read against and a flat plane gives it none:
+ *   0-140 m   flat, so the near shadow cascade has a clean surface to prove
+ *             itself on and shadow acne would be obvious,
+ *   140-700 m rolling mid-ground with enough relief to break the horizon line
+ *             and to catch the low sun in bands,
+ *   700 m +   a ridge wall that puts real mass on the horizon, so the sky/land
+ *             join is judged against a shape rather than against a ruler line.
+ */
+function groundHeight(x, z) {
+  const r = Math.hypot(x, z);
+  const near = smoothstep(140, 620, r);
+  const far = smoothstep(700, 2600, r);
+  const roll = (fbm2(x * 0.0031 + 4.2, z * 0.0031 - 1.7) - 0.5) * 62
+             + (fbm2(x * 0.0013 + 1.3, z * 0.0013 + 6.1) - 0.5) * 120;
+  const ridge = (ridged2(x * 0.00062 + 9.1, z * 0.00062 - 4.3) - 0.30) * 420
+              + (fbm2(x * 0.00042 - 3.4, z * 0.00042 + 2.2) - 0.5) * 260;
+  return roll * near + Math.max(ridge, -40) * far;
+}
+
+function makeGround() {
+  // 5 km rather than 9: at the presets' haze densities everything past about
+  // 3 km is fully dissolved anyway, so the extra span bought nothing but
+  // triangles and a horizon made of pure haze.
+  const geo = new THREE.PlaneGeometry(5200, 5200, 220, 220);
+  geo.rotateX(-Math.PI / 2);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    pos.setY(i, groundHeight(pos.getX(i), pos.getZ(i)));
+  }
+  geo.computeVertexNormals();
+  const mat = createToonMaterial({
+    color: COL.grassMid, steps: 3, rimStrength: 0.16, roughness: 0.95,
+    shadeSat: 1.6, shadeTint: 0.62, ditherAmount: 0.032,
+  });
+  const m = new THREE.Mesh(geo, mat);
+  m.receiveShadow = true;
+  m.name = 'ground';
+  return m;
+}
+
+function block(w, h, d, color, x, z, rot) {
+  const opts = { color, steps: 3, rimStrength: 0.55, roughness: 0.92, shadeTint: 0.6 };
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), createToonMaterial(opts));
+  m.position.set(x, h / 2, z);
+  m.rotation.y = rot;
+  m.castShadow = true;
+  m.receiveShadow = true;
+  attachOutline(m, Object.assign({ outlineWidth: 0.011 }, opts));
+  return m;
+}
+
+function roof(w, d, color, x, y, z, rot) {
+  const opts = { color, steps: 3, rimStrength: 0.8, roughness: 0.86 };
+  const g = new THREE.ConeGeometry(Math.max(w, d) * 0.78, 3.2, 4, 1);
+  const m = new THREE.Mesh(g, createToonMaterial(opts));
+  m.position.set(x, y + 1.6, z);
+  m.rotation.y = rot + Math.PI / 4;
+  m.castShadow = true;
+  m.receiveShadow = true;
+  attachOutline(m, Object.assign({ outlineWidth: 0.011 }, opts));
+  return m;
+}
+
+/** Tall tapered spire — the one object guaranteed to throw a long shadow. */
+function makeSpire() {
+  const g = new THREE.Group();
+  const shaftOpts = {
+    color: COL.wallCream, steps: 3, rimStrength: 0.7, roughness: 0.92,
+    shadeTint: 0.62, ditherAmount: 0.03,
+  };
+  const shaft = new THREE.Mesh(
+    new THREE.CylinderGeometry(2.1, 4.2, 38, 12, 1), createToonMaterial(shaftOpts));
+  shaft.position.y = 19;
+  shaft.castShadow = true; shaft.receiveShadow = true;
+  attachOutline(shaft, Object.assign({ outlineWidth: 0.012 }, shaftOpts));
+  g.add(shaft);
+
+  const bandOpts = { color: COL.roofRust, steps: 3, rimStrength: 0.8, roughness: 0.8 };
+  const band = new THREE.Mesh(
+    new THREE.CylinderGeometry(2.9, 2.9, 2.4, 14, 1), createToonMaterial(bandOpts));
+  band.position.y = 37.5;
+  band.castShadow = true; band.receiveShadow = true;
+  attachOutline(band, Object.assign({ outlineWidth: 0.012 }, bandOpts));
+  g.add(band);
+
+  const capOpts = { color: COL.roofTerracotta, steps: 3, rimStrength: 0.9, roughness: 0.8 };
+  const cap = new THREE.Mesh(new THREE.ConeGeometry(3.6, 7.0, 12, 1),
+    createToonMaterial(capOpts));
+  cap.position.y = 42.2;
+  cap.castShadow = true; cap.receiveShadow = true;
+  attachOutline(cap, Object.assign({ outlineWidth: 0.012 }, capOpts));
+  g.add(cap);
+
+  const finOpts = { color: COL.popYellow, steps: 2, rimStrength: 1.1, roughness: 0.4, specular: 0.8 };
+  const fin = new THREE.Mesh(new THREE.SphereGeometry(0.9, 12, 8),
+    createToonMaterial(finOpts));
+  fin.position.y = 46.2;
+  fin.castShadow = true;
+  g.add(fin);
+  return g;
+}
+
+function makeRockGeometry(radius, seed) {
+  const geo = new THREE.IcosahedronGeometry(radius, 2);
+  const p = geo.attributes.position;
+  const v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i).normalize();
+    const r = 1 + (ridged2(v.x * 2.1 + seed, v.z * 2.1 - seed) - 0.5) * 0.36
+              + (fbm2(v.x * 5.5 + seed * 3, v.y * 5.5 - seed) - 0.5) * 0.18;
+    v.multiplyScalar(radius * r);
+    v.y *= 0.72;
+    p.setXYZ(i, v.x, v.y, v.z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function makeTree(scale, seed) {
+  const g = new THREE.Group();
+  const trunkOpts = { color: COL.trunk, steps: 3, rimStrength: 0.45, roughness: 0.9, hatch: true };
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.22 * scale, 0.4 * scale, 2.4 * scale, 8, 1),
+    createToonMaterial(trunkOpts));
+  trunk.position.y = 1.2 * scale;
+  trunk.castShadow = true; trunk.receiveShadow = true;
+  attachOutline(trunk, Object.assign({ outlineWidth: 0.010 }, trunkOpts));
+  g.add(trunk);
+
+  const leafOpts = {
+    color: COL.leafMid, shadeColor: COL.leafShadow, rimColor: COL.leafLit,
+    steps: 3, rimStrength: 0.9, translucency: 0.85, wind: 0.9, windScale: 1.2,
+    roughness: 0.86,
+  };
+  const leafMat = createFoliageToonMaterial(leafOpts);
+  for (const [r, h, y] of [[2.6, 3.4, 3.0], [2.0, 2.9, 5.0], [1.3, 2.3, 6.7]]) {
+    const cone = new THREE.Mesh(new THREE.ConeGeometry(r * scale, h * scale, 10, 2), leafMat);
+    cone.position.y = y * scale;
+    cone.rotation.y = rng.range(0, Math.PI);
+    cone.castShadow = true; cone.receiveShadow = true;
+    applyToonShadowFix(cone, leafMat);
+    attachOutline(cone, Object.assign({ outlineWidth: 0.011 }, leafOpts));
+    g.add(cone);
+  }
+  g.userData.seed = seed;
+  return g;
+}
+
+function buildScene(ctx) {
+  const root = new THREE.Group();
+  root.add(makeGround());
+
+  const spire = makeSpire();
+  spire.position.set(-4, 0, -6);
+  root.add(spire);
+
+  // A little village: varied heights so the cascades have to handle both a
+  // 3 m box and a 46 m spire in the same frame.
+  const walls = [COL.wallCream, COL.wallOchre, COL.wallPink, COL.wallMint];
+  const roofs = [COL.roofTerracotta, COL.roofRust, COL.roofBlue, COL.roofGreen];
+  const spots = [
+    [18, -22, 9, 7, 8], [30, -6, 7, 11, 6], [16, 12, 8, 6, 9],
+    [-26, 14, 10, 9, 7], [-34, -18, 8, 13, 8], [-14, 30, 9, 5, 10],
+    [40, 22, 7, 8, 7], [-46, 2, 8, 16, 9], [4, 34, 10, 7, 8],
+    [52, -30, 9, 10, 9], [-58, -34, 8, 6, 8], [26, 44, 7, 12, 7],
+  ];
+  for (let i = 0; i < spots.length; i++) {
+    const [x, z, w, h, d] = spots[i];
+    const rot = rng.range(-0.5, 0.5);
+    root.add(block(w, h, d, walls[i % walls.length], x, z, rot));
+    root.add(roof(w, d, roofs[i % roofs.length], x, h, z, rot));
+  }
+
+  const rockOpts = {
+    color: COL.rock, steps: 3, rimStrength: 0.6, roughness: 0.98, hatch: true,
+    shadeTint: 0.68, shadeSat: 1.35,
+  };
+  const rockMat = createToonMaterial(rockOpts);
+  for (let i = 0; i < 40; i++) {
+    const a = rng.range(0, Math.PI * 2);
+    const rad = 24 + Math.sqrt(rng.next()) * 300;
+    const s = rng.range(1.1, 3.8);
+    const x = Math.cos(a) * rad, z = Math.sin(a) * rad;
+    const m = new THREE.Mesh(makeRockGeometry(s, i * 3.7), rockMat);
+    m.position.set(x, groundHeight(x, z) + s * 0.42, z);
+    m.rotation.y = rng.range(0, Math.PI);
+    m.castShadow = true; m.receiveShadow = true;
+    attachOutline(m, Object.assign({ outlineWidth: 0.011 }, rockOpts));
+    root.add(m);
+  }
+
+  // Trees weighted toward the mid-ground, where they do the most work: they
+  // give the low sun something to cast long shadows from and they populate the
+  // band between the village and the ridge that would otherwise be bare wash.
+  for (let i = 0; i < 150; i++) {
+    const a = rng.range(0, Math.PI * 2);
+    const rad = 30 + Math.pow(rng.next(), 0.62) * 780;
+    const x = Math.cos(a) * rad, z = Math.sin(a) * rad;
+    const t = makeTree(rng.range(0.8, 2.1), i);
+    t.position.set(x, groundHeight(x, z) - 0.2, z);
+    root.add(t);
+  }
+
+  return root;
+}
+
+// ---------------------------------------------------------------------------
+
+function shot(tod, pos, target, fov, at) {
+  return {
+    pos, target, fov, at,
+    setup(ctx) {
+      if (sky) sky.setTimeOfDay(tod, 0);
+      ctx.renderer.toneMappingExposure = TIME_OF_DAY[tod].exposure;
+    },
+  };
+}
+
+previewPage({
+  title: 'sky',
+  prefix: 'sky_',
+  background: HEX.skyHorizon,
+  cameraPos: [46, 9, 62],
+  cameraTarget: [-6, 24, -34],
+  fov: 52,
+  near: 0.3,
+  far: 12000,
+  defaultLights: false,
+
+  shots: {
+    // Camera bearings are chosen relative to each preset's sun azimuth: the
+    // afternoon and cloud shots sit ~30 and ~60 degrees off the sun so the
+    // clouds are cross-lit and readable, and only the sunset shot stares
+    // straight down the barrel at the disc.
+    afternoon: shot('goldenAfternoon', [-6, 20, 132], [-3, 34, -8], 52, 0),
+    sunset: shot('paprikaSunset', [150, 14, 112], [-30, 42, 32], 55, 220),
+    storm: shot('stormBreak', [96, 15, 96], [-6, 44, -18], 58, 480),
+    noon: shot('clearNoon', [40, 10, 58], [0, 40, -16], 56, 90),
+    clouds: shot('goldenAfternoon', [10, 14, 90], [95, 129, -50], 50, 340),
+  },
+
+  async init(ctx) {
+    sky = new SkySystem({
+      scene: ctx.scene,
+      renderer: ctx.renderer,
+      quality: 'high',
+      camera: ctx.camera,
+    });
+    ctx.scene.add(buildScene(ctx));
+    sky.setTimeOfDay('goldenAfternoon', 0);
+    ctx.renderer.toneMappingExposure = TIME_OF_DAY.goldenAfternoon.exposure;
+    window.__SKY__ = sky;
+  },
+
+  update(dt, ctx) {
+    if (sky) sky.update(dt, { elapsed: ctx.elapsed, camera: ctx.camera, dt });
+  },
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,2159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Input — diagnostic</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>
+  html, body { margin: 0; height: 100%; background: #efe0c4; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<script type="module">
+/**
+ * INPUT DIAGNOSTIC — a live, painted control panel for src/input/input.js.
+ *
+ * Everything is drawn on one 2D canvas so the same code path serves a human
+ * with a real DualSense in their hands and the headless screenshot harness.
+ * Headless has no gamepad, so a scripted FAKE pad is injected through the
+ * InputManager's `gamepadSource` option (the same seam replays and network
+ * ghosts will use) — the shipping module gets no test-only hooks.
+ *
+ * Views:  layout — the controller diagram + raw pad + resolved InputState
+ *         curves — deadzone/response graphs + the assertion table
+ */
+
+import { HEX } from '../src/art/palette.js';
+import { makeRng, clamp01, lerp } from '../src/core/rng.js';
+import { CAPTURE, runCaptureSequence, captureBanner } from '../src/dev/capture.js';
+import {
+  InputManager, GLYPHS, glyphFor, detectLayout, keyLabel, bindingGroup,
+  stickAxis, stickVector, triggerAxis, approach,
+  STICK_DEADZONE, STICK_SATURATION, STICK_EXPONENT,
+  TRIGGER_DEADZONE, SMOOTH, DEFAULT_BINDINGS, ACTION_LABELS,
+} from '../src/input/input.js';
+
+// ---------------------------------------------------------------------------
+// canvas
+// ---------------------------------------------------------------------------
+
+const canvas = document.createElement('canvas');
+document.body.appendChild(canvas);
+const ctx = canvas.getContext('2d', { alpha: false });
+
+let W = 1600, H = 900, DPR = 1;
+
+function resize() {
+  if (CAPTURE.enabled) {
+    W = CAPTURE.width; H = CAPTURE.height; DPR = 1;
+  } else {
+    W = window.innerWidth; H = window.innerHeight;
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+  }
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+const FONT_UI = '"Avenir Next", "Helvetica Neue", Helvetica, Arial, sans-serif';
+const FONT_DISPLAY = '"Avenir Next Condensed", "Avenir Next", "Helvetica Neue", sans-serif';
+const FONT_MONO = 'Menlo, "SF Mono", ui-monospace, monospace';
+
+// A deliberately small palette pulled from the art bible. Nothing here is a
+// pure black or a pure white; shadows are indigo, light is cream.
+const INK = HEX.inkDark;
+const INK_SOFT = HEX.inkMid;
+const PAPER = HEX.paper;
+const PAPER_SHADE = HEX.paperShade;
+const WARM = HEX.popOrange;
+const HOT = HEX.popMagenta;
+const COOL = HEX.popCyan;
+const LIME = HEX.popLime;
+const RED = HEX.popRed;
+const VIOLET = HEX.popViolet;
+const AMBER = HEX.popYellow;
+
+// ---------------------------------------------------------------------------
+// painterly primitives
+// ---------------------------------------------------------------------------
+
+function rgba(hex, a) {
+  const h = hex.replace('#', '');
+  const n = parseInt(h.length === 3 ? h.replace(/(.)/g, '$1$1') : h, 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
+
+function roundRect(c, x, y, w, h, r) {
+  const rr = Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5);
+  c.beginPath();
+  if (c.roundRect) { c.roundRect(x, y, w, h, rr); return; }
+  c.moveTo(x + rr, y);
+  c.lineTo(x + w - rr, y); c.quadraticCurveTo(x + w, y, x + w, y + rr);
+  c.lineTo(x + w, y + h - rr); c.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+  c.lineTo(x + rr, y + h); c.quadraticCurveTo(x, y + h, x, y + h - rr);
+  c.lineTo(x, y + rr); c.quadraticCurveTo(x, y, x + rr, y);
+  c.closePath();
+}
+
+/** Closed smooth curve through points (midpoint quadratics) — no corners. */
+function smoothClosed(c, pts) {
+  c.beginPath();
+  const n = pts.length;
+  let mx = (pts[n - 1][0] + pts[0][0]) * 0.5;
+  let my = (pts[n - 1][1] + pts[0][1]) * 0.5;
+  c.moveTo(mx, my);
+  for (let i = 0; i < n; i++) {
+    const p = pts[i], q = pts[(i + 1) % n];
+    c.quadraticCurveTo(p[0], p[1], (p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5);
+  }
+  c.closePath();
+}
+
+/**
+ * A hand-inked rectangle: the path is jittered off the true rectangle with a
+ * seeded RNG (deterministic, so screenshots are comparable) and stroked twice —
+ * a wide translucent pass for the wet bleed, a narrow opaque pass for the nib.
+ */
+function inkFrame(x, y, w, h, seed, color = INK_SOFT, lw = 2.0, jitter = 1.5) {
+  const rng = makeRng(seed);
+  const pts = [];
+  const edges = [[x, y, x + w, y], [x + w, y, x + w, y + h],
+                 [x + w, y + h, x, y + h], [x, y + h, x, y]];
+  for (const [x0, y0, x1, y1] of edges) {
+    const len = Math.hypot(x1 - x0, y1 - y0);
+    const n = Math.max(3, Math.round(len / 30));
+    for (let i = 0; i < n; i++) {
+      const t = i / n;
+      pts.push([x0 + (x1 - x0) * t + rng.range(-jitter, jitter),
+                y0 + (y1 - y0) * t + rng.range(-jitter, jitter)]);
+    }
+  }
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  smoothClosed(ctx, pts);
+  ctx.strokeStyle = rgba(color, 0.13); ctx.lineWidth = lw * 3.4; ctx.stroke();
+  ctx.strokeStyle = rgba(color, 0.85); ctx.lineWidth = lw; ctx.stroke();
+}
+
+/** Warm paper card with a cool drop shadow and an inked edge. */
+function panel(x, y, w, h, title, seed) {
+  ctx.save();
+  ctx.fillStyle = rgba(HEX.shadowTint, 0.13);
+  roundRect(ctx, x + 5, y + 7, w, h, 10); ctx.fill();
+
+  const g = ctx.createLinearGradient(x, y, x + w * 0.35, y + h);
+  g.addColorStop(0, rgba(PAPER, 0.97));
+  g.addColorStop(1, rgba(PAPER_SHADE, 0.78));
+  ctx.fillStyle = g;
+  roundRect(ctx, x, y, w, h, 10); ctx.fill();
+  ctx.restore();
+
+  inkFrame(x, y, w, h, seed);
+
+  if (title) {
+    ctx.save();
+    ctx.font = '600 15px ' + FONT_DISPLAY;
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = rgba(INK, 0.92);
+    ctx.letterSpacing = '2.2px';
+    ctx.fillText(title.toUpperCase(), x + 18, y + 28);
+    const tw = ctx.measureText(title.toUpperCase()).width;
+    ctx.letterSpacing = '0px';
+    // brush underline: tapered, slightly off-parallel
+    ctx.beginPath();
+    ctx.moveTo(x + 18, y + 36);
+    ctx.quadraticCurveTo(x + 18 + tw * 0.5, y + 38.6, x + 18 + tw + 8, y + 35.4);
+    ctx.strokeStyle = rgba(WARM, 0.75); ctx.lineWidth = 2.6; ctx.lineCap = 'round';
+    ctx.stroke();
+    ctx.restore();
+  }
+  return { x, y, w, h, ix: x + 18, iy: y + (title ? 54 : 18), iw: w - 36 };
+}
+
+/** The page ground: warm wash, canvas weave, speckle, cool corner vignette. */
+function background() {
+  const g = ctx.createLinearGradient(0, 0, W * 0.6, H);
+  g.addColorStop(0, '#fdf7e9');
+  g.addColorStop(0.55, HEX.paperShade);
+  g.addColorStop(1, '#e3d2bd');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // canvas weave — two crossed sets of faint lines, uneven spacing
+  ctx.save();
+  ctx.globalAlpha = 0.05;
+  ctx.strokeStyle = HEX.inkMid;
+  ctx.lineWidth = 1;
+  for (let x = 0; x < W; x += 3) {
+    ctx.globalAlpha = 0.018 + 0.016 * ((x / 3) % 2);
+    ctx.beginPath(); ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, H); ctx.stroke();
+  }
+  for (let y = 0; y < H; y += 3) {
+    ctx.globalAlpha = 0.012 + 0.014 * ((y / 3) % 2);
+    ctx.beginPath(); ctx.moveTo(0, y + 0.5); ctx.lineTo(W, y + 0.5); ctx.stroke();
+  }
+  ctx.restore();
+
+  // pigment speckle — deterministic, gives the flat fill some tooth
+  const rng = makeRng('paper-speckle');
+  ctx.save();
+  for (let i = 0; i < 2600; i++) {
+    const x = rng.next() * W, y = rng.next() * H;
+    const s = rng.range(0.6, 2.2);
+    ctx.fillStyle = rng.chance(0.5)
+      ? rgba(HEX.earth, rng.range(0.02, 0.06))
+      : rgba(HEX.shadowTint, rng.range(0.015, 0.05));
+    ctx.beginPath(); ctx.arc(x, y, s, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+
+  // cool vignette — shadows go indigo, never grey
+  const v = ctx.createRadialGradient(W * 0.45, H * 0.42, Math.min(W, H) * 0.28,
+    W * 0.5, H * 0.5, Math.max(W, H) * 0.78);
+  v.addColorStop(0, 'rgba(0,0,0,0)');
+  v.addColorStop(1, rgba(HEX.shadowTint, 0.24));
+  ctx.fillStyle = v;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function header(sub) {
+  ctx.save();
+  ctx.font = '700 30px ' + FONT_DISPLAY;
+  ctx.letterSpacing = '5px';
+  ctx.fillStyle = rgba(INK, 0.95);
+  ctx.fillText('SUNSET RUNNERS', 30, 46);
+  const tw = ctx.measureText('SUNSET RUNNERS').width;
+  ctx.letterSpacing = '2.4px';
+  ctx.font = '500 15px ' + FONT_DISPLAY;
+  ctx.fillStyle = rgba(HEX.roofRust, 0.9);
+  ctx.fillText('INPUT DIAGNOSTIC · ' + sub.toUpperCase(), 34 + tw, 45);
+  ctx.letterSpacing = '0px';
+
+  // brush sweep under the title
+  ctx.beginPath();
+  ctx.moveTo(28, 58);
+  ctx.bezierCurveTo(W * 0.3, 62.5, W * 0.62, 55.5, W - 28, 59.5);
+  ctx.strokeStyle = rgba(HEX.roofTerracotta, 0.55);
+  ctx.lineWidth = 3.2; ctx.lineCap = 'round'; ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(28, 62);
+  ctx.bezierCurveTo(W * 0.35, 65, W * 0.7, 60, W - 60, 63);
+  ctx.strokeStyle = rgba(WARM, 0.22);
+  ctx.lineWidth = 5; ctx.stroke();
+  ctx.restore();
+
+  // test verdict stamp, top-right
+  const pass = TESTS.fail === 0;
+  const label = `${TESTS.pass}/${TESTS.total} ${pass ? 'PASS' : 'FAIL'}`;
+  ctx.save();
+  ctx.translate(W - 118, 34);
+  ctx.rotate(-0.045);
+  const col = pass ? HEX.grassMid : RED;
+  ctx.font = '700 19px ' + FONT_DISPLAY;
+  ctx.letterSpacing = '1.6px';
+  const lw = ctx.measureText(label).width;
+  ctx.fillStyle = rgba(col, 0.09);
+  roundRect(ctx, -lw / 2 - 16, -20, lw + 32, 40, 6); ctx.fill();
+  ctx.strokeStyle = rgba(col, 0.8); ctx.lineWidth = 2.4;
+  roundRect(ctx, -lw / 2 - 16, -20, lw + 32, 40, 6); ctx.stroke();
+  ctx.fillStyle = rgba(col, 0.95);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(label, 0, 1);
+  ctx.restore();
+}
+
+/** Horizontal meter with a painted fill and a numeric tail. */
+function meter(x, y, w, h, v, color, label, opts = {}) {
+  const signed = !!opts.signed;
+  const t = clamp01(signed ? Math.abs(v) : v);
+  ctx.save();
+  ctx.fillStyle = rgba(HEX.shadowTint, 0.16);
+  roundRect(ctx, x, y, w, h, h * 0.5); ctx.fill();
+  ctx.strokeStyle = rgba(INK_SOFT, 0.35); ctx.lineWidth = 1;
+  roundRect(ctx, x, y, w, h, h * 0.5); ctx.stroke();
+
+  if (signed) {
+    const cx = x + w * 0.5;
+    ctx.strokeStyle = rgba(INK_SOFT, 0.45); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(cx, y - 2); ctx.lineTo(cx, y + h + 2); ctx.stroke();
+    if (t > 0.001) {
+      const fw = (w * 0.5) * t;
+      const fx = v < 0 ? cx - fw : cx;
+      const g = ctx.createLinearGradient(fx, y, fx + fw, y + h);
+      g.addColorStop(0, rgba(color, 0.95)); g.addColorStop(1, rgba(color, 0.6));
+      ctx.fillStyle = g;
+      roundRect(ctx, fx, y + 1, Math.max(fw, 2), h - 2, (h - 2) * 0.5); ctx.fill();
+    }
+  } else if (t > 0.001) {
+    const g = ctx.createLinearGradient(x, y, x + w * t, y + h);
+    g.addColorStop(0, rgba(color, 0.95)); g.addColorStop(1, rgba(color, 0.62));
+    ctx.fillStyle = g;
+    roundRect(ctx, x + 1, y + 1, Math.max(w * t - 2, 2), h - 2, (h - 2) * 0.5); ctx.fill();
+  }
+
+  ctx.font = '500 12px ' + FONT_UI;
+  ctx.fillStyle = rgba(INK, 0.8);
+  ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+  ctx.fillText(label, x, y - 9);
+  ctx.font = '500 12px ' + FONT_MONO;
+  ctx.textAlign = 'right';
+  ctx.fillStyle = rgba(t > 0.001 ? HEX.roofRust : INK_SOFT, 0.92);
+  ctx.fillText(v.toFixed(3), x + w, y - 9);
+  ctx.restore();
+}
+
+/**
+ * Fit text to `max` px in the CURRENT font, ending in an ellipsis when it had
+ * to cut. A hard cut reads as a rendering bug; the ellipsis reads as a choice.
+ */
+function ellipsise(text, max) {
+  let t = String(text);
+  if (ctx.measureText(t).width <= max) return t;
+  while (t.length > 1 && ctx.measureText(t + '…').width > max) t = t.slice(0, -1);
+  return t + '…';
+}
+
+function pill(x, y, text, on, color) {
+  ctx.save();
+  ctx.font = '600 11px ' + FONT_UI;
+  const tw = ctx.measureText(text).width;
+  const w = tw + 18, h = 20;
+  ctx.fillStyle = on ? rgba(color, 0.85) : rgba(INK_SOFT, 0.08);
+  roundRect(ctx, x, y, w, h, 10); ctx.fill();
+  ctx.strokeStyle = on ? rgba(color, 0.95) : rgba(INK_SOFT, 0.32);
+  ctx.lineWidth = 1.2;
+  roundRect(ctx, x, y, w, h, 10); ctx.stroke();
+  ctx.fillStyle = on ? rgba(PAPER, 0.98) : rgba(INK_SOFT, 0.7);
+  ctx.textBaseline = 'middle'; ctx.textAlign = 'center';
+  ctx.fillText(text, x + w / 2, y + h / 2 + 0.5);
+  ctx.restore();
+  return w;
+}
+
+// ---------------------------------------------------------------------------
+// the fake DualSense — headless has no hardware, so we script one
+// ---------------------------------------------------------------------------
+
+function makeButtons(n) {
+  const a = new Array(n);
+  for (let i = 0; i < n; i++) a[i] = { pressed: false, touched: false, value: 0 };
+  return a;
+}
+
+/** Chrome-style DualSense descriptor, standard mapping. */
+const FAKE = {
+  id: 'DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)',
+  index: 0,
+  mapping: 'standard',
+  connected: true,
+  timestamp: 0,
+  axes: [0, 0, 0, 0],
+  buttons: makeButtons(18),
+  vibrationActuator: {
+    playEffect(kind, params) { FAKE._effects.push({ kind, params }); return Promise.resolve('complete'); },
+    reset() { return Promise.resolve('complete'); },
+  },
+  _effects: [],
+};
+const FAKE_PADS = [FAKE, null, null, null];
+
+function setBtn(i, on, value) {
+  const b = FAKE.buttons[i];
+  b.pressed = !!on;
+  b.touched = !!on;
+  b.value = value !== undefined ? value : (on ? 1 : 0);
+}
+
+/**
+ * Scripted pose. Deterministic in elapsed time so a capture at a fixed warm-up
+ * count always produces the identical picture, but alive enough that a human
+ * watching sees the diagram breathe.
+ */
+function poseFake(t) {
+  const wob = Math.sin(t * 1.7) * 0.06;
+  const r2 = clamp01(0.78 + wob);
+  const l2 = clamp01(0.18 - wob * 0.5);
+  setBtn(7, r2 > 0.5, r2);            // R2 — analogue throttle
+  setBtn(6, l2 > 0.5, l2);            // L2 — analogue brake
+  setBtn(5, true, 1);                 // R1 — boost
+  setBtn(2, true, 1);                 // square — handbrake
+  setBtn(17, true, 1);                // touchpad click — camera cycle
+  setBtn(12, true, 1);                // d-pad up
+  FAKE.axes[0] = -0.62 + wob * 0.5;   // left stick X — steer
+  FAKE.axes[1] = 0.06;
+  FAKE.axes[2] = 0.34;                // right stick — camera
+  FAKE.axes[3] = -0.21;
+  FAKE.timestamp = t * 1000;
+}
+
+/** Real hardware wins; the fake only fills in when nothing is plugged in. */
+function gamepadSource() {
+  let real = null;
+  try { real = navigator.getGamepads ? navigator.getGamepads() : null; } catch { real = null; }
+  if (real) {
+    for (let i = 0; i < real.length; i++) if (real[i]) return real;
+  }
+  return FAKE_PADS;
+}
+
+// ---------------------------------------------------------------------------
+// assertions
+// ---------------------------------------------------------------------------
+
+const TESTS = { results: [], pass: 0, fail: 0, total: 0 };
+
+function check(name, ok, detail) {
+  TESTS.results.push({ name, ok: !!ok, detail: detail === undefined ? '' : String(detail) });
+  TESTS.total++;
+  if (ok) TESTS.pass++; else TESTS.fail++;
+}
+const near = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps;
+
+/**
+ * Settings double. It always carries a full binding table, which matters more
+ * than it looks: InputManager only consults its localStorage mirror when
+ * Settings has nothing, so a `null` here would let one block's `bind()` leak
+ * into the next block through the real browser storage.
+ */
+function fakeSettings(seed) {
+  const fresh = {};
+  for (const a of Object.keys(DEFAULT_BINDINGS)) fresh[a] = DEFAULT_BINDINGS[a].slice();
+  const v = Object.assign({ rumble: 1, invertY: false, keyBindings: seed || fresh });
+  return {
+    get(k, f) { return v[k] !== undefined && v[k] !== null ? v[k] : (f !== undefined ? f : null); },
+    set(k, val) { v[k] = val; return val; },
+    _v: v,
+  };
+}
+
+function key(type, code) {
+  window.dispatchEvent(new KeyboardEvent(type, { code, bubbles: true, cancelable: true }));
+}
+
+function emptySource() { return [null, null, null, null]; }
+
+function runTests() {
+  // -- stick deadzone, at the exact values called out in the brief -----------
+  check('stickAxis(0) = 0', stickAxis(0) === 0, stickAxis(0));
+  check('stickAxis(0.13) = 0 (inside dz)', stickAxis(0.13) === 0, stickAxis(0.13));
+  check('stickAxis(0.14) = 0 (dz edge)', stickAxis(0.14) === 0, stickAxis(0.14));
+  const eps = stickAxis(0.1402);
+  check('no jump past dz edge', eps > 0 && eps < 0.01, eps.toFixed(6));
+  const want05 = Math.pow((0.5 - STICK_DEADZONE) / (STICK_SATURATION - STICK_DEADZONE), STICK_EXPONENT);
+  check('stickAxis(0.5) = rescaled^1.6', near(stickAxis(0.5), want05), stickAxis(0.5).toFixed(6));
+  check('stickAxis(1) = 1 exactly', stickAxis(1) === 1, stickAxis(1));
+  check('stickAxis(0.96) = 1 (saturation)', stickAxis(STICK_SATURATION) === 1, stickAxis(STICK_SATURATION));
+  check('sign symmetry', stickAxis(-0.5) === -stickAxis(0.5), stickAxis(-0.5).toFixed(4));
+
+  let mono = true, prev = -1;
+  for (let i = 0; i <= 1000; i++) {
+    const v = stickAxis(i / 1000);
+    if (v < prev - 1e-12) { mono = false; break; }
+    prev = v;
+  }
+  check('stick curve monotonic (1001 pts)', mono);
+
+  // -- radial vs per-axis ---------------------------------------------------
+  const o = { x: 0, y: 0, magnitude: 0 };
+  stickVector(0.09, 0.09, o);
+  check('radial dz kills |v|=0.127', o.magnitude === 0, o.magnitude);
+  stickVector(0.5, 0.02, o);
+  check('radial dz keeps small Y', o.y > 0 && o.x > 0.2, o.y.toFixed(5));
+  stickVector(0.6, 0.6, o);
+  check('radial preserves direction', Math.abs(o.x - o.y) < 1e-12, (o.x - o.y).toExponential(1));
+  stickVector(1, 1, o);
+  check('square-gate corner clamps to 1', o.magnitude === 1, o.magnitude);
+  stickVector(0, 0, o);
+  check('centre → exactly (0,0)', o.x === 0 && o.y === 0);
+
+  // -- triggers -------------------------------------------------------------
+  check('triggerAxis(0) = 0', triggerAxis(0) === 0);
+  check('triggerAxis(0.06) = 0 (dz)', triggerAxis(TRIGGER_DEADZONE) === 0);
+  check('triggerAxis(0.07) > 0', triggerAxis(0.07) > 0, triggerAxis(0.07).toFixed(5));
+  check('triggerAxis(1) = 1 exactly', triggerAxis(1) === 1);
+  check('trigger snap: 0.995 → 1', triggerAxis(0.995) === 1);
+  check('triggerAxis clamps out-of-range', triggerAxis(1.4) === 1 && triggerAxis(-3) === 0);
+  let tmono = true, tprev = -1;
+  for (let i = 0; i <= 1000; i++) {
+    const v = triggerAxis(i / 1000);
+    if (v < tprev - 1e-12) { tmono = false; break; }
+    tprev = v;
+  }
+  check('trigger curve monotonic', tmono);
+
+  // -- layout detection -----------------------------------------------------
+  check("detect 054c/0ce6 → dualsense",
+    detectLayout('Wireless Controller (Vendor: 054c Product: 0ce6)') === 'dualsense');
+  check("detect 0df2 (DS Edge) → dualsense", detectLayout('Vendor: 054c Product: 0df2') === 'dualsense');
+  check("detect 045e → xbox", detectLayout('Xbox Wireless Controller (Vendor: 045e Product: 0b12)') === 'xbox');
+  check('unknown pad → standard', detectLayout('Generic USB Joystick') === 'standard');
+  check('glyphFor(throttle, dualsense) = R2', glyphFor('throttle', 'dualsense') === 'R2');
+  check('glyphFor(handbrake, xbox) = X', glyphFor('handbrake', 'xbox') === 'X');
+
+  // -- keyboard smoothing ---------------------------------------------------
+  {
+    const im = new InputManager({ settings: fakeSettings(), gamepadSource: emptySource });
+    const dt = 1 / 60;
+    key('keydown', 'KeyW');
+    let n = 0, s = im.stateFor(0);
+    while (s.throttle < 1 && n < 300) { im.update(dt); n++; }
+    check('kb throttle reaches exactly 1.0',
+      s.throttle === 1 && n < 90, `${n}f`);
+    const riseFrames = n;
+    key('keyup', 'KeyW');
+    n = 0;
+    while (s.throttle > 0 && n < 300) { im.update(dt); n++; }
+    check('kb throttle returns to exactly 0',
+      s.throttle === 0 && n < 90, `${n}f`);
+    check('release is faster than attack', n < riseFrames, `${n}<${riseFrames}`);
+
+    // steering: attack ~6/s, release ~10/s, auto-centre
+    key('keydown', 'KeyA');
+    n = 0;
+    while (s.steer > -1 && n < 300) { im.update(dt); n++; }
+    check('steer reaches exactly -1.0', s.steer === -1, `${n}f`);
+    const steerRise = n;
+    key('keyup', 'KeyA');
+    n = 0;
+    while (s.steer < 0 && n < 300) { im.update(dt); n++; }
+    check('steer auto-centres to exactly 0', s.steer === 0, `${n}f`);
+    check('centres faster than it loads', n < steerRise, `${n}<${steerRise}`);
+
+    // both directions cancel
+    key('keydown', 'KeyA'); key('keydown', 'KeyD');
+    for (let i = 0; i < 60; i++) im.update(dt);
+    check('both steer keys cancel to 0', s.steer === 0, s.steer);
+    key('keyup', 'KeyA'); key('keyup', 'KeyD');
+
+    // taps are edge-triggered exactly once
+    key('keydown', 'KeyR');
+    im.update(dt);
+    const first = s.reset;
+    im.update(dt); im.update(dt);
+    const held = s.reset;
+    key('keyup', 'KeyR'); im.update(dt);
+    key('keydown', 'KeyR'); im.update(dt);
+    const again = s.reset;
+    key('keyup', 'KeyR'); im.update(dt);
+    check('reset tap fires once on the edge', first === true && held === false && again === true,
+      `${+first}${+held}${+again}`);
+
+    key('keydown', 'Escape'); im.update(dt);
+    const p1 = s.pause; im.update(dt);
+    check('pause tap edge-triggered', p1 === true && s.pause === false);
+    key('keyup', 'Escape'); im.update(dt);
+    key('keydown', 'KeyC'); im.update(dt);
+    const c1 = s.camToggle; im.update(dt);
+    check('camToggle tap edge-triggered', c1 === true && s.camToggle === false);
+    key('keyup', 'KeyC'); im.update(dt);
+
+    // focus loss must not leave anything held
+    key('keydown', 'KeyW'); key('keydown', 'KeyD'); key('keydown', 'Space');
+    for (let i = 0; i < 30; i++) im.update(dt);
+    const before = s.throttle;
+    window.dispatchEvent(new Event('blur'));
+    check('blur zeroes state immediately',
+      before > 0.1 && s.throttle === 0 && s.steer === 0 && s.handbrake === 0, before.toFixed(3));
+    im.update(dt); im.update(dt);
+    check('blur clears held keys (no stick)',
+      s.throttle === 0 && s.steer === 0, s.throttle);
+
+    // rebinding
+    im.bind('handbrake', 'KeyB');
+    check("bind('handbrake','KeyB') recorded",
+      im.bindings().handbrake.length === 1 && im.bindings().handbrake[0] === 'KeyB');
+    key('keydown', 'KeyB');
+    for (let i = 0; i < 20; i++) im.update(dt);
+    check('rebound key drives the action', s.handbrake > 0.5, s.handbrake.toFixed(3));
+    key('keyup', 'KeyB');
+    for (let i = 0; i < 40; i++) im.update(dt);
+    key('keydown', 'Space');
+    for (let i = 0; i < 20; i++) im.update(dt);
+    check('old key no longer bound', s.handbrake === 0, s.handbrake);
+    key('keyup', 'Space');
+    check('bindings() returns a copy', im.bindings() !== im.bindings());
+
+    im.dispose();
+    key('keydown', 'KeyW');
+    im.update(dt);
+    check('dispose() detaches listeners', s.throttle === 0, s.throttle);
+    key('keyup', 'KeyW');
+  }
+
+  // -- gamepad: DualSense, standard mapping ---------------------------------
+  {
+    const pad = {
+      id: 'DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)',
+      index: 0, mapping: 'standard', connected: true, timestamp: 1,
+      axes: [0, 0, 0, 0], buttons: makeButtons(18),
+      vibrationActuator: { _n: 0, playEffect() { this._n++; return Promise.resolve('complete'); } },
+    };
+    const src = () => [pad];
+    const im = new InputManager({ settings: fakeSettings(), gamepadSource: src });
+    const s = im.stateFor(0);
+    check('gamepadCount = 1', im.gamepadCount === 1, im.gamepadCount);
+    check('pad layout = dualsense', im.padInfo(0).layout === 'dualsense');
+
+    pad.buttons[7].value = 1; pad.buttons[7].pressed = true;   // R2
+    pad.buttons[6].value = 0.5;                                 // L2
+    pad.axes[0] = -1;
+    im.update(1 / 60);
+    check('R2 → throttle 1.0 (analogue)', s.throttle === 1, s.throttle);
+    check('L2 0.5 → brake = triggerAxis(0.5)', near(s.brake, triggerAxis(0.5)), s.brake.toFixed(4));
+    check('left stick X → steer -1', s.steer === -1, s.steer);
+    check('device reports gamepad', s.device === 'gamepad', s.device);
+
+    pad.buttons[7].value = 0; pad.buttons[7].pressed = false;
+    pad.buttons[6].value = 0; pad.axes[0] = 0;
+    pad.buttons[0].pressed = true;                              // cross
+    pad.buttons[2].pressed = true;                              // square
+    pad.buttons[5].pressed = true;                              // R1
+    pad.buttons[4].pressed = true;                              // L1
+    pad.buttons[3].pressed = true;                              // triangle
+    pad.buttons[17].pressed = true;                             // touchpad
+    im.update(1 / 60);
+    check('✕ also gives full throttle', s.throttle === 1, s.throttle);
+    check('◻ → handbrake', s.handbrake === 1);
+    check('R1 → boost', s.boost === 1);
+    check('L1 → lookBack', s.lookBack === true);
+    check('△ → horn (held, not tapped)', s.horn === true);
+    check('touchpad click → camToggle tap', s.camToggle === true);
+    im.update(1 / 60);
+    check('touchpad tap does not repeat', s.camToggle === false);
+
+    pad.buttons[1].pressed = true;                              // circle
+    pad.buttons[9].pressed = true;                              // options
+    im.update(1 / 60);
+    check('◯ → reset tap', s.reset === true);
+    check('Options → pause tap', s.pause === true);
+
+    // rumble: coalesced, never throws, respects the Settings gain
+    im.rumble(0, 0.8, 0.4, 120);
+    const n1 = pad.vibrationActuator._n;
+    im.rumble(0, 0.2, 0.1, 120);
+    const n2 = pad.vibrationActuator._n;
+    check('rumble reaches the actuator', n1 === 1, n1);
+    check('rapid weaker rumble is coalesced', n2 === 1, n2);
+    im.dispose();
+
+    const muted = new InputManager({
+      settings: { get: (k, f) => (k === 'rumble' ? 0 : f), set() {} },
+      gamepadSource: src,
+    });
+    muted.update(1 / 60);
+    const n3 = pad.vibrationActuator._n;
+    muted.rumble(0, 1, 1, 100);
+    check('rumble=0 setting silences it', pad.vibrationActuator._n === n3);
+    check('rumble on an empty slot no-ops', (muted.rumble(3, 1, 1, 50), true));
+    muted.dispose();
+  }
+
+  // -- gamepad: non-standard (Firefox-style) PlayStation pad ----------------
+  {
+    // Raw HID order: face buttons are ◻ ✕ ◯ △, triggers arrive as axes 3 and 4
+    // resting at -1, and the right stick lives on axes 2 and 5.
+    const pad = {
+      id: '054c-09cc-Wireless Controller', index: 0, mapping: '', connected: true,
+      timestamp: 1, axes: [0, 0, 0, -1, -1, 0], buttons: makeButtons(18),
+      vibrationActuator: null,
+    };
+    const im = new InputManager({ settings: fakeSettings(), gamepadSource: () => [pad] });
+    const s = im.stateFor(0);
+    const info = im.padInfo(0);
+    check('non-standard: trigger axes found', info.triggerAxes[0] === 3 && info.triggerAxes[1] === 4,
+      info.triggerAxes.join(','));
+    check('non-standard: right stick 2,5',
+      info.rightAxes[0] === 2 && info.rightAxes[1] === 5, info.rightAxes.join(','));
+    pad.axes[4] = 1;                       // R2 fully pulled
+    im.update(1 / 60);
+    check('non-standard R2 axis → throttle 1', s.throttle === 1, s.throttle);
+    pad.axes[4] = -1;
+    pad.buttons[1].pressed = true;         // raw index 1 = ✕ on this layout
+    im.update(1 / 60);
+    check('raw face order remapped (btn1 = ✕)', s.throttle === 1, s.throttle);
+    pad.buttons[1].pressed = false;
+    pad.buttons[0].pressed = true;         // raw index 0 = ◻
+    im.update(1 / 60);
+    check('raw face order remapped (btn0 = ◻)', s.handbrake === 1, s.handbrake);
+    im.dispose();
+  }
+
+  // -- hot-plug -------------------------------------------------------------
+  {
+    let pads = [null];
+    const im = new InputManager({ settings: fakeSettings(), gamepadSource: () => pads });
+    check('no pad → keyboard is primary', im.primaryDevice === 'keyboard');
+    const a = { id: 'DualSense (Vendor: 054c Product: 0ce6)', index: 0, mapping: 'standard',
+      connected: true, timestamp: 1, axes: [0, 0, 0, 0], buttons: makeButtons(18) };
+    const b = { id: 'Xbox Wireless Controller (Vendor: 045e Product: 0b12)', index: 1,
+      mapping: 'standard', connected: true, timestamp: 1, axes: [0, 0, 0, 0], buttons: makeButtons(17) };
+    pads = [a, b];
+    // No connect event fired on purpose: the 1 s rescan must find them anyway.
+    for (let i = 0; i < 70; i++) im.update(1 / 60);
+    check('periodic rescan seats 2 pads', im.gamepadCount === 2, im.gamepadCount);
+    check('pad 0 → player 0 (dualsense)', im.padInfo(0).layout === 'dualsense');
+    check('pad 1 → player 1 (xbox)', im.padInfo(1).layout === 'xbox');
+    b.buttons[0].pressed = true;
+    im.update(1 / 60);
+    check('player 1 driven by its own pad', im.stateFor(1).throttle === 1, im.stateFor(1).throttle);
+    check('player 0 unaffected', im.stateFor(0).throttle === 0);
+    pads = [a, null];
+    for (let i = 0; i < 70; i++) im.update(1 / 60);
+    check('unplug frees the seat', im.gamepadCount === 1 && im.padInfo(1).index === -1,
+      im.padInfo(1).index);
+    check('player 1 state zeroed after unplug', im.stateFor(1).throttle === 0);
+    im.dispose();
+  }
+
+  // -- approach() shape -----------------------------------------------------
+  {
+    let v = 0;
+    const t0 = performance.now();
+    for (let i = 0; i < 600; i++) v = approach(v, 1, SMOOTH.steerAttack, SMOOTH.steerRelease, 1 / 60);
+    check('approach converges to exactly 1', v === 1, v);
+    let mid = 0;
+    for (let i = 0; i < 12; i++) mid = approach(mid, 1, SMOOTH.steerAttack, SMOOTH.steerRelease, 1 / 60);
+    check('approach is smooth (not binary)', mid > 0.05 && mid < 0.95, mid.toFixed(3));
+    let flip = -1;
+    flip = approach(flip, 1, SMOOTH.steerAttack, SMOOTH.steerRelease, 1 / 60);
+    let slow = -1;
+    slow = approach(slow, -1, SMOOTH.steerAttack, SMOOTH.steerRelease, 1 / 60);
+    check('reversal uses attack+release rate', flip > -1 && slow === -1, flip.toFixed(4));
+    check('approach cost is trivial', performance.now() - t0 < 60);
+  }
+
+  // -- refocus must not fire a phantom tap ----------------------------------
+  // The scenario: you alt-tab out with ✕ held, come back, and the menu has
+  // already picked something for you. Edge state has to be re-armed, not reset.
+  {
+    const pad = {
+      id: 'DualSense Wireless Controller (Vendor: 054c Product: 0ce6)',
+      index: 0, mapping: 'standard', connected: true, timestamp: 1,
+      axes: [0, 0, 0, 0], buttons: makeButtons(18),
+    };
+    const im = new InputManager({ settings: fakeSettings(), gamepadSource: () => [pad] });
+    const s = im.stateFor(0);
+    pad.buttons[0].pressed = true;      // ✕ held down across the focus loss
+    pad.buttons[9].pressed = true;      // Options too
+    im.update(1 / 60);
+    check('held ✕ confirms once', s.ui.confirm === true);
+    window.dispatchEvent(new Event('blur'));
+    im.update(1 / 60);
+    check('no phantom confirm on refocus', s.ui.confirm === false, s.ui.confirm);
+    check('no phantom pause on refocus', s.pause === false, s.pause);
+    pad.buttons[0].pressed = false;
+    im.update(1 / 60);
+    pad.buttons[0].pressed = true;
+    im.update(1 / 60);
+    check('a real new press still confirms', s.ui.confirm === true);
+    im.dispose();
+  }
+
+  // -- binding groups -------------------------------------------------------
+  {
+    check('bindingGroup(throttle) = drive', bindingGroup('throttle') === 'drive');
+    check('bindingGroup(uiUp) = ui', bindingGroup('uiUp') === 'ui');
+    const im = new InputManager({ settings: fakeSettings(), gamepadSource: emptySource });
+    im.bind('brake', 'ArrowUp');
+    const b = im.bindings();
+    check('steal stays inside the drive group',
+      b.throttle.indexOf('ArrowUp') < 0 && b.throttle[0] === 'KeyW', b.throttle[0]);
+    check('menu group is spared', b.uiUp.indexOf('ArrowUp') >= 0, b.uiUp[1]);
+    im.bind('boost', 'Space');
+    check('conflict leaves the loser unbound',
+      im.bindings().handbrake.length === 0, `[${im.bindings().handbrake.join('+')}]`);
+    check('keyLabel of an empty bind', keyLabel(im.bindings().handbrake[0]) === '—');
+    im.resetBindings();
+    check('resetBindings restores defaults', im.bindings().handbrake[0] === 'Space');
+    im.dispose();
+  }
+
+  // -- a keyup that lands in a text field must still release ----------------
+  {
+    const im = new InputManager({ settings: fakeSettings(), gamepadSource: emptySource });
+    const s = im.stateFor(0);
+    const field = document.createElement('input');
+    document.body.appendChild(field);
+    key('keydown', 'KeyW');
+    for (let i = 0; i < 60; i++) im.update(1 / 60);
+    check('throttle held before focus moves', s.throttle === 1, s.throttle);
+    field.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyW', bubbles: true }));
+    for (let i = 0; i < 60; i++) im.update(1 / 60);
+    check('keyup from a text field releases', s.throttle === 0, s.throttle);
+    field.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW', bubbles: true }));
+    for (let i = 0; i < 60; i++) im.update(1 / 60);
+    check('typing in a field never drives', s.throttle === 0, s.throttle);
+    field.remove();
+    im.dispose();
+  }
+
+  // -- per-seat device latch (splitscreen HUD glyphs) -----------------------
+  {
+    const ds = {
+      id: 'DualSense (Vendor: 054c Product: 0ce6)', index: 0, mapping: 'standard',
+      connected: true, timestamp: 1, axes: [0, 0, 0, 0], buttons: makeButtons(18),
+    };
+    const xb = {
+      id: 'Xbox Wireless Controller (Vendor: 045e Product: 0b12)', index: 1,
+      mapping: 'standard', connected: true, timestamp: 1,
+      axes: [0, 0, 0, 0], buttons: makeButtons(17),
+    };
+    const im = new InputManager({ settings: fakeSettings(), gamepadSource: () => [ds, xb] });
+    im.update(1 / 60);
+    check('seat 1 pad is never keyboard', im.deviceFor(1) === 'gamepad', im.deviceFor(1));
+    check('seat 1 glyphs are Xbox', im.glyphsFor(1).throttle === 'RT', im.glyphsFor(1).throttle);
+    check('idle seat 0 keeps kb glyphs', im.layoutFor(0) === 'keyboard', im.layoutFor(0));
+    ds.buttons[0].pressed = true;
+    im.update(1 / 60);
+    check('seat 0 pad press → dualsense', im.layoutFor(0) === 'dualsense', im.layoutFor(0));
+    check('glyphsFor(0).throttleAlt = ✕', im.glyphsFor(0).throttleAlt === '✕');
+    ds.buttons[0].pressed = false;
+    key('keydown', 'KeyW');
+    im.update(1 / 60);
+    check('a key press → keyboard glyphs', im.layoutFor(0) === 'keyboard', im.layoutFor(0));
+    check('seat 1 unaffected by seat 0', im.layoutFor(1) === 'xbox', im.layoutFor(1));
+    key('keyup', 'KeyW');
+    im.dispose();
+  }
+
+  window.__TEST_RESULT__ = {
+    pass: TESTS.pass, fail: TESTS.fail, total: TESTS.total,
+    ok: TESTS.fail === 0,
+    results: TESTS.results,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// the live manager driving the diagram
+// ---------------------------------------------------------------------------
+
+runTests();
+
+// Clean slate: the bind() assertions above ran on an isolated Settings double,
+// but the live manager reads the real one, so make sure no stale mirror leaks in.
+try { localStorage.removeItem('sunsetrunners.bindings'); } catch { /* private mode */ }
+
+const input = new InputManager({ element: canvas, gamepadSource });
+
+// The diagnostic watches the keyboard itself so the keycap strip can light up
+// independently of the manager's (private) held-key set.
+const HELD_CODES = new Set();
+window.addEventListener('keydown', (e) => HELD_CODES.add(e.code));
+window.addEventListener('keyup', (e) => HELD_CODES.delete(e.code));
+window.addEventListener('blur', () => HELD_CODES.clear());
+
+/** Keycaps drawn from the live binding table, so a rebind shows up here. */
+const KEYCAPS = [
+  ['throttle', 'accelerate'], ['brake', 'brake'],
+  ['steerLeft', 'steer L'], ['steerRight', 'steer R'],
+  ['boost', 'boost'], ['handbrake', 'handbrake'],
+  ['reset', 'reset'], ['camToggle', 'camera'],
+  ['horn', 'horn'], ['lookBack', 'look back'],
+  ['photo', 'photo'], ['pause', 'pause'],
+];
+
+function keycapStrip(cx, y, maxW) {
+  const binds = input.bindings();
+  const n = KEYCAPS.length;
+  const cw = Math.min(46, (maxW - (n - 1) * 6) / n), gap = 6;
+  const total = n * cw + (n - 1) * gap;
+  let x = cx - total / 2;
+  ctx.save();
+  ctx.font = '600 11px ' + FONT_UI;
+  ctx.fillStyle = rgba(INK_SOFT, 0.72);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+  ctx.letterSpacing = '1.6px';
+  ctx.fillText('KEYBOARD FALLBACK — DIGITAL KEYS, SMOOTHED TO ANALOGUE', cx, y - 12);
+  ctx.letterSpacing = '0px';
+  for (const [action, label] of KEYCAPS) {
+    const code = (binds[action] && binds[action][0]) || '';
+    const on = HELD_CODES.has(code);
+    // keycap: warm lit top face over a cool bevel — the same light logic as
+    // everything else in the frame
+    ctx.fillStyle = rgba(HEX.shadowTint, on ? 0.3 : 0.2);
+    roundRect(ctx, x, y + 3, cw, 34, 7); ctx.fill();
+    const g = ctx.createLinearGradient(x, y, x, y + 32);
+    if (on) { g.addColorStop(0, rgba(AMBER, 0.98)); g.addColorStop(1, rgba(WARM, 0.9)); }
+    else { g.addColorStop(0, '#fffaf0'); g.addColorStop(1, '#e2d6c2'); }
+    ctx.fillStyle = g;
+    roundRect(ctx, x, y, cw, 32, 7); ctx.fill();
+    ctx.strokeStyle = rgba(INK_SOFT, on ? 0.8 : 0.45); ctx.lineWidth = 1.4;
+    roundRect(ctx, x, y, cw, 32, 7); ctx.stroke();
+
+    let cap = keyLabel(code);
+    ctx.font = (cap.length > 4 ? '600 10px ' : '700 14px ') + FONT_DISPLAY;
+    ctx.fillStyle = rgba(INK, 0.9);
+    ctx.textBaseline = 'middle';
+    ctx.fillText(cap, x + cw / 2, y + 17);
+    ctx.font = '500 9.5px ' + FONT_UI;
+    ctx.fillStyle = rgba(INK_SOFT, 0.68);
+    ctx.textBaseline = 'top';
+    ctx.fillText(label, x + cw / 2, y + 38);
+    x += cw + gap;
+  }
+  ctx.restore();
+}
+let elapsed = 0;
+let view = CAPTURE.enabled ? 'layout' : 'layout';
+
+// ---------------------------------------------------------------------------
+// DualSense diagram
+// ---------------------------------------------------------------------------
+
+/**
+ * DualSense front view, drawn in a local space 436 wide x 350 tall with the
+ * origin at the centre of the touchpad plate. Proportions are taken off a real
+ * pad: wide flat shoulder line, a black inset face plate carrying the touchpad,
+ * d-pad, face buttons and both sticks, and two short grips that splay outward
+ * with a shallow notch between them.
+ */
+const PAD = {
+  halfW: 222,
+  top: -232, bottom: 135,
+  touchpad: { x: -62, y: -134, w: 124, h: 86 },
+  dpad: { x: -120, y: -70, arm: 19, thick: 16 },
+  face: { x: 120, y: -70, R: 34, r: 16 },
+  stickL: { x: -88, y: 12 }, stickR: { x: 88, y: 12 },
+  // The cap is deliberately much smaller than the well, and `reach` runs almost
+  // to the well rim. On a photo-real pad the cap nearly fills the well, but then
+  // a 0.6 deflection moves it four pixels and the diagram stops being a
+  // diagnostic. Readability beats literalism.
+  well: 38, reach: 33, cap: 14,
+  ps: { x: 0, y: 30, r: 8 },
+  create: { x: -92, y: -128 }, options: { x: 92, y: -128 },
+  // Triggers and bumpers are stacked ABOVE the shell and tucked behind it, so
+  // their labels stay readable in a flat front-on diagram.
+  trigger: { x: 142, y: -232, w: 94, h: 46 },
+  bumper: { x: 142, y: -190, w: 104, h: 34 },
+};
+
+/**
+ * Front silhouette. Overall proportion is 440 x 302 ≈ 1.46:1, taken off the real
+ * pad (160 x 106 mm) — an earlier pass drew it 1.24:1 and the grips read as two
+ * long empty slabs that dominated the composition.
+ */
+const BODY = [
+  ['M', -222, -102],
+  ['C', -222, -138, -210, -153, -174, -158],
+  ['C', -116, -166, -58, -168, 0, -168],
+  ['C', 58, -168, 116, -166, 174, -158],
+  ['C', 210, -153, 222, -138, 222, -102],
+  // The WAIST: a pinch to ~200 under the shoulder before the outline flares
+  // back out for the handle. Without it the silhouette is a lozenge with tabs.
+  ['C', 222, -72, 214, -42, 204, -16],
+  ['C', 198, 4, 204, 28, 206, 56],
+  // Handles: WIDER than they are tall (104 x 85) and separated by a wide,
+  // shallow notch. Drawn taller or with a narrow V-notch they stop reading as
+  // grips and turn into two round paddles hanging off a bib.
+  ['C', 208, 92, 190, 124, 156, 130],
+  ['C', 128, 135, 108, 118, 102, 90],
+  ['C', 97, 68, 88, 52, 68, 47],
+  ['C', 50, 43, -50, 43, -68, 47],
+  ['C', -88, 52, -97, 68, -102, 90],
+  ['C', -108, 118, -128, 135, -156, 130],
+  ['C', -190, 124, -208, 92, -206, 56],
+  ['C', -204, 28, -198, 4, -204, -16],
+  ['C', -214, -42, -222, -72, -222, -102],
+];
+
+/**
+ * The black inset the touchpad, sticks and buttons live on. It is drawn CLIPPED
+ * to the shell, so its lower lobes can be pushed past the silhouette and still
+ * meet it exactly — the same trick as a real two-shot moulding, and it removes
+ * any chance of a sliver of light plastic showing through under the sticks.
+ *
+ * The lobes must clear the stick WELLS (centre ±88, 12, radius 42 → they reach
+ * y = 54), hence the dip to y ≈ 78 outboard and the shallow bridge at y ≈ 21.
+ * The sides stop at ±178 so a clear band of light shell survives around the
+ * waist — that two-tone band is most of what makes a DualSense recognisable.
+ */
+const PLATE = [
+  ['M', -172, -98],
+  ['C', -172, -126, -162, -138, -136, -142],
+  ['C', -92, -148, -46, -150, 0, -150],
+  ['C', 46, -150, 92, -148, 136, -142],
+  ['C', 162, -138, 172, -126, 172, -98],
+  ['C', 172, -60, 170, -22, 164, 8],
+  ['C', 158, 42, 142, 74, 114, 80],
+  ['C', 88, 85, 72, 70, 64, 46],
+  ['C', 56, 26, 38, 20, 18, 19],
+  ['C', 7, 18, -7, 18, -18, 19],
+  ['C', -38, 20, -56, 26, -64, 46],
+  ['C', -72, 70, -88, 85, -114, 80],
+  ['C', -142, 74, -158, 42, -164, 8],
+  ['C', -170, -22, -172, -60, -172, -98],
+];
+
+/** Scratch for stickVector() — the diagram redraws every frame too. */
+const _padStick = { x: 0, y: 0, magnitude: 0 };
+
+function tracePath(c, segs) {
+  c.beginPath();
+  for (const s of segs) {
+    if (s[0] === 'M') c.moveTo(s[1], s[2]);
+    else c.bezierCurveTo(s[1], s[2], s[3], s[4], s[5], s[6]);
+  }
+  c.closePath();
+}
+
+/** X O [] /\ drawn as vectors — crisper and more on-brand than font glyphs. */
+function faceSymbol(c, kind, r) {
+  c.beginPath();
+  if (kind === 'cross') {
+    c.moveTo(-r, -r); c.lineTo(r, r); c.moveTo(r, -r); c.lineTo(-r, r);
+  } else if (kind === 'square') {
+    c.rect(-r * 0.92, -r * 0.92, r * 1.84, r * 1.84);
+  } else if (kind === 'triangle') {
+    const h = r * 1.12;
+    c.moveTo(0, -h); c.lineTo(h * 0.92, h * 0.62); c.lineTo(-h * 0.92, h * 0.62); c.closePath();
+  } else {
+    c.arc(0, 0, r * 0.94, 0, Math.PI * 2);
+  }
+}
+
+function glow(c, x, y, r, color, a) {
+  const g = c.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, rgba(color, a));
+  g.addColorStop(0.5, rgba(color, a * 0.36));
+  g.addColorStop(1, rgba(color, 0));
+  c.fillStyle = g;
+  c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill();
+}
+
+function drawPad(cx, cy, scale, st, pad, slot) {
+  const btns = (pad && pad.buttons) || [];
+  const map = (slot && slot.map) || {};
+  const down = (name) => {
+    const i = map[name];
+    if (i === undefined || !btns[i]) return 0;
+    const b = btns[i];
+    return b.pressed ? 1 : (b.value || 0);
+  };
+  const axis = (i) => (pad && pad.axes && pad.axes[i] !== undefined ? pad.axes[i] : 0);
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.scale(scale, scale);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  // --- triggers, drawn first so the shell overlaps their lower half -------
+  // Only the strip above the bumper is ever visible, so the analogue pull has
+  // to read across THAT height — mapping it over the full box would turn a
+  // light brake into an invisible hairline.
+  const T = PAD.trigger;
+  const visH = PAD.bumper.y - T.y;
+  for (const [sx, v, name] of [[-1, down('l2'), 'L2'], [1, down('r2'), 'R2']]) {
+    const x = sx * T.x - T.w / 2, y = T.y;
+    ctx.save();
+    ctx.shadowColor = rgba(HEX.shadowTint, 0.4);
+    ctx.shadowBlur = 12; ctx.shadowOffsetY = 5;
+    const body = ctx.createLinearGradient(x, y, x + T.w, y + visH);
+    body.addColorStop(0, '#8079a4');
+    body.addColorStop(1, '#5f5981');
+    ctx.fillStyle = body;
+    roundRect(ctx, x, y, T.w, T.h + 40, 16); ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    roundRect(ctx, x, y, T.w, T.h + 40, 16); ctx.clip();
+    if (v > 0.004) {
+      const g = ctx.createLinearGradient(0, y + visH, 0, y);
+      g.addColorStop(0, rgba(AMBER, 0.98));
+      g.addColorStop(1, rgba(WARM, 0.86));
+      ctx.fillStyle = g;
+      ctx.fillRect(x, y + visH * (1 - v), T.w, visH * v + 46);
+      // A crisp meniscus at the top of the column so the level is unambiguous.
+      ctx.strokeStyle = rgba(HEX.sunCore, 0.9); ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x, y + visH * (1 - v)); ctx.lineTo(x + T.w, y + visH * (1 - v));
+      ctx.stroke();
+    }
+    // 25% tick scale down the inboard edge — turns the column into a gauge.
+    const tickX = sx > 0 ? x + 5 : x + T.w - 5;
+    ctx.strokeStyle = rgba(PAPER, 0.34); ctx.lineWidth = 1.2;
+    for (let q = 1; q <= 3; q++) {
+      const ty = y + visH * (1 - q / 4);
+      ctx.beginPath();
+      ctx.moveTo(tickX, ty); ctx.lineTo(tickX + (sx > 0 ? 7 : -7), ty); ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.strokeStyle = rgba(INK_SOFT, 0.6); ctx.lineWidth = 2;
+    roundRect(ctx, x, y, T.w, T.h + 40, 16); ctx.stroke();
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = rgba(v > 0.55 ? INK : PAPER, 0.95);
+    ctx.font = '700 20px ' + FONT_DISPLAY;
+    ctx.fillText(name, x + T.w / 2, y + 16);
+    // The numeral sits on a chip: whether the amber column has reached this
+    // height depends on the pull, so no single text colour is always legible.
+    ctx.font = '600 12px ' + FONT_MONO;
+    const nv = v.toFixed(2);
+    const nw = ctx.measureText(nv).width + 12;
+    ctx.fillStyle = rgba('#241f3c', 0.68);
+    roundRect(ctx, x + T.w / 2 - nw / 2, y + 25, nw, 16, 8); ctx.fill();
+    ctx.fillStyle = rgba(HEX.sunCore, 0.92);
+    ctx.fillText(nv, x + T.w / 2, y + 33.5);
+  }
+
+  // --- shoulder bumpers ---------------------------------------------------
+  const B = PAD.bumper;
+  for (const [sx, v, name] of [[-1, down('l1'), 'L1'], [1, down('r1'), 'R1']]) {
+    const x = sx * B.x - B.w / 2, y = B.y;
+    ctx.save();
+    ctx.shadowColor = rgba(HEX.shadowTint, 0.45);
+    ctx.shadowBlur = 10; ctx.shadowOffsetY = 4;
+    if (v > 0.5) {
+      const g = ctx.createLinearGradient(x, y, x + B.w, y + B.h);
+      g.addColorStop(0, rgba(HOT, 0.98)); g.addColorStop(1, rgba(VIOLET, 0.92));
+      ctx.fillStyle = g;
+    } else {
+      const g = ctx.createLinearGradient(x, y, x + B.w, y + B.h);
+      g.addColorStop(0, '#efe7ee'); g.addColorStop(1, '#c2bad2');
+      ctx.fillStyle = g;
+    }
+    roundRect(ctx, x, y, B.w, B.h + 40, 13); ctx.fill();
+    ctx.restore();
+    if (v > 0.5) glow(ctx, x + B.w / 2, y + B.h / 2, 84, HOT, 0.3);
+    ctx.strokeStyle = rgba(INK_SOFT, 0.55); ctx.lineWidth = 2;
+    roundRect(ctx, x, y, B.w, B.h + 40, 13); ctx.stroke();
+    ctx.fillStyle = rgba(v > 0.5 ? PAPER : INK, 0.9);
+    ctx.font = '700 16px ' + FONT_DISPLAY;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(name, x + B.w / 2, y + 16);
+  }
+
+  // --- body shell ---------------------------------------------------------
+  ctx.save();
+  ctx.shadowColor = rgba(HEX.shadowTint, 0.5);
+  ctx.shadowBlur = 34; ctx.shadowOffsetY = 16;
+  tracePath(ctx, BODY);
+  // Key light comes from above and slightly left, so the gradient runs mostly
+  // top-to-bottom. Running it corner-to-corner (as v9 did) left one grip pure
+  // cream and the other pure violet, which reads as a lighting mistake rather
+  // than as form.
+  const shell = ctx.createLinearGradient(-70, -172, 70, 168);
+  shell.addColorStop(0, '#fffaf0');       // warm cream key light
+  shell.addColorStop(0.38, '#f4ebdc');
+  shell.addColorStop(0.72, '#d8cfda');
+  shell.addColorStop(1, '#a8a3c4');       // cool indigo shadow side
+  ctx.fillStyle = shell;
+  ctx.fill();
+  ctx.restore();
+
+  // painted outline — never a raw hard edge
+  tracePath(ctx, BODY);
+  ctx.strokeStyle = rgba(INK, 0.1); ctx.lineWidth = 9; ctx.stroke();
+  ctx.strokeStyle = rgba(INK_SOFT, 0.78); ctx.lineWidth = 2.6; ctx.stroke();
+
+  // --- shell modelling: rim, wrap, grip texture, seam ---------------------
+  // All of this runs BEFORE the plate is laid down. Painted after, the tuck
+  // gradient darkened the plate too and left a hard horizontal seam straight
+  // across the middle of the diagram.
+  ctx.save();
+  tracePath(ctx, BODY); ctx.clip();
+
+  const rim = ctx.createLinearGradient(-218, -164, -70, -10);
+  rim.addColorStop(0, rgba(HEX.sunWarm, 0.72));
+  rim.addColorStop(1, rgba(HEX.sunWarm, 0));
+  ctx.fillStyle = rim; ctx.fillRect(-240, -200, 260, 300);
+  // Cool wrap climbing the shadow side, strongest at the lower right.
+  const cool = ctx.createLinearGradient(40, -60, 200, 160);
+  cool.addColorStop(0, rgba(HEX.shadowTint, 0));
+  cool.addColorStop(1, rgba(HEX.shadowTint, 0.42));
+  ctx.fillStyle = cool; ctx.fillRect(0, -170, 240, 320);
+
+  // The moulded dot texture on the handles. A REGULAR offset lattice, not
+  // random speckle: scattered dots read as dust on the paper, a lattice reads
+  // as a manufactured surface finish, which is the whole point of drawing it.
+  for (let row = 0, gy = 44; gy < 136; gy += 5, row++) {
+    for (let gx = -210 + (row & 1 ? 2.5 : 0); gx < 212; gx += 5) {
+      const fade = clamp01((gy - 44) / 46) * clamp01((Math.abs(gx) - 108) / 40);
+      if (fade <= 0.06) continue;
+      ctx.fillStyle = rgba(HEX.shadowTint, 0.1 * fade);
+      ctx.beginPath(); ctx.arc(gx, gy, 1.15, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  // Parting seam of the two shell halves, following the silhouette inboard.
+  ctx.save();
+  ctx.translate(0, 3); ctx.scale(0.962, 0.955);
+  tracePath(ctx, BODY);
+  ctx.strokeStyle = rgba(INK_SOFT, 0.18); ctx.lineWidth = 1.3; ctx.stroke();
+  ctx.restore();
+
+  // Occlusion where the handles tuck under the plate, and a faint cool bounce
+  // off the table into their undersides. Both stay subtle — the shell is the
+  // lightest value in the frame and must not turn muddy.
+  const tuck = ctx.createLinearGradient(0, -40, 0, 72);
+  tuck.addColorStop(0, rgba(HEX.shadowTint, 0));
+  tuck.addColorStop(0.45, rgba(HEX.shadowTint, 0.26));
+  tuck.addColorStop(1, rgba(HEX.shadowTint, 0));
+  ctx.fillStyle = tuck; ctx.fillRect(-222, -40, 444, 112);
+  const bounce = ctx.createLinearGradient(0, 138, 0, 86);
+  bounce.addColorStop(0, rgba(HEX.skyBounce, 0.2));
+  bounce.addColorStop(1, rgba(HEX.skyBounce, 0));
+  ctx.fillStyle = bounce; ctx.fillRect(-222, 86, 444, 56);
+  ctx.restore();
+
+  // --- black face plate (the DualSense two-tone) -------------------------
+  ctx.save();
+  tracePath(ctx, BODY); ctx.clip();
+  tracePath(ctx, PLATE);
+  const plate = ctx.createLinearGradient(-150, -150, 170, 90);
+  plate.addColorStop(0, '#514b78');
+  plate.addColorStop(0.5, '#3b3559');
+  plate.addColorStop(1, '#2b2743');
+  // Drop the plate into the shell: an occlusion halo outside its edge and a
+  // catch-light along it. Without both, the plate's lower lobes merge into the
+  // handles and the two-tone moulding stops reading as two parts.
+  ctx.save();
+  ctx.shadowColor = rgba('#2a2440', 0.55);
+  ctx.shadowBlur = 14; ctx.shadowOffsetY = 4;
+  ctx.fillStyle = plate; ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = plate; ctx.fill();
+  ctx.strokeStyle = rgba(HEX.cloudLit, 0.3); ctx.lineWidth = 1.6; ctx.stroke();
+  // cool bounce along the plate's lower lip keeps it from going dead flat
+  const lip = ctx.createLinearGradient(0, 20, 0, 100);
+  lip.addColorStop(0, rgba(HEX.skyBounce, 0));
+  lip.addColorStop(1, rgba(HEX.skyBounce, 0.16));
+  ctx.fillStyle = lip; ctx.fill();
+  ctx.restore();
+
+  // --- touchpad + light strip --------------------------------------------
+  const tpv = down('touchpad');
+  {
+    const t = PAD.touchpad;
+    ctx.save();
+    // The player-colour light bar is TWO strips down the flanks of the
+    // touchpad, not a ring around it. Ringing it (as earlier passes did) reads
+    // as a backlit screen and makes the touchpad the loudest thing on the page.
+    for (const sx of [-1, 1]) {
+      const bx = sx < 0 ? t.x - 8 : t.x + t.w + 3;
+      glow(ctx, bx + 2.5, t.y + t.h * 0.5, 26, COOL, 0.18);
+      const lg = ctx.createLinearGradient(0, t.y, 0, t.y + t.h);
+      lg.addColorStop(0, rgba(COOL, 0.25));
+      lg.addColorStop(0.5, rgba(COOL, 0.85));
+      lg.addColorStop(1, rgba(COOL, 0.25));
+      ctx.fillStyle = lg;
+      roundRect(ctx, bx, t.y + 4, 5, t.h - 8, 2.5); ctx.fill();
+    }
+
+    const tg = ctx.createLinearGradient(t.x, t.y, t.x + t.w, t.y + t.h);
+    if (tpv > 0.5) { tg.addColorStop(0, rgba(COOL, 0.42)); tg.addColorStop(1, rgba(VIOLET, 0.5)); }
+    else { tg.addColorStop(0, '#544d76'); tg.addColorStop(1, '#3d3860'); }
+    ctx.fillStyle = tg;
+    roundRect(ctx, t.x, t.y, t.w, t.h, 11); ctx.fill();
+    ctx.strokeStyle = rgba(PAPER, 0.2); ctx.lineWidth = 1.4;
+    roundRect(ctx, t.x, t.y, t.w, t.h, 11); ctx.stroke();
+    if (tpv > 0.5) {
+      // A finger contact, not a lamp. Earlier passes drew a big opaque disc
+      // here and it became the brightest thing on the page — the eye went to
+      // the touchpad instead of to the mapping, which is the actual subject.
+      glow(ctx, t.x + t.w * 0.5, t.y + t.h * 0.5, 78, COOL, 0.1);
+      const fx = t.x + t.w * 0.62, fy = t.y + t.h * 0.58;
+      ctx.fillStyle = rgba(PAPER, 0.42);
+      ctx.beginPath(); ctx.arc(fx, fy, 7, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = rgba(PAPER, 0.5); ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.arc(fx, fy, 12.5, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = rgba(PAPER, 0.2); ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(fx, fy, 19, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // --- create / options ---------------------------------------------------
+  for (const [key, name, v] of [['create', 'share', down('share')],
+                                ['options', 'options', down('options')]]) {
+    const c = PAD[key], w = 13, h = 19, sx = key === 'options' ? 1 : -1;
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    ctx.fillStyle = v > 0.5 ? rgba(LIME, 0.96) : rgba('#a49dc0', 0.95);
+    ctx.beginPath();
+    ctx.moveTo(-w / 2 - sx * 1.5, -h / 2); ctx.lineTo(w / 2 - sx * 1.5, -h / 2 + 3);
+    ctx.lineTo(w / 2 + sx * 1.5, h / 2); ctx.lineTo(-w / 2 + sx * 1.5, h / 2 - 3);
+    ctx.closePath(); ctx.fill();
+    if (v > 0.5) glow(ctx, 0, 0, 34, LIME, 0.45);
+    ctx.strokeStyle = rgba(INK, 0.35); ctx.lineWidth = 1.1; ctx.stroke();
+    ctx.restore();
+  }
+
+  // --- d-pad --------------------------------------------------------------
+  {
+    const d = PAD.dpad;
+    const dirs = [['up', 0, -1], ['down', 0, 1], ['left', -1, 0], ['right', 1, 0]];
+    ctx.save();
+    ctx.fillStyle = rgba('#282442', 0.5);
+    ctx.beginPath(); ctx.arc(d.x, d.y, d.arm + d.thick * 0.85, 0, Math.PI * 2); ctx.fill();
+    for (const [name, dx, dy] of dirs) {
+      const v = down(name);
+      ctx.save();
+      ctx.translate(d.x + dx * (d.arm * 0.68), d.y + dy * (d.arm * 0.68));
+      const w = dx ? d.arm * 1.45 : d.thick, h = dy ? d.arm * 1.45 : d.thick;
+      ctx.fillStyle = v > 0.5 ? rgba(AMBER, 0.97) : rgba('#e6dcd0', 0.95);
+      roundRect(ctx, -w / 2, -h / 2, w, h, 5); ctx.fill();
+      if (v > 0.5) glow(ctx, 0, 0, 40, AMBER, 0.45);
+      ctx.strokeStyle = rgba(INK, 0.34); ctx.lineWidth = 1.3;
+      roundRect(ctx, -w / 2, -h / 2, w, h, 5); ctx.stroke();
+      ctx.fillStyle = rgba(INK, 0.42);
+      ctx.beginPath();
+      const a = 4.6, o = 6;
+      ctx.moveTo(dx * o * 1.5, dy * o * 1.5);
+      ctx.lineTo(dx * o * 0.2 - (dy ? a : 0), dy * o * 0.2 - (dx ? a : 0));
+      ctx.lineTo(dx * o * 0.2 + (dy ? a : 0), dy * o * 0.2 + (dx ? a : 0));
+      ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // --- face buttons -------------------------------------------------------
+  {
+    const f = PAD.face;
+    const set = [
+      ['triangle', 0, -1, LIME], ['circle', 1, 0, RED],
+      ['cross', 0, 1, COOL], ['square', -1, 0, HOT],
+    ];
+    for (const [name, dx, dy, col] of set) {
+      const v = down(name);
+      ctx.save();
+      ctx.translate(f.x + dx * f.R, f.y + dy * f.R);
+      ctx.fillStyle = v > 0.5 ? rgba(col, 0.94) : rgba('#645c8c', 0.95);
+      ctx.beginPath(); ctx.arc(0, 0, f.r, 0, Math.PI * 2); ctx.fill();
+      if (v > 0.5) glow(ctx, 0, 0, 54, col, 0.42);
+      ctx.strokeStyle = rgba(PAPER, v > 0.5 ? 0.6 : 0.26); ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.arc(0, 0, f.r, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = v > 0.5 ? rgba(PAPER, 0.97) : rgba(col, 0.92);
+      ctx.lineWidth = 2.4; ctx.lineJoin = 'round';
+      faceSymbol(ctx, name, f.r * 0.44);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // --- sticks -------------------------------------------------------------
+  {
+    const rax = (slot && slot.rightAxes) || [2, 3];
+    const conf = [
+      ['L3', PAD.stickL, axis(0), axis(1), down('l3')],
+      ['R3', PAD.stickR, axis(rax[0]), axis(rax[1]), down('r3')],
+    ];
+    for (const [name, pos, ax, ay, pressed] of conf) {
+      const well = PAD.well, cap = PAD.cap, reach = PAD.reach;
+      ctx.save();
+      ctx.translate(pos.x, pos.y);
+      // A recess reads as a recess only if its floor is DARKER than the panel
+      // around it and its far rim catches light. v13 made the well lighter than
+      // the plate and the sticks vanished into the moulding.
+      const wg = ctx.createRadialGradient(-6, -8, 3, 0, 0, well);
+      wg.addColorStop(0, '#1c1832'); wg.addColorStop(0.75, '#241f3e');
+      wg.addColorStop(1, '#453e6a');
+      ctx.fillStyle = wg;
+      ctx.beginPath(); ctx.arc(0, 0, well, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = rgba(HEX.cloudLit, 0.16); ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.arc(0, 0, well - 0.7, Math.PI * 0.15, Math.PI * 0.85);
+      ctx.stroke();
+
+      // The conditioning geometry drawn to scale INSIDE the well: an indigo
+      // disc for the radial deadzone, a warm dashed ring at saturation. A
+      // reader can see at a glance that the dead region is a circle, not the
+      // plus-shape a per-axis deadzone would carve out.
+      ctx.fillStyle = rgba(HEX.shadowTint, 0.5);
+      ctx.beginPath(); ctx.arc(0, 0, reach * STICK_DEADZONE, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = rgba(COOL, 0.75); ctx.lineWidth = 1.3;
+      ctx.beginPath(); ctx.arc(0, 0, reach * STICK_DEADZONE, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([3.5, 3.5]);
+      ctx.strokeStyle = rgba(VIOLET, 0.55); ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(0, 0, reach * STICK_SATURATION, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Raw hardware deflection vs the value the vehicle is actually handed.
+      const rawM = Math.hypot(ax, ay);
+      stickVector(ax, ay, _padStick);
+      const dx = _padStick.x * reach, dy = _padStick.y * reach;
+      if (rawM > 0.02) {
+        const ux = (ax / rawM) * reach * Math.min(rawM, 1);
+        const uy = (ay / rawM) * reach * Math.min(rawM, 1);
+        // Warm dashed spoke + hollow pip = where the hardware actually is.
+        ctx.strokeStyle = rgba(AMBER, 0.65); ctx.lineWidth = 1.8;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(ux, uy); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = rgba(AMBER, 0.95);
+        ctx.beginPath(); ctx.arc(ux, uy, 4.6, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = rgba('#191533', 0.95);
+        ctx.beginPath(); ctx.arc(ux, uy, 2, 0, Math.PI * 2); ctx.fill();
+        // Solid magenta spoke = the value the vehicle is handed after the
+        // deadzone rescale and the 1.6 curve. The gap between the two IS the
+        // conditioning, which is the single most useful thing on this diagram.
+        if (_padStick.magnitude > 0.001) {
+          ctx.strokeStyle = rgba(HOT, 0.9); ctx.lineWidth = 3.4;
+          ctx.lineCap = 'round';
+          ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(dx, dy); ctx.stroke();
+        }
+      }
+
+      ctx.save();
+      ctx.translate(dx, dy);
+      ctx.shadowColor = rgba('#241f3c', 0.55);
+      ctx.shadowBlur = 8; ctx.shadowOffsetY = 3;
+      const cg = ctx.createRadialGradient(-cap * 0.35, -cap * 0.42, cap * 0.12, 0, 0, cap);
+      if (pressed > 0.5) { cg.addColorStop(0, rgba(HOT, 0.95)); cg.addColorStop(1, rgba(VIOLET, 0.9)); }
+      else { cg.addColorStop(0, '#f7eedd'); cg.addColorStop(0.58, '#d3c8d2'); cg.addColorStop(1, '#8e87ab'); }
+      ctx.fillStyle = cg;
+      ctx.beginPath(); ctx.arc(0, 0, cap, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.strokeStyle = rgba(INK, 0.45); ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.arc(0, 0, cap, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = rgba(INK, 0.62);
+      ctx.font = '700 9.5px ' + FONT_DISPLAY;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(name, 0, 0.5);
+      ctx.restore();
+
+      // raw → conditioned, on its own chip: the strip under a stick well spans
+      // the plate edge and the light shell, so unbacked text is half-legible.
+      const readout = `${rawM.toFixed(2)}→${_padStick.magnitude.toFixed(2)}`;
+      ctx.font = '600 11px ' + FONT_MONO;
+      const rw = ctx.measureText(readout).width + 12;
+      // Nudged outboard: the plate's lower lobe is deepest away from the notch,
+      // so a centred chip hangs off the silhouette into the light shell.
+      const rcx = pos.x < 0 ? -20 : 20;
+      ctx.fillStyle = rgba('#191533', 0.8);
+      roundRect(ctx, rcx - rw / 2, well + 1, rw, 16, 8); ctx.fill();
+      ctx.strokeStyle = rgba(HEX.sunWarm, 0.32); ctx.lineWidth = 1;
+      roundRect(ctx, rcx - rw / 2, well + 1, rw, 16, 8); ctx.stroke();
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = rgba(HEX.sunCore, 0.9);
+      ctx.fillText(readout, rcx, well + 9.5);
+      ctx.restore();
+    }
+  }
+
+  // --- PS button ----------------------------------------------------------
+  ctx.save();
+  const ps = PAD.ps;
+  ctx.fillStyle = rgba('#cfc6d6', 0.9);
+  ctx.beginPath(); ctx.arc(ps.x, ps.y, ps.r, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = rgba(INK_SOFT, 0.45); ctx.lineWidth = 1.3;
+  ctx.beginPath(); ctx.arc(ps.x, ps.y, ps.r, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = rgba(INK_SOFT, 0.85);
+  ctx.font = '700 10px ' + FONT_DISPLAY;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('PS', ps.x, ps.y + 0.5);
+  ctx.restore();
+
+  ctx.restore();
+}
+
+/**
+ * Key to the diagram's own notation. Without it the two spokes inside a stick
+ * well and the amber column inside a trigger are just decoration; with it the
+ * picture states the whole conditioning pipeline in one line.
+ */
+function padLegend(cx, y) {
+  // Two short rows rather than one long strip: a single line wide enough to
+  // hold all four entries runs straight through the left-hand callout gutter.
+  const rows = [
+    [['pip', AMBER, 'raw hardware'], ['spoke', HOT, 'after deadzone + ^1.6 curve']],
+    [['disc', HEX.shadowTint, 'circular dead zone'], ['column', WARM, 'analogue trigger pull']],
+  ];
+  ctx.save();
+  ctx.font = '500 11.5px ' + FONT_UI;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  const gap = 26, swatch = 20;
+  rows.forEach((items, ri) => legendRow(items, cx, y + ri * 21, gap, swatch));
+  ctx.restore();
+}
+
+function legendRow(items, cx, y, gap, swatch) {
+  let total = -gap;
+  for (const [, , text] of items) total += swatch + 6 + ctx.measureText(text).width + gap;
+  let x = cx - total / 2;
+  for (const [kind, col, text] of items) {
+    ctx.strokeStyle = rgba(col, 0.92);
+    ctx.fillStyle = rgba(col, 0.92);
+    ctx.lineCap = 'round';
+    if (kind === 'pip') {
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([2.6, 2.6]);
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + swatch - 5, y); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath(); ctx.arc(x + swatch - 3, y, 3.4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = rgba(INK, 0.85);
+      ctx.beginPath(); ctx.arc(x + swatch - 3, y, 1.5, 0, Math.PI * 2); ctx.fill();
+    } else if (kind === 'spoke') {
+      ctx.lineWidth = 3.4;
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + swatch, y); ctx.stroke();
+    } else if (kind === 'disc') {
+      ctx.globalAlpha = 0.55;
+      ctx.beginPath(); ctx.arc(x + swatch / 2, y, 6.5, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = rgba(COOL, 0.8); ctx.lineWidth = 1.3;
+      ctx.beginPath(); ctx.arc(x + swatch / 2, y, 6.5, 0, Math.PI * 2); ctx.stroke();
+    } else {
+      const g = ctx.createLinearGradient(0, y - 7, 0, y + 7);
+      g.addColorStop(0, rgba(AMBER, 0.95));
+      g.addColorStop(1, rgba(WARM, 0.88));
+      ctx.fillStyle = g;
+      roundRect(ctx, x + 3, y - 7, swatch - 6, 14, 3); ctx.fill();
+      ctx.strokeStyle = rgba(INK_SOFT, 0.5); ctx.lineWidth = 1;
+      roundRect(ctx, x + 3, y - 7, swatch - 6, 14, 3); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = rgba(INK_SOFT, 0.88);
+    ctx.fillText(text, x + swatch + 6, y + 0.5);
+    x += swatch + 6 + ctx.measureText(text).width + gap;
+  }
+}
+
+/** Callouts: label → leader line → the control it names. */
+/** [action, label, target x, target y] — targets are in PAD local space. */
+const CALLOUTS_L = [
+  ['brake', 'Brake — analogue', -142, -215],
+  ['lookBack', 'Look back', -190, -176],
+  ['camToggle', 'Camera cycle', -58, -92],
+  ['dpad', 'Menu navigate', -144, -70],
+  ['steer', 'Steer — radial dz', -118, 38],
+];
+const CALLOUTS_R = [
+  ['throttle', 'Throttle — analogue', 142, -215],
+  ['boost', 'Boost', 190, -176],
+  ['pause', 'Pause', 96, -126],
+  ['horn', 'Horn', 120, -104],
+  ['handbrake', 'Handbrake', 86, -70],
+  ['reset', 'Reset car', 154, -70],
+  ['throttleAlt', 'Throttle (hold)', 120, -36],
+  ['photo', 'Photo / look', 118, 38],
+];
+
+/**
+ * Leader lines are drawn in a pass BEFORE the controller so they run behind the
+ * shell. Drawn on top they crossed the body and each other and turned the
+ * diagram into spaghetti; behind, the eye reads them as tucking under the pad
+ * and only the label and the endpoint pip remain visible.
+ */
+function calloutLeader(lx, ly, tx, ty, align) {
+  ctx.save();
+  const sx = align === 'right' ? lx + 6 : lx - 6;
+  ctx.beginPath();
+  ctx.moveTo(sx, ly);
+  ctx.bezierCurveTo((sx + tx) / 2, ly, (sx + tx) / 2, ty, tx, ty);
+  ctx.strokeStyle = rgba(HEX.roofRust, 0.5);
+  ctx.lineWidth = 1.4; ctx.setLineDash([5, 4]); ctx.lineCap = 'butt';
+  ctx.stroke();
+  ctx.restore();
+}
+
+function calloutLabel(lx, ly, tx, ty, glyph, text, align, live) {
+  ctx.save();
+  ctx.font = '700 15px ' + FONT_DISPLAY;
+  const gw = ctx.measureText(glyph).width + 16;
+  const bx = align === 'right' ? lx - gw : lx;
+  // A callout whose control is being pressed right now lights up, so the map
+  // doubles as the live readout instead of being static decoration.
+  if (live) glow(ctx, bx + gw / 2, ly, 34, WARM, 0.42);
+  ctx.fillStyle = live ? rgba(HEX.roofRust, 0.95) : rgba(INK, 0.9);
+  roundRect(ctx, bx, ly - 12, gw, 24, 6); ctx.fill();
+  ctx.fillStyle = rgba(HEX.sunCore, 0.96);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(glyph, bx + gw / 2, ly + 1);
+
+  ctx.font = (live ? '600 13px ' : '500 13px ') + FONT_UI;
+  ctx.fillStyle = rgba(live ? INK : INK_SOFT, live ? 0.95 : 0.9);
+  ctx.textAlign = align === 'right' ? 'right' : 'left';
+  ctx.fillText(text, align === 'right' ? bx - 8 : bx + gw + 8, ly + 1);
+
+  // The pip sits on top of the shell — it is what anchors the label to a part.
+  ctx.fillStyle = rgba(HEX.sunCore, 0.9);
+  ctx.beginPath(); ctx.arc(tx, ty, 3.4, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = rgba(HEX.roofRust, 0.9); ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(tx, ty, 3.4, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------------------
+// view: layout
+// ---------------------------------------------------------------------------
+
+function drawLayout() {
+  const st = input.stateFor(0);
+  const slot = input.padInfo(0);
+  const pads = gamepadSource();
+  const pad = slot.index >= 0 ? pads[slot.index] : null;
+  const glyphs = GLYPHS[slot.index >= 0 ? slot.layout : 'keyboard'] || GLYPHS.standard;
+
+  const p = panel(26, 84, 986, H - 112, `${glyphs.name} — button map`, 'pad-panel');
+
+  // Reserve gutters wide enough for the longest callout text, then size the pad
+  // to whatever is left — the diagram must never crowd its own labels.
+  const leftX = p.x + 172, rightX = p.x + p.w - 196;
+  const scale = Math.min(1.4, (rightX - leftX - 44) / (PAD.halfW * 2));
+  // Centre on the artwork's own bounds, not on y=0 — the triggers sit high and
+  // the grips hang low, so y=0 is nowhere near the centroid.
+  const cx = p.x + p.w * 0.5;
+  const cy = p.y + p.h * 0.5 - 26 - ((PAD.top + PAD.bottom) * 0.5) * scale;
+
+  // Which control each callout names is lit live, so the map doubles as a
+  // readout. Taps (reset/pause/camToggle) are edge-triggered in the InputState
+  // and would strobe for one frame, so those read the raw button instead.
+  const btns = (pad && pad.buttons) || [];
+  const bmap = slot.map || {};
+  const padDown = (n) => {
+    const i = bmap[n];
+    const b = i !== undefined && btns[i];
+    return !!b && (b.pressed || b.value > 0.5);
+  };
+  const anyDpad = padDown('up') || padDown('down') || padDown('left') || padDown('right');
+  const LIVE = {
+    throttle: st.throttle > 0.02, brake: st.brake > 0.02,
+    boost: st.boost > 0.02, handbrake: st.handbrake > 0.02,
+    steer: Math.abs(st.steer) > 0.02, lookBack: st.lookBack, horn: st.horn,
+    camToggle: padDown('touchpad'), pause: padDown('options'),
+    reset: padDown('circle'), throttleAlt: padDown('cross'),
+    dpad: anyDpad, photo: padDown('r3') || Math.abs(st.camX) + Math.abs(st.camY) > 0.02,
+  };
+
+  const toScreen = (x, y) => [cx + x * scale, cy + y * scale];
+  const spanL = p.h - 220, spanR = p.h - 192;
+  const posL = (i) => p.y + 112 + spanL * (i / (CALLOUTS_L.length - 1));
+  const posR = (i) => p.y + 96 + spanR * (i / (CALLOUTS_R.length - 1));
+
+  // Pass 1: leaders, so the shell paints over them.
+  CALLOUTS_L.forEach(([, , ax, ay], i) => {
+    const [tx, ty] = toScreen(ax, ay);
+    calloutLeader(leftX, posL(i), tx, ty, 'right');
+  });
+  CALLOUTS_R.forEach(([, , ax, ay], i) => {
+    const [tx, ty] = toScreen(ax, ay);
+    calloutLeader(rightX, posR(i), tx, ty, 'left');
+  });
+
+  drawPad(cx, cy, scale, st, pad, slot);
+
+  // Pass 2: labels and endpoint pips, on top of everything.
+  CALLOUTS_L.forEach(([action, text, ax, ay], i) => {
+    const [tx, ty] = toScreen(ax, ay);
+    calloutLabel(leftX, posL(i), tx, ty, glyphs[action] || glyphs.dpad, text,
+      'right', !!LIVE[action]);
+  });
+  CALLOUTS_R.forEach(([action, text, ax, ay], i) => {
+    const [tx, ty] = toScreen(ax, ay);
+    calloutLabel(rightX, posR(i), tx, ty, glyphs[action] || '?', text,
+      'left', !!LIVE[action]);
+  });
+
+  padLegend(cx, cy + 158 * scale);
+  keycapStrip(cx, p.y + p.h - 72, p.w - 360);
+
+  // ---- raw pad panel ----------------------------------------------------
+  const rp = panel(1030, 84, W - 1056, 396, 'raw gamepad', 'raw-panel');
+  let y = rp.iy;
+  ctx.font = '500 12px ' + FONT_MONO;
+  ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+
+  const rows = [
+    ['id', pad ? pad.id : '— none —'],
+    ['mapping', pad ? (pad.mapping || '(non-standard)') : '—'],
+    ['layout', slot.index >= 0 ? slot.layout : '—'],
+    ['slot', slot.index >= 0 ? `pad ${slot.index} → player 0` : 'unseated'],
+    ['pads', String(input.gamepadCount)],
+    ['device', input.primaryDevice],
+    ['trigger axes', pad ? slot.triggerAxes.join(', ') : '—'],
+    ['right axes', pad ? slot.rightAxes.join(', ') : '—'],
+  ];
+  for (const [k, v] of rows) {
+    ctx.fillStyle = rgba(INK_SOFT, 0.62);
+    ctx.fillText(k, rp.ix, y);
+    ctx.fillStyle = rgba(INK, 0.9);
+    const text = String(v);
+    // wrap the long id string
+    if (ctx.measureText(text).width > rp.iw - 96) {
+      const words = text.split(' ');
+      let line = '', yy = y;
+      for (const w of words) {
+        const t = line ? line + ' ' + w : w;
+        if (ctx.measureText(t).width > rp.iw - 96) { ctx.fillText(line, rp.ix + 96, yy); line = w; yy += 15; }
+        else line = t;
+      }
+      ctx.fillText(line, rp.ix + 96, yy);
+      y = yy;
+    } else {
+      ctx.fillText(text, rp.ix + 96, y);
+    }
+    y += 20;
+  }
+
+  y += 6;
+  ctx.font = '600 11px ' + FONT_UI;
+  ctx.fillStyle = rgba(INK_SOFT, 0.7);
+  ctx.fillText('AXES (raw)', rp.ix, y);
+  y += 12;
+  const nax = pad ? pad.axes.length : 4;
+  for (let i = 0; i < Math.min(nax, 6); i++) {
+    const v = pad ? pad.axes[i] : 0;
+    const bw = rp.iw - 40;
+    ctx.font = '500 11px ' + FONT_MONO;
+    ctx.fillStyle = rgba(INK_SOFT, 0.8);
+    ctx.fillText(String(i), rp.ix, y + 9);
+    const bx = rp.ix + 14;
+    ctx.fillStyle = rgba(HEX.shadowTint, 0.14);
+    roundRect(ctx, bx, y, bw, 11, 5.5); ctx.fill();
+    const mid = bx + bw / 2;
+    ctx.strokeStyle = rgba(INK_SOFT, 0.4); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(mid, y - 1); ctx.lineTo(mid, y + 12); ctx.stroke();
+    const fw = (bw / 2) * Math.min(1, Math.abs(v));
+    ctx.fillStyle = rgba(v < 0 ? COOL : WARM, 0.9);
+    roundRect(ctx, v < 0 ? mid - fw : mid, y + 1, Math.max(fw, 1.5), 9, 4.5); ctx.fill();
+    ctx.fillStyle = rgba(INK, 0.75);
+    ctx.textAlign = 'right';
+    ctx.fillText(v.toFixed(2), rp.ix + rp.iw, y + 9);
+    ctx.textAlign = 'left';
+    y += 16;
+  }
+
+  y += 8;
+  ctx.font = '600 11px ' + FONT_UI;
+  ctx.fillStyle = rgba(INK_SOFT, 0.7);
+  ctx.fillText('BUTTONS', rp.ix, y);
+  y += 10;
+  const nb = pad ? pad.buttons.length : 18;
+  const cellW = (rp.iw - 8) / 9;
+  for (let i = 0; i < nb; i++) {
+    const col = i % 9, row = (i / 9) | 0;
+    const b = pad ? pad.buttons[i] : null;
+    const on = b && (b.pressed || b.value > 0.5);
+    const part = b && b.value > 0.02 && !on;
+    const bx = rp.ix + col * cellW, by = y + row * 26;
+    ctx.fillStyle = on ? rgba(HOT, 0.88) : part ? rgba(AMBER, 0.55) : rgba(INK_SOFT, 0.1);
+    roundRect(ctx, bx, by, cellW - 4, 22, 5); ctx.fill();
+    ctx.strokeStyle = rgba(INK_SOFT, on ? 0.7 : 0.28); ctx.lineWidth = 1;
+    roundRect(ctx, bx, by, cellW - 4, 22, 5); ctx.stroke();
+    ctx.fillStyle = on ? rgba(PAPER, 0.95) : rgba(INK_SOFT, 0.75);
+    ctx.font = '500 10px ' + FONT_MONO;
+    ctx.textAlign = 'center';
+    ctx.fillText(String(i), bx + (cellW - 4) / 2, by + 14);
+    ctx.textAlign = 'left';
+  }
+
+  // ---- resolved InputState ----------------------------------------------
+  const sp = panel(1030, 496, W - 1056, H - 524, 'resolved InputState', 'state-panel');
+  let sy = sp.iy + 8;
+  const ms = 34;
+  meter(sp.ix, sy, sp.iw, 13, st.throttle, HEX.grassMid, 'throttle'); sy += ms;
+  meter(sp.ix, sy, sp.iw, 13, st.brake, RED, 'brake'); sy += ms;
+  meter(sp.ix, sy, sp.iw, 13, st.steer, COOL, 'steer', { signed: true }); sy += ms;
+  meter(sp.ix, sy, sp.iw, 13, st.handbrake, HOT, 'handbrake'); sy += ms;
+  meter(sp.ix, sy, sp.iw, 13, st.boost, WARM, 'boost'); sy += ms;
+  meter(sp.ix, sy, sp.iw * 0.46, 13, st.camX, VIOLET, 'camX', { signed: true });
+  meter(sp.ix + sp.iw * 0.54, sy, sp.iw * 0.46, 13, st.camY, VIOLET, 'camY', { signed: true });
+  sy += ms;
+
+  let px = sp.ix;
+  const flags = [
+    ['lookBack', st.lookBack, COOL], ['reset', st.reset, RED],
+    ['horn', st.horn, AMBER], ['camToggle', st.camToggle, VIOLET],
+    ['pause', st.pause, HEX.roofRust], ['photo', st.photo, LIME],
+  ];
+  for (const [name, on, col] of flags) {
+    const w = pill(px, sy, name, on, col) + 6;
+    px += w;
+    if (px > sp.ix + sp.iw - 70) { px = sp.ix; sy += 26; }
+  }
+  sy += 30;
+  ctx.font = '600 11px ' + FONT_UI;
+  ctx.fillStyle = rgba(INK_SOFT, 0.7);
+  ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+  ctx.fillText('UI (edge-triggered, repeats while held)', sp.ix, sy);
+  sy += 8;
+  px = sp.ix;
+  for (const [name, on] of [['up', st.ui.up], ['down', st.ui.down], ['left', st.ui.left],
+    ['right', st.ui.right], ['confirm', st.ui.confirm], ['back', st.ui.back]]) {
+    px += pill(px, sy, name, on, HEX.grassMid) + 6;
+  }
+  sy += 32;
+  ctx.font = '500 11px ' + FONT_MONO;
+  ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+  ctx.fillStyle = rgba(INK_SOFT, 0.72);
+  ctx.fillText(`device: ${st.device}   pad: ${st.gamepadIndex === null ? '—' : st.gamepadIndex}`
+    + `   layout: ${st.layout}`, sp.ix, sy);
+  sy += 18;
+  ctx.fillText(`keys: ${keyLabel(DEFAULT_BINDINGS.throttle[0])}/`
+    + `${keyLabel(DEFAULT_BINDINGS.brake[0])}/${keyLabel(DEFAULT_BINDINGS.steerLeft[0])}/`
+    + `${keyLabel(DEFAULT_BINDINGS.steerRight[0])}  boost ${keyLabel(DEFAULT_BINDINGS.boost[0])}`
+    + `  handbrake ${keyLabel(DEFAULT_BINDINGS.handbrake[0])}`, sp.ix, sy);
+
+  if (!CAPTURE.enabled) {
+    ctx.font = '500 11px ' + FONT_UI;
+    ctx.fillStyle = rgba(INK_SOFT, 0.6);
+    ctx.textAlign = 'right';
+    ctx.fillText('press 2 for curves · 1 for layout', W - 30, H - 12);
+    ctx.textAlign = 'left';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// view: curves
+// ---------------------------------------------------------------------------
+
+function plotFrame(x, y, w, h, xr, yr, xlab, ylab, seed) {
+  ctx.save();
+  ctx.fillStyle = rgba(PAPER, 0.55);
+  ctx.fillRect(x, y, w, h);
+  // grid — cool, low contrast
+  ctx.strokeStyle = rgba(HEX.shadowTint, 0.16);
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 8; i++) {
+    const gx = x + (w * i) / 8, gy = y + (h * i) / 8;
+    ctx.globalAlpha = i % 2 ? 0.5 : 1;
+    ctx.beginPath(); ctx.moveTo(gx, y); ctx.lineTo(gx, y + h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, gy); ctx.lineTo(x + w, gy); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+  inkFrame(x, y, w, h, seed, INK_SOFT, 1.4, 1.0);
+
+  ctx.save();
+  ctx.font = '500 10px ' + FONT_MONO;
+  ctx.fillStyle = rgba(INK_SOFT, 0.75);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (let i = 0; i <= 4; i++) {
+    const t = i / 4;
+    ctx.fillText(lerp(xr[0], xr[1], t).toFixed(2), x + w * t, y + h + 6);
+  }
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (let i = 0; i <= 4; i++) {
+    const t = i / 4;
+    // `+ 0` kills the "-0.00" that a negative-zero midpoint would print.
+    ctx.fillText((lerp(yr[1], yr[0], t) + 0).toFixed(2), x - 6, y + h * t);
+  }
+  ctx.font = '600 11px ' + FONT_UI;
+  ctx.fillStyle = rgba(INK, 0.8);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  ctx.fillText(xlab, x + w / 2, y + h + 22);
+  ctx.save();
+  ctx.translate(x - 40, y + h / 2); ctx.rotate(-Math.PI / 2);
+  ctx.fillText(ylab, 0, 0);
+  ctx.restore();
+  ctx.restore();
+
+  return {
+    x, y, w, h,
+    px: (v) => x + ((v - xr[0]) / (xr[1] - xr[0])) * w,
+    py: (v) => y + h - ((v - yr[0]) / (yr[1] - yr[0])) * h,
+  };
+}
+
+/**
+ * A hatched exclusion band. A flat tint alone reads as a rendering artefact;
+ * diagonal hatching reads as "nothing lives in here", which is the point.
+ */
+function hatchBand(P, x0, x1) {
+  const bx = P.px(x0), bw = P.px(x1) - P.px(x0);
+  ctx.save();
+  ctx.fillStyle = rgba(HEX.shadowTint, 0.14);
+  ctx.fillRect(bx, P.y, bw, P.h);
+  ctx.beginPath(); ctx.rect(bx, P.y, bw, P.h); ctx.clip();
+  ctx.strokeStyle = rgba(HEX.shadowTint, 0.3); ctx.lineWidth = 1;
+  for (let hx = -P.h; hx < bw; hx += 7) {
+    ctx.beginPath();
+    ctx.moveTo(bx + hx, P.y + P.h); ctx.lineTo(bx + hx + P.h, P.y);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/** A brush-stroked function trace: wide translucent bleed + crisp nib. */
+function trace(P, fn, from, to, color, lw = 3) {
+  ctx.save();
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  ctx.beginPath();
+  const N = 420;
+  for (let i = 0; i <= N; i++) {
+    const t = from + (to - from) * (i / N);
+    const px = P.px(t), py = P.py(fn(t));
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.strokeStyle = rgba(color, 0.16); ctx.lineWidth = lw * 3.2; ctx.stroke();
+  ctx.strokeStyle = rgba(color, 0.95); ctx.lineWidth = lw; ctx.stroke();
+  ctx.restore();
+}
+
+/** `dy` nudges the label off the curve; the side auto-flips near the frame edge. */
+function marker(P, x, y, label, color, dy = -10) {
+  ctx.save();
+  const sx = P.px(x), sy = P.py(y);
+  ctx.fillStyle = rgba(color, 0.95);
+  ctx.beginPath(); ctx.arc(sx, sy, 4.2, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = rgba(PAPER, 0.9); ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(sx, sy, 4.2, 0, Math.PI * 2); ctx.stroke();
+  if (label) {
+    ctx.font = '500 10.5px ' + FONT_MONO;
+    const tw = ctx.measureText(label).width;
+    const flip = sx + 10 + tw > P.x + P.w - 4;
+    const lx = flip ? sx - 10 - tw : sx + 10;
+    // Keep the chip inside the plot frame — a label that escapes the axes
+    // collides with the panel title and reads as a rendering bug.
+    const ly = Math.min(Math.max(sy + dy, P.y + 11), P.y + P.h - 11);
+    ctx.fillStyle = rgba(PAPER, 0.84);
+    roundRect(ctx, lx - 4, ly - 7, tw + 8, 14, 3); ctx.fill();
+    ctx.fillStyle = rgba(INK, 0.88);
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText(label, lx, ly);
+  }
+  ctx.restore();
+}
+
+function legend(x, y, items) {
+  ctx.save();
+  ctx.font = '500 11px ' + FONT_UI;
+  ctx.textBaseline = 'middle';
+  // Washed paper backing: a legend floating over a trace is unreadable, and a
+  // solid box would punch a hole in the painted surface.
+  let bw = 0;
+  for (const [, text] of items) bw = Math.max(bw, ctx.measureText(text).width);
+  ctx.fillStyle = rgba(PAPER, 0.82);
+  roundRect(ctx, x - 8, y - 12, bw + 42, items.length * 16 + 8, 5); ctx.fill();
+  ctx.strokeStyle = rgba(INK_SOFT, 0.16); ctx.lineWidth = 1;
+  roundRect(ctx, x - 8, y - 12, bw + 42, items.length * 16 + 8, 5); ctx.stroke();
+  let yy = y;
+  for (const [color, text] of items) {
+    ctx.strokeStyle = rgba(color, 0.95); ctx.lineWidth = 3; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x, yy); ctx.lineTo(x + 18, yy); ctx.stroke();
+    ctx.fillStyle = rgba(INK, 0.85);
+    ctx.textAlign = 'left';
+    ctx.fillText(text, x + 25, yy + 0.5);
+    yy += 16;
+  }
+  ctx.restore();
+}
+
+/** Pre-simulate the keyboard smoothing so the trace is exact, not approximate. */
+function smoothingTrace(attack, release, holdFor, total, dt = 1 / 240) {
+  const pts = [];
+  let v = 0;
+  for (let t = 0; t <= total; t += dt) {
+    v = approach(v, t < holdFor ? 1 : 0, attack, release, dt);
+    pts.push([t, v]);
+  }
+  return {
+    sample(t) {
+      const i = Math.min(pts.length - 1, Math.max(0, Math.round(t / dt)));
+      return pts[i][1];
+    },
+    reach1: (() => { for (const [t, val] of pts) if (val === 1) return t; return -1; })(),
+    back0: (() => {
+      let seen = false;
+      for (const [t, val] of pts) {
+        if (t >= holdFor) { if (val === 0 && seen) return t; seen = true; }
+      }
+      return -1;
+    })(),
+  };
+}
+
+const THR_TRACE = smoothingTrace(SMOOTH.throttleAttack, SMOOTH.throttleRelease, 1.1, 2.0);
+const STEER_TRACE = smoothingTrace(SMOOTH.steerAttack, SMOOTH.steerRelease, 1.1, 2.0);
+const HB_TRACE = smoothingTrace(SMOOTH.handbrakeAttack, SMOOTH.handbrakeRelease, 1.1, 2.0);
+
+function drawCurves() {
+  const GT = 84, GH = 396;   // graph band; assertions get everything below
+
+  // ---- stick response ---------------------------------------------------
+  const p1 = panel(26, GT, 636, GH, 'left stick — radial deadzone + response', 'c1');
+  const P1 = plotFrame(p1.x + 62, p1.y + 62, p1.w - 96, p1.h - 122, [-1, 1], [-1, 1],
+    'raw axis value', 'output', 'p1');
+  ctx.save();
+  hatchBand(P1, -STICK_DEADZONE, STICK_DEADZONE);
+  ctx.fillStyle = rgba(HEX.sunWarm, 0.16);
+  ctx.fillRect(P1.px(STICK_SATURATION), P1.y, P1.px(1) - P1.px(STICK_SATURATION), P1.h);
+  ctx.fillRect(P1.px(-1), P1.y, P1.px(-STICK_SATURATION) - P1.px(-1), P1.h);
+  ctx.font = '500 10px ' + FONT_UI;
+  ctx.fillStyle = rgba(INK_SOFT, 0.85);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  ctx.fillText('dead', P1.px(0), P1.y + 5);
+  ctx.fillText('zone', P1.px(0), P1.y + 16);
+  ctx.save();
+  ctx.translate(P1.px(0.98), P1.y + P1.h * 0.34); ctx.rotate(-Math.PI / 2);
+  ctx.fillText('saturation', 0, -4);
+  ctx.restore();
+  ctx.restore();
+
+  // reference: the raw linear axis a lazy implementation ships
+  ctx.save();
+  ctx.setLineDash([6, 5]);
+  ctx.strokeStyle = rgba(INK_SOFT, 0.55); ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(P1.px(-1), P1.py(-1)); ctx.lineTo(P1.px(1), P1.py(1)); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  trace(P1, stickAxis, -1, 1, HEX.roofTerracotta, 3.4);
+  // 0.13 and 0.14 land on the same pixel, so they share one annotation.
+  marker(P1, 0.13, 0, '', COOL);
+  marker(P1, STICK_DEADZONE, 0, '0.13 & 0.14 → 0.000', COOL, -16);
+  marker(P1, 0.5, stickAxis(0.5), `0.50 → ${stickAxis(0.5).toFixed(3)}`, HEX.roofRust, -12);
+  marker(P1, 1, 1, '1.00 → 1.000', HEX.grassMid, -14);
+  marker(P1, -0.5, stickAxis(-0.5), `-0.50 → ${stickAxis(-0.5).toFixed(3)}`, HEX.roofRust, 16);
+  legend(P1.x + 14, P1.y + 34, [
+    [HEX.roofTerracotta, `sign(x)·|x|^${STICK_EXPONENT} after deadzone rescale`],
+    [INK_SOFT, 'raw linear axis (for comparison)'],
+  ]);
+
+  // ---- triggers ---------------------------------------------------------
+  const p2 = panel(676, GT, 336, GH, 'triggers L2 / R2', 'c2');
+  const P2 = plotFrame(p2.x + 58, p2.y + 62, p2.w - 92, p2.h - 122, [0, 1], [0, 1],
+    'raw trigger pull', 'output', 'p2');
+  hatchBand(P2, 0, TRIGGER_DEADZONE);
+  ctx.save();
+  ctx.setLineDash([6, 5]);
+  ctx.strokeStyle = rgba(INK_SOFT, 0.55); ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(P2.px(0), P2.py(0)); ctx.lineTo(P2.px(1), P2.py(1)); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+  trace(P2, triggerAxis, 0, 1, HEX.grassMid, 3.2);
+  marker(P2, TRIGGER_DEADZONE, 0, '0.06 → 0.000', COOL, -14);
+  marker(P2, 1, 1, 'full pull → 1.000', HEX.grassMid, -16);
+  marker(P2, 0.5, triggerAxis(0.5), `0.50 → ${triggerAxis(0.5).toFixed(3)}`, HEX.roofRust, 16);
+  legend(P2.x + 14, P2.y + 34, [
+    [HEX.grassMid, `dz ${TRIGGER_DEADZONE} · γ 1.15 · full-pull snap`],
+    [INK_SOFT, 'raw trigger value'],
+  ]);
+
+  // ---- keyboard smoothing ----------------------------------------------
+  const p3 = panel(1030, GT, W - 1056, GH, 'keyboard → analogue', 'c3');
+  const P3 = plotFrame(p3.x + 58, p3.y + 62, p3.w - 92, p3.h - 122, [0, 2], [0, 1],
+    'seconds (key held 0 → 1.1 s)', 'value', 'p3');
+  ctx.save();
+  ctx.fillStyle = rgba(HEX.sunWarm, 0.14);
+  ctx.fillRect(P3.px(0), P3.y, P3.px(1.1) - P3.px(0), P3.h);
+  ctx.font = '500 10px ' + FONT_UI;
+  ctx.fillStyle = rgba(INK_SOFT, 0.85);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  ctx.textBaseline = 'bottom';
+  ctx.fillText('key down', (P3.px(0) + P3.px(1.1)) / 2, P3.y + P3.h - 6);
+  ctx.fillText('released', (P3.px(1.1) + P3.px(2)) / 2, P3.y + P3.h - 6);
+  ctx.restore();
+  // The binary step a naive implementation would hand the tyre model. Inset
+  // from 1.0 and 0.0 by a hair: drawn exactly on the axis limits it lands on
+  // the plot frame and disappears, which is what the previous pass did.
+  ctx.save();
+  ctx.setLineDash([9, 5]);
+  ctx.strokeStyle = rgba(RED, 0.85); ctx.lineWidth = 2.2;
+  ctx.lineJoin = 'miter'; ctx.lineCap = 'butt';
+  const hi = P3.py(0.978), lo = P3.py(0.022);
+  ctx.beginPath();
+  ctx.moveTo(P3.px(0), hi); ctx.lineTo(P3.px(1.1), hi);
+  ctx.lineTo(P3.px(1.1), lo); ctx.lineTo(P3.px(2), lo);
+  ctx.stroke(); ctx.setLineDash([]);
+  ctx.restore();
+  trace(P3, (t) => HB_TRACE.sample(t), 0, 2, HOT, 2.2);
+  trace(P3, (t) => STEER_TRACE.sample(t), 0, 2, COOL, 3);
+  trace(P3, (t) => THR_TRACE.sample(t), 0, 2, HEX.roofTerracotta, 3);
+  marker(P3, THR_TRACE.reach1, 1, `1.000 @ ${THR_TRACE.reach1.toFixed(2)}s`, HEX.roofTerracotta, 20);
+  marker(P3, STEER_TRACE.back0, 0, `0 @ ${STEER_TRACE.back0.toFixed(2)}s`, COOL, -14);
+  legend(P3.x + 14, P3.y + P3.h - 76, [
+    [HEX.roofTerracotta, `throttle   attack ${SMOOTH.throttleAttack}/s · release ${SMOOTH.throttleRelease}/s`],
+    [COOL, `steer   attack ${SMOOTH.steerAttack}/s · centre ${SMOOTH.steerRelease}/s`],
+    [HOT, `handbrake   attack ${SMOOTH.handbrakeAttack}/s`],
+    [RED, 'the raw digital key we refuse to ship'],
+  ]);
+
+  // ---- assertions -------------------------------------------------------
+  const p4 = panel(26, GT + GH + 16, W - 52, H - (GT + GH + 16) - 28,
+    `assertions — ${TESTS.pass} pass, ${TESTS.fail} fail`, 'c4');
+  // Rows must not squeeze below ~14 px or the ✔ column and the detail column
+  // start touching, so the table widens instead of getting denser.
+  const cols = TESTS.results.length > 88 ? 5 : 4;
+  const per = Math.ceil(TESTS.results.length / cols);
+  const colW = p4.iw / cols;
+  const lh = Math.min(16, (p4.y + p4.h - 16 - p4.iy) / per);
+  ctx.save();
+  ctx.textBaseline = 'middle';
+  for (let i = 0; i < TESTS.results.length; i++) {
+    const r = TESTS.results[i];
+    const c = (i / per) | 0, row = i % per;
+    const x = p4.ix + c * colW, y = p4.iy + 4 + row * lh;
+    // faint zebra banding keeps the eye on the row across 4 columns
+    if (row % 2 === 1) {
+      ctx.fillStyle = rgba(HEX.shadowTint, 0.05);
+      ctx.fillRect(x - 4, y - lh / 2, colW - 12, lh);
+    }
+    ctx.font = '600 11px ' + FONT_MONO;
+    ctx.fillStyle = rgba(r.ok ? HEX.grassMid : RED, 0.95);
+    ctx.textAlign = 'left';
+    ctx.fillText(r.ok ? '✔' : '✘', x, y);
+    ctx.font = '500 10.5px ' + FONT_MONO;
+    let detailW = 0;
+    if (r.detail) {
+      const d = ellipsise(r.detail, 56);
+      detailW = ctx.measureText(d).width + 10;
+      ctx.fillStyle = rgba(INK_SOFT, 0.62);
+      ctx.textAlign = 'right';
+      ctx.fillText(d, x + colW - 20, y);
+      ctx.textAlign = 'left';
+    }
+    ctx.fillStyle = rgba(INK, r.ok ? 0.82 : 0.98);
+    ctx.fillText(ellipsise(r.name, colW - 34 - detailW), x + 14, y);
+  }
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------------------
+// frame
+// ---------------------------------------------------------------------------
+
+function step(dt) {
+  elapsed += dt;
+  poseFake(elapsed);
+  input.update(dt);
+}
+
+function render() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  background();
+  header(view === 'layout' ? 'controller layout' : 'response curves');
+  if (view === 'layout') drawLayout(); else drawCurves();
+}
+
+if (!CAPTURE.enabled) {
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Digit1') view = 'layout';
+    if (e.code === 'Digit2') view = 'curves';
+  });
+  canvas.addEventListener('pointerdown', () => { view = view === 'layout' ? 'curves' : 'layout'; });
+  let last = performance.now();
+  const loop = (t) => {
+    const dt = Math.min((t - last) / 1000, 0.05);
+    last = t;
+    step(dt);
+    render();
+    requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+} else {
+  const banner = captureBanner('capturing input diagnostic…');
+  runCaptureSequence({
+    canvas,
+    prefix: 'input_',
+    shots: {
+      layout: { setup() { view = 'layout'; } },
+      curves: { setup() { view = 'curves'; } },
+    },
+    setup: async (name, shot) => { elapsed = 0; if (shot.setup) shot.setup(); },
+    step,
+    render,
+  }).then(() => { banner.textContent = 'done: input diagnostic'; });
+}
+
+window.__INPUT__ = input;
+</script>
+</body>
+</html>

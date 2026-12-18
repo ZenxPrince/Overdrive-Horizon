@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>vehicle probe</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<canvas id="cv" width="800" height="400"></canvas>
+<pre id="log"></pre>
+<script type="module">
+import * as THREE from 'three';
+import { Heightfield } from '../src/world/heightfield.js';
+import { ROAD_GRAPH, RoadNetwork } from '../src/world/roadgraph.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+const log = [];
+const say = (s) => { log.push(s); document.getElementById('log').textContent = log.join('\n'); console.log(s); };
+try {
+  const hf = new Heightfield({ seed: 'sunset-runners', size: 1800, resolution: 513 });
+  const net = new RoadNetwork(ROAD_GRAPH, hf);
+  hf.finalize();
+  try {
+    const n = net.nearest(-480, 40, {});
+    say('bare-object nearest OK: ' + JSON.stringify({ e: n.edgeId, d: n.distance }));
+  } catch (e) { say('bare-object nearest THREW: ' + e.message); }
+  try {
+    const out = { point: new THREE.Vector3(), tangent: new THREE.Vector3(), normal: new THREE.Vector3() };
+    const n = net.nearest(-480, 40, out);
+    say('shaped nearest OK: ' + n.edgeId + ' p=' + n.point.toArray().map(v=>v.toFixed(1)).join(','));
+  } catch (e) { say('shaped nearest THREW: ' + e.message); }
+} catch (e) { say('FATAL ' + e.stack); }
+const cv = document.getElementById('cv');
+const g = cv.getContext('2d');
+g.fillStyle = '#2a2440'; g.fillRect(0,0,800,400);
+g.fillStyle = '#fdf6e6'; g.font = '16px monospace';
+log.forEach((l, i) => g.fillText(l.slice(0, 70), 12, 30 + i * 22));
+window.__TEST_RESULT__ = { name: 'vehprobe', log };
+await postCanvas(cv, 'veh_probe');
+await postReport({ name: 'vehprobe', log, errors: [] });
+window.__CAPTURE_DONE__ = true;
+</script>
+</body>
+</html>

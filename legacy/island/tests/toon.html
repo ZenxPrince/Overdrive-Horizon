@@ -1,0 +1,1266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>toon — cel shading test bench</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Test bench for src/art/toon.js.
+ *
+ * Five shots, each isolating one claim the module makes:
+ *   ramp      — the banded ramp is legible at steps 2/3/4 and rim 0.25/1.2
+ *   objects   — a still-life: warm light, cool shadow, painted outlines
+ *   rim       — hard backlight: the wrap glow and the fresnel rim carry the form
+ *   instanced — 400 InstancedMesh boxes, wind on, still casting/receiving shadow
+ *   hazedepth — pillars receding to 800 m: distance goes warm AND saturated
+ *
+ * Everything outside toon.js (the sky dome, the "car", the rocks) is throwaway
+ * scaffolding that exists only so the materials have something to sit on.
+ */
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { COL as COL_RAW, HEX, TIME_OF_DAY, CAR_PAINTS } from '../src/art/palette.js';
+import { makeRng, fbm2, ridged2, warpedFbm2 } from '../src/core/rng.js';
+import {
+  createToonMaterial, createOutlineMaterial, attachOutline,
+  updateToonUniforms, TOON_GLOBALS,
+  createWaterToonMaterial, createFoliageToonMaterial,
+  applyToonShadowFix, toonMaterialCount,
+} from '../src/art/toon.js';
+
+/**
+ * ---------------------------------------------------------------------------
+ * PALETTE COLOUR-SPACE CORRECTION — read this before touching anything else.
+ *
+ * palette.js builds every entry of COL / TIME_OF_DAY / CAR_PAINTS as
+ *     new THREE.Color(hex).convertSRGBToLinear()
+ * but three's ColorManagement (enabled by default since r152, and enabled in
+ * the vendored r185) ALREADY decodes a hex string from sRGB into the linear
+ * working space inside Color.setHex(). The palette therefore applies the sRGB
+ * transfer function twice. #ffe6b0 arrives as (1.00, 0.61, 0.17) instead of
+ * (1.00, 0.79, 0.44); #c9603f arrives as (0.31, 0.012, 0.004) instead of
+ * (0.59, 0.11, 0.05). Every material is far too dark and violently
+ * over-saturated, and the ambient rig loses two thirds of its energy.
+ *
+ * toon.js is colour-agnostic and deliberately does NOT compensate: a shader
+ * that second-guesses the colour space of its inputs breaks the moment the
+ * palette is fixed. The one-line fix belongs in palette.js (drop the
+ * `.convertSRGBToLinear()` from `c()`), and is flagged to the integrator.
+ *
+ * Until then the bench undoes the extra decode locally, so these captures
+ * judge the SHADER rather than the palette bug. Because COL = f(f(srgb)) with
+ * f = sRGB→linear, one application of f⁻¹ recovers the intended f(srgb).
+ *
+ * The corrected table is bound to the name `COL`, shadowing the import, so
+ * every albedo in this file is automatically right. Getting this half-right —
+ * correcting the LIGHTS but leaving the albedos doubled, as an earlier revision
+ * of this bench did — is worse than not correcting at all: it lands correct-
+ * brightness sunlight on albedos at a third of their intended reflectance, and
+ * every shaded surface in the frame crushes to black.
+ * ---------------------------------------------------------------------------
+ */
+const unDouble = (c) => c.clone().convertLinearToSRGB();
+/** The palette with the double decode undone. Shadows the raw import. */
+const COL = Object.fromEntries(Object.entries(COL_RAW).map(([k, v]) => [k, unDouble(v)]));
+/** A time-of-day preset with every colour corrected. */
+function fixPreset(p) {
+  const out = { name: p.name, sunDirection: p.sunDirection.clone() };
+  for (const k of ['sunColor', 'skyTop', 'skyMid', 'skyHorizon', 'hazeColor',
+    'ambientSky', 'ambientGround', 'shadowTint', 'cloudTint', 'cloudShadow']) {
+    out[k] = unDouble(p[k]);
+  }
+  for (const k of ['sunIntensity', 'hazeDensity', 'ambientIntensity',
+    'exposure', 'bloom']) out[k] = p[k];
+  return out;
+}
+/** CAR_PAINTS holds raw hex strings, so a plain Color() is already linear. */
+const paintColor = (hex) => new THREE.Color(hex);
+/** Same for the sky dome, which reads TIME_OF_DAY directly. */
+
+const PRESET = fixPreset(TIME_OF_DAY.goldenAfternoon);
+
+/**
+ * The preset sun sits behind the world origin (-z), which is right for driving
+ * north into the light but useless for judging a shading ramp. For the bench
+ * shots we mirror the azimuth and keep the elevation and colour untouched:
+ * same golden afternoon, seen driving the other way.
+ */
+const KEY_DIR = new THREE.Vector3(-0.44, 0.52, 0.73).normalize();
+const SIDE_DIR = new THREE.Vector3(-0.72, 0.58, 0.38).normalize();
+// Low, but not on the deck: at 5° of elevation the cast shadows are eleven
+// times the caster's height and slide straight out of any sane shadow frustum,
+// so the backlight shot loses the contact shadows that anchor everything.
+const BACK_DIR = new THREE.Vector3(0.16, 0.21, -0.964).normalize();
+
+// A per-shot mutable copy of the preset so the 'rim' shot can swing the sun
+// behind the subject without disturbing the others.
+const live = {
+  name: PRESET.name,
+  sunDirection: PRESET.sunDirection.clone(),
+  sunColor: PRESET.sunColor.clone(),
+  sunIntensity: PRESET.sunIntensity,
+  hazeColor: PRESET.hazeColor.clone(),
+  hazeDensity: PRESET.hazeDensity,
+  ambientSky: PRESET.ambientSky.clone(),
+  ambientGround: PRESET.ambientGround.clone(),
+  ambientIntensity: PRESET.ambientIntensity,
+  shadowTint: PRESET.shadowTint.clone(),
+};
+
+const groups = {};
+const rng = makeRng('toonbench');
+
+function onlyShow(name) {
+  for (const k of Object.keys(groups)) groups[k].visible = (k === name);
+}
+
+/** Point the shadow-casting light along the current sun direction. */
+function poseSun(ctx, distance, extent) {
+  const s = ctx.sun;
+  if (!s) return;
+  s.position.copy(live.sunDirection).multiplyScalar(distance);
+  s.target.position.set(0, 0, 0);
+  s.target.updateMatrixWorld();
+  s.color.copy(live.sunColor);
+  s.intensity = live.sunIntensity;
+  const cam = s.shadow.camera;
+  cam.left = -extent; cam.right = extent;
+  cam.top = extent; cam.bottom = -extent;
+  cam.near = 1; cam.far = distance * 2.4;
+  cam.updateProjectionMatrix();
+  s.shadow.bias = -0.0004;
+  s.shadow.normalBias = 0.05;
+}
+
+// ---------------------------------------------------------------------------
+// Scaffolding geometry
+// ---------------------------------------------------------------------------
+
+/** A painted sky dome so the haze has something plausible to blend toward. */
+function makeSky() {
+  const geo = new THREE.SphereGeometry(7000, 48, 28);
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+    uniforms: {
+      uTop: { value: PRESET.skyTop.clone() },
+      uMid: { value: PRESET.skyMid.clone() },
+      uHorizon: { value: PRESET.skyHorizon.clone() },
+      uHaze: { value: PRESET.hazeColor.clone() },
+      uCloud: { value: PRESET.cloudTint.clone() },
+      uCloudShade: { value: PRESET.cloudShadow.clone() },
+      uSunDir: TOON_GLOBALS.sunDir,
+      uSunColor: TOON_GLOBALS.sunColor,
+    },
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize( ( modelMatrix * vec4( position, 1.0 ) ).xyz );
+        gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+      }`,
+    fragmentShader: `
+      varying vec3 vDir;
+      uniform vec3 uTop, uMid, uHorizon, uHaze, uSunColor, uCloud, uCloudShade;
+      uniform vec3 uSunDir;
+      float h12( vec2 p ) {
+        vec3 q = fract( p.xyx * 0.1031 );
+        q += dot( q, q.yzx + 33.33 );
+        return fract( ( q.x + q.y ) * q.z );
+      }
+      float v2( vec2 p ) {
+        vec2 i = floor( p ), f = fract( p );
+        f = f * f * ( 3.0 - 2.0 * f );
+        return mix( mix( h12( i ), h12( i + vec2( 1, 0 ) ), f.x ),
+                    mix( h12( i + vec2( 0, 1 ) ), h12( i + vec2( 1, 1 ) ), f.x ), f.y );
+      }
+      void main() {
+        float h = clamp( vDir.y, -1.0, 1.0 );
+        vec3 c = mix( uHorizon, uMid, smoothstep( -0.02, 0.34, h ) );
+        c = mix( c, uTop, smoothstep( 0.26, 0.95, h ) );
+        vec3 sun = normalize( uSunDir );
+        float sd = clamp( dot( normalize( vDir ), sun ), 0.0, 1.0 );
+
+        // The warm scattering region has to GROW as the sun drops, and it has
+        // to be a wedge around the sun, not just a flat band at the horizon.
+        // Without this a 12° sun still sits in a blue sky and every backlit
+        // silhouette in the frame is cut against a near-white card — which
+        // judges nothing, because the rim term it is meant to prove has no
+        // value contrast to work against.
+        float lowSun = 1.0 - smoothstep( 0.05, 0.48, sun.y );
+        float hazeBand = 1.0 - smoothstep( -0.10, 0.20 + 0.34 * lowSun, h );
+        float wedge = pow( sd, 1.7 ) * ( 1.0 - smoothstep( 0.0, 0.50 + 0.40 * lowSun, h ) );
+        c = mix( c, uHaze * ( 0.80 + 0.30 * sd ),
+                 clamp( hazeBand * 0.90 + wedge * 0.80, 0.0, 0.94 ) );
+
+        // Two gouache cloud bands. Pure scaffolding — sky.js owns the real
+        // thing — but an empty gradient makes every silhouette below it look
+        // like a cut-out, and that would flatter the shader dishonestly.
+        vec2 sp = vDir.xz / max( abs( h ) + 0.16, 0.05 );
+        float n = v2( sp * 1.15 ) * 0.6 + v2( sp * 2.9 + 11.0 ) * 0.3
+                + v2( sp * 6.7 - 4.0 ) * 0.1;
+        float band = smoothstep( 0.05, 0.55, h ) * ( 1.0 - smoothstep( 0.45, 0.95, h ) );
+        float cloud = smoothstep( 0.54, 0.70, n ) * band;
+        float lit = smoothstep( 0.60, 0.80, n );
+        c = mix( c, mix( uCloudShade, uCloud, lit ) * ( 1.0 + sd * 0.55 ), cloud * 0.9 );
+
+        // Broad scatter lobe plus a tight core, so a low sun reads as a real
+        // light source the silhouettes can be cut against.
+        c += uSunColor * ( pow( sd, 9.0 ) * 0.50 + pow( sd, 1800.0 ) * 3.0 );
+        gl_FragColor = vec4( c, 1.0 );
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+  });
+  const m = new THREE.Mesh(geo, mat);
+  m.frustumCulled = false;
+  return m;
+}
+
+/**
+ * A hand-daubed grass texture. terrain.js and assets.js will do this properly;
+ * the bench needs *something* so the ground is not a dead flat fill and the
+ * banding has a surface to sit on.
+ */
+let _grassTex = null;
+function grassTexture() {
+  if (_grassTex) return _grassTex;
+  const S = 1024;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = S;
+  const g = cv.getContext('2d');
+  g.fillStyle = HEX.grassMid;
+  g.fillRect(0, 0, S, S);
+  const r = makeRng('grasspaint');
+
+  // Three passes, coarse to fine. The coarse one is the important one: without
+  // large soft colour fields the ground reads as noise, and noise at distance
+  // averages to a single dead value.
+  g.globalAlpha = 0.30;
+  for (let i = 0; i < 90; i++) {
+    const x = r.range(0, S), y = r.range(0, S);
+    const rad = r.range(90, 260);
+    const grad = g.createRadialGradient(x, y, 0, x, y, rad);
+    grad.addColorStop(0, r.weighted([HEX.grassLit, HEX.grassDeep, HEX.grassDry, HEX.grassMid],
+      [3, 3, 1.4, 4]));
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = grad;
+    g.beginPath(); g.arc(x, y, rad, 0, Math.PI * 2); g.fill();
+  }
+  g.globalAlpha = 0.13;
+  const cols = [HEX.grassLit, HEX.grassMid, HEX.grassDeep, HEX.grassDry];
+  for (let i = 0; i < 620; i++) {
+    const x = r.range(0, S), y = r.range(0, S);
+    const rad = r.range(18, 62);
+    const grad = g.createRadialGradient(x, y, 0, x, y, rad);
+    grad.addColorStop(0, r.pick(cols));
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = grad;
+    g.beginPath(); g.arc(x, y, rad, 0, Math.PI * 2); g.fill();
+  }
+  // Directional strokes last: the blade direction is what stops the surface
+  // reading as an airbrush.
+  g.globalAlpha = 0.20;
+  g.lineCap = 'round';
+  for (let i = 0; i < 9000; i++) {
+    const x = r.range(0, S), y = r.range(0, S);
+    const a = -1.25 + (fbm2(x * 0.008, y * 0.008) - 0.5) * 1.8;
+    const len = r.range(5, 14);
+    g.strokeStyle = r.weighted(cols, [3, 5, 2.4, 0.7]);
+    g.lineWidth = r.range(0.9, 2.1);
+    g.beginPath();
+    g.moveTo(x, y);
+    g.lineTo(x + Math.cos(a) * len, y + Math.sin(a) * len);
+    g.stroke();
+  }
+  g.globalAlpha = 1;
+  const t = new THREE.CanvasTexture(cv);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 16;
+  _grassTex = t;
+  return t;
+}
+
+/** Sun-bleached plaster, so the test wall is a surface and not a cardboard box. */
+let _plasterTex = null;
+function plasterTexture() {
+  if (_plasterTex) return _plasterTex;
+  const S = 512;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = S;
+  const g = cv.getContext('2d');
+  g.fillStyle = HEX.wallCream;
+  g.fillRect(0, 0, S, S);
+  const r = makeRng('plaster');
+  g.globalAlpha = 0.13;
+  for (let i = 0; i < 700; i++) {
+    const x = r.range(0, S), y = r.range(0, S);
+    const rad = r.range(8, 54);
+    g.fillStyle = r.weighted([HEX.wallOchre, HEX.wallCream, HEX.paperShade, HEX.wallPink],
+      [3, 5, 3, 1]);
+    g.beginPath();
+    g.ellipse(x, y, rad, rad * r.range(0.5, 1.0), r.range(0, Math.PI), 0, Math.PI * 2);
+    g.fill();
+  }
+  // Trowel streaks and a few hairline cracks: the two marks that read as
+  // "plaster" at any distance.
+  g.globalAlpha = 0.10;
+  g.lineCap = 'round';
+  for (let i = 0; i < 320; i++) {
+    const x = r.range(0, S), y = r.range(0, S);
+    g.strokeStyle = r.chance(0.5) ? HEX.paperShade : HEX.cloudLit;
+    g.lineWidth = r.range(2, 9);
+    g.beginPath();
+    g.moveTo(x, y);
+    g.quadraticCurveTo(x + r.range(-40, 40), y + r.range(-14, 14),
+      x + r.range(-90, 90), y + r.range(-22, 22));
+    g.stroke();
+  }
+  g.globalAlpha = 0.22;
+  g.strokeStyle = HEX.inkMid;
+  for (let i = 0; i < 14; i++) {
+    let x = r.range(0, S), y = r.range(0, S);
+    g.lineWidth = r.range(0.6, 1.3);
+    g.beginPath();
+    g.moveTo(x, y);
+    for (let k = 0; k < 6; k++) {
+      x += r.range(-16, 16);
+      y += r.range(4, 26);
+      g.lineTo(x, y);
+    }
+    g.stroke();
+  }
+  g.globalAlpha = 1;
+  const t = new THREE.CanvasTexture(cv);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 16;
+  _plasterTex = t;
+  return t;
+}
+
+function groundTexture(repeat) {
+  const t = grassTexture().clone();
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(repeat, repeat);
+  t.anisotropy = 16;
+  t.needsUpdate = true;
+  return t;
+}
+
+const FAR_Y = -0.06;
+
+/**
+ * A ring of distant hills at `radius`, with a noise-driven crest.
+ *
+ * Every shot needs one. An endless flat plane meeting an empty gradient gives
+ * the haze nothing to eat and the composition no midground, so the shader gets
+ * judged on a frame that would look thin no matter what it did. Built as an
+ * open cylinder tapering slightly inward, so the crest catches a little key
+ * light instead of being a pure cardboard cut-out.
+ */
+function makeHillRing(radius, baseH, amp, seed, color) {
+  const SEG = 220;
+  const geo = new THREE.CylinderGeometry(radius * 0.93, radius, 1, SEG, 1, true);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i);
+    if (pos.getY(i) > 0) {
+      const a = Math.atan2(z, x);
+      const h = baseH
+        + ridged2(Math.cos(a) * 2.6 + seed, Math.sin(a) * 2.6 - seed, 4) * amp
+        + (fbm2(Math.cos(a) * 7.1 + seed, Math.sin(a) * 7.1, 3) - 0.5) * amp * 0.45;
+      pos.setY(i, h);
+    } else {
+      pos.setY(i, -60);
+    }
+  }
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, createToonMaterial({
+    color, steps: 3, rimStrength: 0.45, roughness: 0.95,
+    shadeSat: 1.5, shadeTint: 0.5, side: THREE.DoubleSide, dither: false,
+  }));
+  mesh.frustumCulled = false;
+  return mesh;
+}
+
+/**
+ * The ground is two pieces. A gently undulating near patch gives the key light
+ * something to model — a dead flat plane makes any shading model look like a
+ * flat fill, which would let a broken ramp pass. A huge flat skirt behind it
+ * carries the haze out to the horizon. The patch tapers to exactly the skirt's
+ * height at its border so the two meet without a step.
+ */
+function makeGround(opts = {}) {
+  const g = new THREE.Group();
+
+  const matOpts = Object.assign({
+    // White base: the painted map IS the albedo, so tinting here would square
+    // the green and drop the ground into a black hole.
+    color: new THREE.Color(1, 1, 1),
+    steps: 3,
+    rimStrength: 0.10,
+    roughness: 0.95,
+    shadeSat: 1.45,
+    shadeTint: 0.34,
+    bleach: 0.26,
+  }, opts.material || {});
+
+  const HALF = 170;
+  const near = new THREE.PlaneGeometry(HALF * 2, HALF * 2, 168, 168);
+  near.rotateX(-Math.PI / 2);
+  {
+    const pos = near.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), z = pos.getZ(i);
+      // Radial taper, squared so the join is C1 and no crease shows.
+      const t = 1 - Math.max(Math.abs(x), Math.abs(z)) / HALF;
+      const taper = t * t * (3 - 2 * t);
+      const h = (warpedFbm2(x * 0.0075, z * 0.0075, 4) - 0.5) * 12.5
+        + (fbm2(x * 0.031, z * 0.031, 3) - 0.5) * 1.4;
+      pos.setY(i, FAR_Y + h * taper);
+    }
+    near.computeVertexNormals();
+  }
+  const nearMesh = new THREE.Mesh(near,
+    createToonMaterial(Object.assign({ map: groundTexture(HALF * 2 / 21) }, matOpts)));
+  nearMesh.receiveShadow = true;
+  nearMesh.castShadow = false;
+  g.add(nearMesh);
+
+  const far = new THREE.PlaneGeometry(11000, 11000, 1, 1);
+  far.rotateX(-Math.PI / 2);
+  const farMesh = new THREE.Mesh(far,
+    createToonMaterial(Object.assign({ map: groundTexture(11000 / 150) }, matOpts)));
+  farMesh.position.y = FAR_Y;
+  farMesh.receiveShadow = true;
+  g.add(farMesh);
+
+  if (opts.hills !== false) {
+    g.add(makeHillRing(680, 16, 40, 3.7, COL.grassDeep));
+    g.add(makeHillRing(1600, 40, 96, 11.2, COL.grassDeep));
+    g.add(makeHillRing(3400, 85, 195, 21.5, COL.rockDeep));
+  }
+
+  g.userData.heightAt = (x, z) => {
+    const t = 1 - Math.max(Math.abs(x), Math.abs(z)) / HALF;
+    if (t <= 0) return FAR_Y;
+    const taper = t * t * (3 - 2 * t);
+    const h = (warpedFbm2(x * 0.0075, z * 0.0075, 4) - 0.5) * 12.5
+      + (fbm2(x * 0.031, z * 0.031, 3) - 0.5) * 1.4;
+    return FAR_Y + h * taper;
+  };
+  return g;
+}
+
+/**
+ * Lumpy boulder. Built on a SPHERE, not an icosahedron: PolyhedronGeometry is
+ * non-indexed, so recomputing its normals after displacement yields flat facets
+ * — the exact "untextured placeholder" look we are trying to avoid.
+ */
+function makeRockGeometry(radius, seed) {
+  const geo = new THREE.SphereGeometry(radius, 40, 26);
+  const pos = geo.attributes.position;
+  const v = new THREE.Vector3();
+  const n = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i);
+    n.copy(v).normalize();
+    // Low frequencies only. High-frequency displacement on a subdivided sphere
+    // shatters the recomputed normals into visible facets, which is exactly the
+    // "flat-shaded placeholder" tell we cannot ship.
+    const r = 1
+      + (ridged2(n.x * 1.15 + seed, n.z * 1.15 - seed) - 0.5) * 0.26
+      + (fbm2(n.x * 2.3 + seed * 3, n.y * 2.3 - seed) - 0.5) * 0.11;
+    v.copy(n).multiplyScalar(radius * r);
+    // Squash vertically so it reads as a boulder sitting in the ground rather
+    // than a floating potato.
+    v.y *= 0.72;
+    pos.setXYZ(i, v.x, v.y, v.z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * A leaf-cluster canopy: overlapping squashed spheres rather than smooth cones.
+ * A cone gives the shader one continuous curvature and therefore one continuous
+ * band, which hides exactly the thing we are testing; clumps give a silhouette
+ * with real internal shape.
+ */
+function makeCanopyGeometry(radius, seed, blobs = 7) {
+  const r = makeRng('canopy' + seed);
+  const parts = [];
+  for (let i = 0; i < blobs; i++) {
+    const br = radius * r.range(0.42, 0.72);
+    const s = new THREE.SphereGeometry(br, 14, 10);
+    const a = r.range(0, Math.PI * 2);
+    const rad = i === 0 ? 0 : radius * r.range(0.28, 0.62);
+    s.scale(1, r.range(0.72, 0.95), 1);
+    s.translate(Math.cos(a) * rad, radius * r.range(-0.18, 0.42),
+      Math.sin(a) * rad);
+    parts.push(s);
+  }
+  // Manual concat: BufferGeometryUtils is an addon we do not need for 7 spheres.
+  let total = 0, idxTotal = 0;
+  for (const p of parts) { total += p.attributes.position.count; idxTotal += p.index.count; }
+  const position = new Float32Array(total * 3);
+  const normal = new Float32Array(total * 3);
+  const index = new Uint32Array(idxTotal);
+  let vo = 0, io = 0;
+  for (const p of parts) {
+    position.set(p.attributes.position.array, vo * 3);
+    normal.set(p.attributes.normal.array, vo * 3);
+    const pi = p.index.array;
+    for (let k = 0; k < pi.length; k++) index[io + k] = pi[k] + vo;
+    vo += p.attributes.position.count;
+    io += pi.length;
+    p.dispose();
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(position, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(normal, 3));
+  geo.setIndex(new THREE.BufferAttribute(index, 1));
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+/** Trunk + clustered canopy — a stand-in for foliage.js trees. */
+function makeTree(scale, seed, over = {}) {
+  const g = new THREE.Group();
+  const trunkMat = createToonMaterial({
+    color: COL.trunk, steps: 3, rimStrength: 0.5, roughness: 0.9,
+    hatch: true, shadeTint: 0.32, shadeSat: 1.3,
+  });
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.16 * scale, 0.30 * scale, 1.9 * scale, 10, 1), trunkMat);
+  trunk.position.y = 0.95 * scale;
+  trunk.castShadow = true; trunk.receiveShadow = true;
+  attachOutline(trunk, { color: COL.trunk, outlineWidth: 0.009 });
+  g.add(trunk);
+
+  const leafOpts = Object.assign({
+    color: COL.leafMid,
+    rimColor: COL.sunWarm,
+    steps: 3,
+    rimStrength: 0.9,
+    translucency: 0.9,
+    wind: 0.9,
+    windScale: 1.4,
+    roughness: 0.85,
+  }, over);
+  const leafMat = createFoliageToonMaterial(leafOpts);
+
+  // Two overlapping clumps read as a canopy with depth; one reads as a bush.
+  for (const [rad, y, sc] of [[1.35, 2.55, 1.0], [0.95, 3.55, 0.82]]) {
+    const canopy = new THREE.Mesh(makeCanopyGeometry(rad * scale, seed + y, 7), leafMat);
+    canopy.position.y = y * scale;
+    canopy.scale.setScalar(sc);
+    canopy.castShadow = true; canopy.receiveShadow = true;
+    applyToonShadowFix(canopy, leafMat);
+    attachOutline(canopy, {
+      color: COL.leafDeep, outlineWidth: 0.011, wind: 0.9, windScale: 1.4,
+    });
+    g.add(canopy);
+  }
+  g.userData.seed = seed;
+  return g;
+}
+
+/** A curved painted shell with wheels — enough to judge car paint. */
+function makeCar(paint) {
+  const g = new THREE.Group();
+  const base = paintColor(paint.base);
+  const shade = paintColor(paint.shade);
+  const accent = paintColor(paint.accent);
+
+  const paintMat = createToonMaterial({
+    color: base,
+    shadeColor: shade,
+    rimColor: COL.sunLight,
+    steps: 3,
+    rimStrength: 0.72,
+    rimPower: 2.1,
+    specular: 1.15,
+    roughness: 0.16,
+    dither: true,
+    ditherAmount: 0.018,
+  });
+
+  // Body from an extruded SIDE PROFILE. A car's whole read is its profile —
+  // nose height, bonnet run, screen rake, roof, tail drop — and an extrusion
+  // gives all of that plus a bevel that catches the band edge as a real
+  // shoulder line. A scaled sphere gives an egg.
+  const prof = new THREE.Shape();
+  prof.moveTo(-2.12, 0.30);          // rear bumper, low
+  prof.lineTo(-2.16, 0.62);
+  prof.lineTo(-1.92, 0.86);          // boot lid
+  prof.lineTo(-1.20, 0.94);
+  prof.quadraticCurveTo(-0.85, 1.36, -0.20, 1.42);  // fastback screen + roof
+  prof.lineTo(0.42, 1.38);
+  prof.quadraticCurveTo(0.95, 1.30, 1.16, 0.90);    // windscreen rake
+  prof.lineTo(1.72, 0.80);           // bonnet
+  prof.quadraticCurveTo(2.14, 0.74, 2.20, 0.50);    // nose drop
+  prof.lineTo(2.16, 0.26);
+  prof.lineTo(1.05, 0.20);
+  prof.lineTo(-1.05, 0.20);
+  prof.closePath();
+
+  const bodyGeo = new THREE.ExtrudeGeometry(prof, {
+    depth: 1.62, bevelEnabled: true, bevelThickness: 0.13,
+    bevelSize: 0.13, bevelSegments: 3, curveSegments: 14,
+  });
+  bodyGeo.translate(0, 0, -0.81);
+  const body = new THREE.Mesh(bodyGeo, paintMat);
+  body.castShadow = true; body.receiveShadow = true;
+  attachOutline(body, { color: base, outlineWidth: 0.013 });
+  g.add(body);
+
+  // Greenhouse: a second, inset extrusion so the glass is recessed into the
+  // body instead of being a decal stuck on the outside.
+  const glassMat = createToonMaterial({
+    color: COL.waterDeep,
+    shadeColor: COL.inkMid,
+    steps: 2,
+    rimStrength: 1.25,
+    rimPower: 1.8,
+    specular: 2.2,
+    roughness: 0.05,
+  });
+  const cab = new THREE.Shape();
+  cab.moveTo(-1.14, 0.98);
+  cab.quadraticCurveTo(-0.82, 1.32, -0.22, 1.37);
+  cab.lineTo(0.40, 1.33);
+  cab.quadraticCurveTo(0.88, 1.25, 1.06, 0.98);
+  cab.closePath();
+  const glassGeo = new THREE.ExtrudeGeometry(cab, {
+    depth: 1.50, bevelEnabled: true, bevelThickness: 0.05,
+    bevelSize: 0.05, bevelSegments: 1, curveSegments: 12,
+  });
+  glassGeo.translate(0, 0, -0.75);
+  const glass = new THREE.Mesh(glassGeo, glassMat);
+  glass.position.y = 0.012;
+  glass.castShadow = true;
+  g.add(glass);
+
+  const stripeMat = createToonMaterial({
+    color: accent, steps: 2, rimStrength: 0.5, specular: 0.7, roughness: 0.3,
+  });
+  for (const sz of [0.74, -0.74]) {
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.09, 0.20), stripeMat);
+    stripe.position.set(-0.1, 0.62, sz);
+    g.add(stripe);
+  }
+  // Lights: warm cream front, hot red rear — the two spots of pop colour that
+  // stop a painted car from reading as a bar of soap.
+  const headMat = createToonMaterial({
+    color: COL.sunCore, emissive: COL.sunWarm, emissiveIntensity: 0.6,
+    steps: 2, rimStrength: 0.8, specular: 1.6, roughness: 0.1,
+  });
+  const tailMat = createToonMaterial({
+    color: COL.popRed, emissive: COL.popRed, emissiveIntensity: 0.35,
+    steps: 2, rimStrength: 0.7, specular: 1.0, roughness: 0.2,
+  });
+  const lampGeo = new THREE.BoxGeometry(0.16, 0.20, 0.44);
+  for (const sz of [0.58, -0.58]) {
+    const hl = new THREE.Mesh(lampGeo, headMat);
+    hl.position.set(2.12, 0.55, sz);
+    g.add(hl);
+    const tl = new THREE.Mesh(lampGeo, tailMat);
+    tl.position.set(-2.14, 0.66, sz);
+    g.add(tl);
+  }
+
+  const tyreMat = createToonMaterial({
+    color: COL.inkMid, steps: 2, rimStrength: 0.8, roughness: 0.92,
+    shadeTint: 0.24, shadeDark: 0.68,
+  });
+  const hubMat = createToonMaterial({
+    color: COL.paperShade, steps: 3, rimStrength: 0.6, specular: 0.9, roughness: 0.25,
+  });
+  const tyreGeo = new THREE.CylinderGeometry(0.44, 0.44, 0.28, 22, 1);
+  tyreGeo.rotateZ(Math.PI / 2);
+  const hubGeo = new THREE.CylinderGeometry(0.25, 0.25, 0.31, 14, 1);
+  hubGeo.rotateZ(Math.PI / 2);
+  for (const [x, z] of [[1.34, 0.80], [1.34, -0.80], [-1.38, 0.80], [-1.38, -0.80]]) {
+    const t = new THREE.Mesh(tyreGeo, tyreMat);
+    t.position.set(x, 0.44, z);
+    t.castShadow = true;
+    attachOutline(t, { color: COL.inkMid, outlineWidth: 0.008 });
+    g.add(t);
+    const h = new THREE.Mesh(hubGeo, hubMat);
+    h.position.set(x, 0.44, z);
+    g.add(h);
+  }
+  return g;
+}
+
+// ---------------------------------------------------------------------------
+// Shot content
+// ---------------------------------------------------------------------------
+
+function buildRamp() {
+  const g = new THREE.Group();
+  g.add(makeGround());
+
+  // The test objects sit on a warm plaster terrace. Green spheres on green
+  // grass share a hue with their background and the band edges stop being
+  // readable — the whole point of this shot is that they ARE readable.
+  const deckTex = plasterTexture().clone();
+  deckTex.colorSpace = THREE.SRGBColorSpace;
+  deckTex.wrapS = deckTex.wrapT = THREE.RepeatWrapping;
+  deckTex.repeat.set(7, 5);
+  deckTex.needsUpdate = true;
+  const deckOpts = {
+    color: new THREE.Color(1, 1, 1), map: deckTex, steps: 3,
+    rimStrength: 0.20, roughness: 0.95, ditherAmount: 0.03,
+  };
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(34, 0.9, 27),
+    createToonMaterial(deckOpts));
+  deck.position.set(0, 0.28, -1);
+  deck.receiveShadow = true; deck.castShadow = true;
+  attachOutline(deck, Object.assign({ outlineWidth: 0.011 }, deckOpts,
+    { color: COL.wallOchre }));
+  g.add(deck);
+
+  const DECK_TOP = 0.73;
+  const sphereGeo = new THREE.SphereGeometry(1.85, 56, 36);
+  const boxGeo = new THREE.BoxGeometry(2.8, 2.8, 2.8);
+
+  // Columns step the band count; rows step the rim strength. One variable per
+  // axis, so a regression in either is unambiguous.
+  const stepsRow = [2, 3, 4];
+  const rims = [0.25, 1.2];
+  for (let r = 0; r < rims.length; r++) {
+    for (let c = 0; c < stepsRow.length; c++) {
+      const opts = {
+        color: COL.grassMid,
+        steps: stepsRow[c],
+        rimStrength: rims[r],
+        rimPower: 2.4,
+        roughness: 0.7,
+        shadeSat: 1.45,
+        shadeTint: 0.34,
+      };
+      const m = new THREE.Mesh(sphereGeo, createToonMaterial(opts));
+      m.position.set((c - 1) * 7.6, DECK_TOP + 1.85, -(1 - r) * 7.4 - 2.2);
+      m.castShadow = true; m.receiveShadow = true;
+      attachOutline(m, Object.assign({ outlineWidth: 0.011 }, opts));
+      g.add(m);
+    }
+  }
+
+  // A cube row in front: flat faces make the band VALUES readable in a way a
+  // sphere's continuous curvature never does, and three different hues prove
+  // the shadow hue-rotation is not just "add blue".
+  const cubeCols = [COL.wallOchre, COL.roofTerracotta, COL.waterMid];
+  for (let c = 0; c < 3; c++) {
+    const opts = {
+      color: cubeCols[c], steps: stepsRow[c], rimStrength: 0.6, roughness: 0.8,
+    };
+    const m = new THREE.Mesh(boxGeo, createToonMaterial(opts));
+    m.position.set((c - 1) * 7.6, DECK_TOP + 1.4, 8.0);
+    m.rotation.y = 0.40 + c * 0.16;
+    m.castShadow = true; m.receiveShadow = true;
+    attachOutline(m, Object.assign({ outlineWidth: 0.011 }, opts));
+    g.add(m);
+  }
+
+  // Two trees behind, well out of the way: they give the frame a midground and
+  // stop the terrace floating in an empty field.
+  for (const [x, z, s, sd] of [[-19, -16, 1.5, 4], [17, -21, 1.9, 9]]) {
+    const t = makeTree(s, sd);
+    t.position.set(x, 0, z);
+    g.add(t);
+  }
+  return g;
+}
+
+function buildObjects() {
+  const g = new THREE.Group();
+  const ground = makeGround();
+  g.add(ground);
+  const hAt = ground.userData.heightAt;
+
+  // Painted plaster wall with a terracotta cap — the "town" material.
+  const wallTex = plasterTexture().clone();
+  wallTex.colorSpace = THREE.SRGBColorSpace;
+  wallTex.wrapS = wallTex.wrapT = THREE.RepeatWrapping;
+  wallTex.repeat.set(2.4, 1.3);
+  wallTex.needsUpdate = true;
+  const wallOpts = {
+    color: new THREE.Color(1, 1, 1), map: wallTex,
+    steps: 3, rimStrength: 0.45, roughness: 0.95,
+    ditherAmount: 0.034, shadeTint: 0.32,
+  };
+  const wall = new THREE.Mesh(new THREE.BoxGeometry(11.0, 5.0, 0.7),
+    createToonMaterial(wallOpts));
+  wall.position.set(-2.2, hAt(-2.2, -6.2) + 2.5, -6.2);
+  wall.rotation.y = 0.20;
+  wall.castShadow = true; wall.receiveShadow = true;
+  attachOutline(wall, Object.assign({ outlineWidth: 0.012 }, wallOpts,
+    { color: COL.wallOchre }));
+  g.add(wall);
+
+  const capOpts = { color: COL.roofTerracotta, steps: 3, rimStrength: 0.75, roughness: 0.8 };
+  const cap = new THREE.Mesh(new THREE.BoxGeometry(11.6, 0.44, 1.2),
+    createToonMaterial(capOpts));
+  cap.position.set(wall.position.x, wall.position.y + 2.72, wall.position.z);
+  cap.rotation.y = 0.20;
+  cap.castShadow = true; cap.receiveShadow = true;
+  attachOutline(cap, Object.assign({ outlineWidth: 0.012 }, capOpts));
+  g.add(cap);
+
+  // Cliff-style rocks with cross-hatching in the darkest band.
+  const rockOpts = {
+    color: COL.rock.clone().lerp(COL.rockDeep, 0.45), steps: 3,
+    rimStrength: 0.65, roughness: 0.98,
+    hatch: true, hatchAmount: 1.8, shadeTint: 0.55, shadeSat: 1.45,
+  };
+  const rockMat = createToonMaterial(rockOpts);
+  for (const [x, z, rad, seed, ry] of [
+    [6.6, -1.4, 2.15, 3.1, 0.0],
+    [8.9, 1.6, 1.15, 7.7, 1.1],
+    [5.2, 2.4, 0.68, 2.2, -0.6],
+  ]) {
+    const rock = new THREE.Mesh(makeRockGeometry(rad, seed), rockMat);
+    rock.position.set(x, hAt(x, z) + rad * 0.56, z);
+    rock.rotation.y = ry;
+    rock.castShadow = true; rock.receiveShadow = true;
+    attachOutline(rock, Object.assign({ outlineWidth: 0.012 }, rockOpts));
+    g.add(rock);
+  }
+
+  const tree = makeTree(1.5, 1);
+  tree.position.set(-8.2, hAt(-8.2, -1.2), -1.2);
+  g.add(tree);
+  const tree2 = makeTree(1.05, 22);
+  tree2.position.set(-11.4, hAt(-11.4, -6.0), -6.0);
+  g.add(tree2);
+
+  // Car: nose swung toward the camera so we read the bonnet, screen rake and
+  // one flank at once — the three-quarter view every car shot lives or dies on.
+  const car = makeCar(CAR_PAINTS[1]);
+  car.position.set(0.6, Math.max(hAt(0.6, 1.9), hAt(1.9, 2.6), hAt(-0.7, 1.2)) + 0.03, 1.9);
+  car.rotation.y = -1.02;
+  g.add(car);
+
+  // Painted crates: small, hard-edged foreground shapes to read the band steps
+  // against, and something for the car's shadow to fall across.
+  const crateOpts = {
+    color: COL.wood, shadeColor: COL.woodDark, steps: 3, rimStrength: 0.6,
+    roughness: 0.9, hatch: true, hatchAmount: 0.7,
+  };
+  const crateMat = createToonMaterial(crateOpts);
+  const crateGeo = new THREE.BoxGeometry(1.05, 1.05, 1.05);
+  for (const [x, z, stack, ry] of [[-4.6, 4.0, 0, 0.32], [-4.4, 3.8, 1, -0.18],
+    [-5.7, 3.0, 0, -0.7]]) {
+    const c = new THREE.Mesh(crateGeo, crateMat);
+    c.position.set(x, hAt(x, z) + 0.53 + stack * 1.05, z);
+    c.rotation.y = ry;
+    c.castShadow = true; c.receiveShadow = true;
+    attachOutline(c, Object.assign({ outlineWidth: 0.011 }, crateOpts));
+    g.add(c);
+  }
+
+  // A shallow pool so the water material is on screen too.
+  const poolY = hAt(11.4, -5.0) + 0.10;
+  const pool = new THREE.Mesh(
+    new THREE.CircleGeometry(4.4, 72),
+    createWaterToonMaterial({
+      waterScale: 1.5, waterSpeed: 0.7, waterChop: 0.13, specular: 2.2,
+    })
+  );
+  pool.rotation.x = -Math.PI / 2;
+  pool.position.set(11.4, poolY, -5.0);
+  g.add(pool);
+
+  // A stone lip so the pool is not a decal floating on the grass.
+  const lipOpts = { color: COL.curb, steps: 3, rimStrength: 0.55, roughness: 0.95 };
+  const lip = new THREE.Mesh(new THREE.TorusGeometry(4.5, 0.32, 8, 60),
+    createToonMaterial(lipOpts));
+  lip.rotation.x = -Math.PI / 2;
+  lip.position.set(11.4, poolY + 0.06, -5.0);
+  lip.castShadow = true; lip.receiveShadow = true;
+  attachOutline(lip, Object.assign({ outlineWidth: 0.010 }, lipOpts));
+  g.add(lip);
+
+  return g;
+}
+
+function buildInstanced() {
+  const g = new THREE.Group();
+  const ground = makeGround();
+  g.add(ground);
+  const hAt = ground.userData.heightAt;
+
+  const COUNT = 400;
+  const opts = {
+    color: new THREE.Color(1, 1, 1),
+    rimColor: COL.sunLight,
+    steps: 3,
+    rimStrength: 0.7,
+    wind: 1.25,
+    windScale: 0.9,
+    roughness: 0.85,
+    // Per-instance colour goes through three's vColor path, which the injected
+    // shader must not break — this shot is the regression test for that.
+    vertexColors: true,
+  };
+  const mat = createToonMaterial(opts);
+  const geo = new THREE.BoxGeometry(1, 1, 1);
+  // Origin at the base: the wind function bends around the instance origin, so
+  // a box pivoted at its centre would sway like a floating dice.
+  geo.translate(0, 0.5, 0);
+  {
+    // A real per-vertex colour attribute (darker at the root, as if soil had
+    // splashed up it) on TOP of the per-instance colour. three only enables the
+    // vColor path when the material declares vertexColors AND the geometry
+    // carries a `color` attribute, so this also guards against the classic
+    // all-black-instances bug.
+    const pos = geo.attributes.position;
+    const col = new Float32Array(pos.count * 3);
+    for (let i = 0; i < pos.count; i++) {
+      const t = 0.70 + 0.30 * Math.min(pos.getY(i) / 0.9, 1.0);
+      col[i * 3] = t;
+      col[i * 3 + 1] = t * 0.99;
+      col[i * 3 + 2] = t * 0.94;
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  }
+
+  const mesh = new THREE.InstancedMesh(geo, mat, COUNT);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  applyToonShadowFix(mesh, mat);
+
+  const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion();
+  const p = new THREE.Vector3();
+  const s = new THREE.Vector3();
+  const r = makeRng('instanced');
+  const up = new THREE.Vector3(0, 1, 0);
+  const tint = new THREE.Color();
+  const palette = [COL.leafMid, COL.leafLit, COL.grassMid, COL.grassLit,
+    COL.grassDry, COL.leafDeep];
+  const side = 20;
+  // 5.2 m pitch against a 1.2-3.6 m height: at a 33° sun the longest shadow is
+  // about 5.5 m, so a box shades at most its immediate neighbour. At the old
+  // 3.4 m pitch with 5.4 m boxes every instance sat in someone else's shadow
+  // and the whole field rendered as one flat shade band — a scene bug that
+  // looked exactly like a broken shader.
+  for (let i = 0; i < COUNT; i++) {
+    const ix = i % side, iz = Math.floor(i / side);
+    const x = (ix - (side - 1) / 2) * 5.2 + r.range(-1.1, 1.1);
+    const z = (iz - (side - 1) / 2) * 5.2 + r.range(-1.1, 1.1);
+    p.set(x, hAt(x, z) - 0.05, z);
+    const h = r.range(1.2, 3.6);
+    s.set(r.range(0.8, 1.4), h, r.range(0.8, 1.4));
+    q.setFromAxisAngle(up, r.range(0, Math.PI));
+    m.compose(p, q, s);
+    mesh.setMatrixAt(i, m);
+    tint.copy(r.weighted(palette, [5, 2.4, 4, 2, 1.4, 1.6]));
+    mesh.setColorAt(i, tint);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  g.add(mesh);
+  attachOutline(mesh, Object.assign({ outlineWidth: 0.009 }, opts,
+    { color: COL.leafDeep }));
+
+  // Three solid landmarks so the shadow map is provably still working across
+  // the instanced field — their shadows have to fall over the boxes, not just
+  // the ground.
+  const pylonOpts = {
+    color: COL.wallPink, shadeColor: COL.wallOchre, steps: 3,
+    rimStrength: 0.65, roughness: 0.9,
+  };
+  const pylonMat = createToonMaterial(pylonOpts);
+  for (const [x, z, h, rot] of [[16, 6, 15, 0.3], [-21, -8, 11, -0.5], [4, -26, 18, 0.9]]) {
+    const pylon = new THREE.Mesh(new THREE.BoxGeometry(3.2, h, 3.2), pylonMat);
+    pylon.position.set(x, hAt(x, z) + h / 2, z);
+    pylon.rotation.y = rot;
+    pylon.castShadow = true; pylon.receiveShadow = true;
+    attachOutline(pylon, Object.assign({ outlineWidth: 0.012 }, pylonOpts));
+    g.add(pylon);
+
+    const capMat = createToonMaterial({
+      color: COL.roofTerracotta, steps: 3, rimStrength: 0.8, roughness: 0.82,
+    });
+    const pcap = new THREE.Mesh(new THREE.ConeGeometry(3.1, 2.2, 4, 1), capMat);
+    pcap.position.set(x, hAt(x, z) + h + 1.1, z);
+    pcap.rotation.y = rot + Math.PI / 4;
+    pcap.castShadow = true;
+    attachOutline(pcap, { color: COL.roofTerracotta, outlineWidth: 0.012 });
+    g.add(pcap);
+  }
+
+  return g;
+}
+
+function buildHaze() {
+  const g = new THREE.Group();
+  // This shot brings its own ridges, staged down a corridor rather than as a
+  // ring, so the generic hills would just sit on top of them.
+  g.add(makeGround({ hills: false }));
+
+  const pillarGeo = new THREE.BoxGeometry(4.2, 1, 4.2);
+  pillarGeo.translate(0, 0.5, 0);
+  const roofGeo = new THREE.ConeGeometry(3.9, 3.0, 4, 1);
+
+  const wallCols = [COL.wallCream, COL.wallOchre, COL.wallPink, COL.wallMint];
+  const roofCols = [COL.roofTerracotta, COL.roofRust, COL.roofBlue, COL.roofGreen];
+  const r = makeRng('haze');
+
+  // Two receding rows framing a corridor, spaced logarithmically so there is
+  // detail at every depth rather than a wall of near geometry then nothing.
+  let z = -14;
+  let i = 0;
+  while (z > -820) {
+    for (const sx of [-1, 1]) {
+      const h = r.range(7, 20);
+      const wOpts = {
+        color: wallCols[i % wallCols.length], steps: 3, rimStrength: 0.6,
+        roughness: 0.92, shadeTint: 0.31,
+      };
+      const p = new THREE.Mesh(pillarGeo, createToonMaterial(wOpts));
+      p.position.set(sx * r.range(9, 13), 0, z);
+      p.scale.y = h;
+      p.rotation.y = r.range(-0.3, 0.3);
+      p.castShadow = true; p.receiveShadow = true;
+      attachOutline(p, Object.assign({ outlineWidth: 0.010 }, wOpts));
+      g.add(p);
+
+      const rOpts = {
+        color: roofCols[i % roofCols.length], steps: 3, rimStrength: 0.85, roughness: 0.85,
+      };
+      const roof = new THREE.Mesh(roofGeo, createToonMaterial(rOpts));
+      roof.position.set(p.position.x, h + 1.4, z);
+      roof.rotation.y = Math.PI / 4;
+      roof.castShadow = true;
+      attachOutline(roof, Object.assign({ outlineWidth: 0.010 }, rOpts));
+      g.add(roof);
+    }
+    // Trees between the pillars keep the midground alive.
+    if (i % 2 === 0) {
+      const t = makeTree(r.range(1.2, 2.0), i);
+      t.position.set(r.range(-6, 6), 0, z + 6);
+      g.add(t);
+    }
+    i++;
+    z -= 14 + i * 2.6;
+  }
+
+  // A far ridge, so the haze has a silhouette to eat rather than empty sky.
+  const ridgeGeo = new THREE.PlaneGeometry(1900, 260, 160, 1);
+  {
+    const pos = ridgeGeo.attributes.position;
+    for (let k = 0; k < pos.count; k++) {
+      const x = pos.getX(k);
+      if (pos.getY(k) > 0) {
+        pos.setY(k, 40 + ridged2(x * 0.004, 11.3) * 150 + fbm2(x * 0.012, 3.7) * 40);
+      } else {
+        pos.setY(k, -40);
+      }
+    }
+    ridgeGeo.computeVertexNormals();
+  }
+  const ridgeMat = createToonMaterial({
+    color: COL.grassDeep, steps: 3, rimStrength: 0.5, roughness: 0.95,
+    shadeSat: 1.5, shadeTint: 0.34,
+  });
+  const ridge = new THREE.Mesh(ridgeGeo, ridgeMat);
+  ridge.position.set(0, 0, -980);
+  g.add(ridge);
+
+  const ridge2 = new THREE.Mesh(ridgeGeo, ridgeMat);
+  ridge2.position.set(180, 0, -1400);
+  ridge2.scale.set(1.3, 1.5, 1);
+  g.add(ridge2);
+
+  const ridge3 = new THREE.Mesh(ridgeGeo, ridgeMat);
+  ridge3.position.set(-320, 0, -2100);
+  ridge3.scale.set(1.6, 2.0, 1);
+  g.add(ridge3);
+
+  return g;
+}
+
+function buildRim() {
+  const g = new THREE.Group();
+  const ground = makeGround();
+  g.add(ground);
+  const hAt = ground.userData.heightAt;
+
+  const backlitLeaf = { translucency: 1.5, rimStrength: 1.3, rimPower: 1.9 };
+  const tree = makeTree(2.0, 5, backlitLeaf);
+  tree.position.set(-6.2, hAt(-6.2, -3.0), -3.0);
+  g.add(tree);
+
+  const tree2 = makeTree(1.3, 9, backlitLeaf);
+  tree2.position.set(-10.6, hAt(-10.6, -9.0), -9.0);
+  g.add(tree2);
+
+  // Side-on, so the whole roofline is a hard edge against the sun and the rim
+  // has nowhere to hide.
+  const car = makeCar(CAR_PAINTS[3]);
+  car.position.set(3.2, hAt(3.2, 1.4), 1.4);
+  car.rotation.y = 0.30;
+  g.add(car);
+
+  const rockOpts = {
+    color: COL.cliffWarm, steps: 3, rimStrength: 1.15, rimPower: 2.0,
+    roughness: 0.97, hatch: true, shadeTint: 0.34,
+  };
+  const rock = new THREE.Mesh(makeRockGeometry(2.5, 12.5), createToonMaterial(rockOpts));
+  rock.position.set(8.6, hAt(8.6, -4.6) + 1.4, -4.6);
+  rock.castShadow = true; rock.receiveShadow = true;
+  attachOutline(rock, Object.assign({ outlineWidth: 0.012 }, rockOpts));
+  g.add(rock);
+
+  // Dry grass tufts. Thin, translucent silhouettes against a low sun are where
+  // the wrap and translucency terms earn their keep — they are also the fastest
+  // way to catch a rim term that is really just a white halo.
+  const reedMat = createFoliageToonMaterial({
+    color: COL.grassDry, rimColor: COL.sunCore, steps: 2, rimStrength: 1.5,
+    rimPower: 1.7, translucency: 1.4, wind: 1.3, windScale: 2.4, roughness: 0.9,
+    shadeTint: 0.30,
+  });
+  // A tapered blade, not a cone: a cone at this size renders as a fat yellow
+  // shard and swamps everything it stands in front of.
+  const bladeGeo = new THREE.CylinderGeometry(0.004, 0.030, 1.0, 3, 4);
+  bladeGeo.translate(0, 0.5, 0);
+  const REEDS = 2600;
+  const reeds = new THREE.InstancedMesh(bladeGeo, reedMat, REEDS);
+  const rr = makeRng('reeds');
+  const m4 = new THREE.Matrix4();
+  const qq = new THREE.Quaternion();
+  const pp = new THREE.Vector3();
+  const ss = new THREE.Vector3();
+  const axis = new THREE.Vector3();
+  for (let i = 0; i < REEDS; i++) {
+    const a = rr.range(0, Math.PI * 2);
+    // Annulus: keep the near lens clear so the tufts read as a field the eye
+    // travels over, not as a fence three centimetres from the camera.
+    const rad = 2.6 + Math.sqrt(rr.next()) * 15.0;
+    const x = Math.cos(a) * rad, z = Math.sin(a) * rad - 1.0;
+    pp.set(x, hAt(x, z), z);
+    ss.set(rr.range(0.7, 1.4), rr.range(0.45, 1.05), rr.range(0.7, 1.4));
+    axis.set(rr.range(-0.30, 0.30), 1, rr.range(-0.30, 0.30)).normalize();
+    qq.setFromAxisAngle(axis, rr.range(0, Math.PI * 2));
+    m4.compose(pp, qq, ss);
+    reeds.setMatrixAt(i, m4);
+  }
+  reeds.instanceMatrix.needsUpdate = true;
+  reeds.castShadow = true;
+  applyToonShadowFix(reeds, reedMat);
+  g.add(reeds);
+
+  return g;
+}
+
+// ---------------------------------------------------------------------------
+
+previewPage({
+  title: 'toon',
+  prefix: 'toon_',
+  background: HEX.skyHorizon,
+  cameraPos: [0, 9, 22],
+  cameraTarget: [0, 3, 0],
+  fov: 42,
+  near: 0.3,
+  far: 20000,
+  defaultLights: true,
+
+  shots: {
+    ramp: {
+      pos: [0, 10.5, 27], target: [0, 2.6, -1.5], fov: 36,
+      setup(ctx) {
+        onlyShow('ramp');
+        live.sunDirection.copy(SIDE_DIR);
+        poseSun(ctx, 150, 34);
+      },
+    },
+    objects: {
+      pos: [9.2, 4.1, 11.8], target: [0.6, 1.55, -0.6], fov: 44,
+      setup(ctx) {
+        onlyShow('objects');
+        live.sunDirection.copy(KEY_DIR);
+        poseSun(ctx, 150, 26);
+      },
+    },
+    rim: {
+      pos: [-0.4, 2.2, 12.0], target: [0.4, 2.6, -2.5], fov: 44,
+      setup(ctx) {
+        onlyShow('rim');
+        // Low sun almost directly behind the subject: the only things holding
+        // the forms together now are the wrap glow and the fresnel rim.
+        live.sunDirection.copy(BACK_DIR);
+        poseSun(ctx, 150, 44);
+      },
+    },
+    instanced: {
+      pos: [-24, 16, 44], target: [1, 3.5, -6], fov: 44,
+      setup(ctx) {
+        onlyShow('instanced');
+        live.sunDirection.copy(KEY_DIR);
+        poseSun(ctx, 240, 62);
+      },
+    },
+    hazedepth: {
+      // Looking down the corridor INTO the preset sun, so the in-scattering
+      // term has to earn its keep.
+      pos: [0, 7.5, 34], target: [0, 15, -520], fov: 44,
+      setup(ctx) {
+        onlyShow('hazedepth');
+        live.sunDirection.copy(PRESET.sunDirection);
+        poseSun(ctx, 220, 80);
+      },
+    },
+  },
+
+  async init(ctx) {
+    ctx.renderer.toneMappingExposure = PRESET.exposure;
+    ctx.scene.background = PRESET.skyHorizon.clone();
+    updateToonUniforms(live, 0, ctx.camera);
+
+    ctx.scene.add(makeSky());
+
+    groups.ramp = buildRamp();
+    groups.objects = buildObjects();
+    groups.rim = buildRim();
+    groups.instanced = buildInstanced();
+    groups.hazedepth = buildHaze();
+    for (const k of Object.keys(groups)) ctx.scene.add(groups[k]);
+    onlyShow('objects');
+
+    // The DirectionalLight exists purely to render the shadow map — toon.js
+    // lights from TOON_GLOBALS — and the HemisphereLight is redundant for the
+    // same reason. They stay in the scene so this bench proves the injected
+    // shader really does consume three's own shadow pipeline.
+    if (ctx.hemi) ctx.hemi.intensity = 0.0;
+    if (ctx.sun) {
+      ctx.sun.shadow.mapSize.set(2048, 2048);
+      ctx.scene.add(ctx.sun.target);
+    }
+    live.sunDirection.copy(KEY_DIR);
+    poseSun(ctx, 150, 30);
+
+    window.__TOON_INFO__ = { materials: toonMaterialCount() };
+    console.log('toon bench: %d cached toon programs', toonMaterialCount());
+  },
+
+  update(dt, ctx) {
+    updateToonUniforms(live, ctx.elapsed, ctx.camera);
+  },
+});
+</script>
+</body>
+</html>

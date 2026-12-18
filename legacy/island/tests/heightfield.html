@@ -1,0 +1,1031 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>heightfield</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Heightfield verification page.
+ *
+ * Builds its own debug mesh (the painterly terrain material belongs to another
+ * agent) coloured either by surfaceAt() or by slope(), plus a legend / stats
+ * panel drawn into the frame so the numbers survive a headless screenshot.
+ *
+ * Assertions run before any shot and console.error on failure, which is what
+ * makes tools/shot.py exit non-zero.
+ *
+ * ---------------------------------------------------------------------------
+ * COLOUR SPACE — read this before touching any colour in this file.
+ *
+ * three.js ships with `ColorManagement.enabled === true`, which means
+ * `new THREE.Color('#57a04a')` has ALREADY decoded the hex from sRGB into the
+ * linear working space. Calling `.convertSRGBToLinear()` on top of that decodes
+ * a second time, and the whole image comes out roughly a stop and a half dark
+ * with crushed, oversaturated hues — exactly the "muddy dark green island"
+ * failure mode. So:
+ *
+ *   paint(hex)  → a Color holding the RAW sRGB components. All the tone mixing
+ *                 in this page happens in that space, which is also where a
+ *                 painter mixes: a 50/50 lerp between two gouache swatches in
+ *                 sRGB looks like the colour you expect, the same lerp in
+ *                 linear light does not.
+ *   lin(hex)    → a Color in the linear working space, for lights, fog and
+ *                 shader uniforms. This is just `new THREE.Color(hex)`.
+ *
+ * A finished paint() colour gets exactly ONE `convertSRGBToLinear()` on its way
+ * into a vertex-colour attribute.
+ * ---------------------------------------------------------------------------
+ */
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { HEX, SURFACE, TIME_OF_DAY } from '../src/art/palette.js';
+import { makeRng, clamp01, lerp, smoothstep, fbm2 } from '../src/core/rng.js';
+import { Heightfield, ISLAND } from '../src/world/heightfield.js';
+
+const SEA = 0;
+/** The shipping key light. Everything here is lit by the same vector. */
+const SUN_DIR = TIME_OF_DAY.goldenAfternoon.sunDirection.clone().normalize();
+
+/** Raw sRGB components — the space this page mixes paint in. */
+const paint = (hex) => new THREE.Color().setStyle(hex, THREE.LinearSRGBColorSpace);
+/** Linear working space — for lights, fog and shader uniforms. */
+const lin = (hex) => new THREE.Color(hex);
+
+// --- palette for the debug shading ----------------------------------------
+const SURF_COL = {
+  [SURFACE.SAND]:  paint(HEX.sand),
+  [SURFACE.GRASS]: paint(HEX.grassMid),
+  [SURFACE.STONE]: paint(HEX.rock),
+  [SURFACE.DIRT]:  paint(HEX.earth),
+  [SURFACE.WATER]: paint(HEX.waterDeep),
+  [SURFACE.ASPHALT]: paint(HEX.asphalt),
+};
+const SURF_HEX = {
+  [SURFACE.SAND]: HEX.sand, [SURFACE.GRASS]: HEX.grassMid,
+  [SURFACE.STONE]: HEX.rock, [SURFACE.DIRT]: HEX.earth,
+  [SURFACE.WATER]: HEX.waterDeep, [SURFACE.ASPHALT]: HEX.asphalt,
+};
+const SURF_NAME = {
+  [SURFACE.SAND]: 'SAND', [SURFACE.GRASS]: 'GRASS', [SURFACE.STONE]: 'STONE',
+  [SURFACE.DIRT]: 'DIRT', [SURFACE.WATER]: 'WATER', [SURFACE.ASPHALT]: 'ASPHALT',
+};
+
+// Slope legend ramp: cool where you can drive, hot where you cannot.
+const SLOPE_STOPS = [
+  { v: 0.00, hex: HEX.popCyan,    label: '0.00  flat' },
+  { v: 0.18, hex: HEX.grassLit,   label: '0.18' },
+  { v: 0.35, hex: HEX.popYellow,  label: '0.35  drivable limit' },
+  { v: 0.50, hex: HEX.popOrange,  label: '0.50' },
+  { v: 0.62, hex: HEX.popMagenta, label: '0.62  rock' },
+  { v: 1.00, hex: HEX.inkMid,     label: '1.00  vertical' },
+];
+for (const s of SLOPE_STOPS) s.c = paint(s.hex);
+
+function slopeColor(s, out) {
+  for (let i = 1; i < SLOPE_STOPS.length; i++) {
+    if (s <= SLOPE_STOPS[i].v || i === SLOPE_STOPS.length - 1) {
+      const a = SLOPE_STOPS[i - 1], b = SLOPE_STOPS[i];
+      const t = clamp01((s - a.v) / (b.v - a.v));
+      return out.copy(a.c).lerp(b.c, t);
+    }
+  }
+  return out.copy(SLOPE_STOPS[0].c);
+}
+
+// ---------------------------------------------------------------------------
+
+let hf = null;
+let terrain = null;
+let colSurface = null, colSlope = null;
+let panel = null, panelCanvas = null, panelTex = null;
+let stats = null;
+
+const _c = new THREE.Color();
+const _t = new THREE.Color();
+const _n = new THREE.Vector3();
+// Hoisted so the quarter-million-vertex colour bake does not churn the allocator.
+const P_GRASS_LIT = paint(HEX.grassLit);
+const P_GRASS_MID = paint(HEX.grassMid);
+const P_GRASS_DEEP = paint(HEX.grassDeep);
+const P_GRASS_DRY = paint(HEX.grassDry);
+const P_EARTH = paint(HEX.earth);
+const P_EARTH_DEEP = paint(HEX.earthDeep);
+const P_ROCK_DEEP = paint(HEX.rockDeep);
+const P_CLIFF_WARM = paint(HEX.cliffWarm);
+const P_SAND = paint(HEX.sand);
+const P_WATER_SHALLOW = paint(HEX.waterShallow);
+const P_HAZE = paint(HEX.skyHaze);
+const P_SHADOW = paint(HEX.shadowTint);
+const P_SUN = paint(HEX.sunLight);
+const P_SKY_BOUNCE = paint(HEX.skyBounce);
+
+/**
+ * Cel ramp: four tone steps with narrow-but-soft transitions. Flat Lambert is
+ * the fastest way to make painted art look like a tech demo, so the debug mesh
+ * does not use it either. The leading constant keeps form readable on faces the
+ * sun never reaches — a shadow side that is one flat value loses every gully
+ * in it — and the ramp reaches 1.0 so lit ground gets the full warm key.
+ */
+function celBand(ndl) {
+  return 0.09
+    + 0.18 * smoothstep(-0.92, -0.02, ndl)
+    + 0.27 * smoothstep(-0.04, 0.12, ndl)
+    + 0.26 * smoothstep(0.22, 0.36, ndl)
+    + 0.20 * smoothstep(0.52, 0.68, ndl);
+}
+
+/**
+ * Albedo for one surface class at one point, in paint (sRGB) space.
+ *
+ * Split out of the vertex loop because the loop blends several classes
+ * together: `surfaceAt` is a hard classifier, and on the volcano's gullied
+ * flank the rock/grass threshold flips from one 3.5 m cell to the next, which
+ * renders as salt-and-pepper. Averaging the *albedo* of a small stencil keeps
+ * the classification honest while letting the boundary read as a painted edge.
+ */
+function surfaceAlbedo(surf, out, h, sl, big, pa, pb) {
+  out.copy(SURF_COL[surf] || P_GRASS_MID);
+  if (surf === SURFACE.GRASS) {
+    out.lerp(P_GRASS_LIT, (1 - smoothstep(0.04, 0.30, sl)) * 0.30);
+    out.lerp(P_GRASS_DEEP, smoothstep(0.14, 0.48, sl) * 0.55);
+    out.lerp(P_GRASS_DRY, smoothstep(90, 150, h) * 0.34);
+    // Three scales of patchwork: districts, fields, and scrub within a field.
+    // A single flat green is the most common failure of procedural landscape,
+    // and it is the one that survives longest because each individual tweak
+    // looks like enough. The field term deliberately uses a NARROW smoothstep:
+    // cultivated ground has edges, and a soft gradient reads as moss, not as
+    // a barley field next to a paddy.
+    out.lerp(P_GRASS_DEEP, smoothstep(0.60, 0.20, big) * 0.52);
+    out.lerp(P_GRASS_LIT, smoothstep(0.50, 0.63, pa) * 0.62);
+    out.lerp(P_GRASS_DEEP, smoothstep(0.46, 0.33, pa) * 0.58);
+    // Dry stubble is the one tint that must stay rare. It stacks with the
+    // altitude term above and with the warm key, and three mild dry pushes in
+    // a row turn a whole hillside into one slab of ochre.
+    out.lerp(P_GRASS_DRY, smoothstep(0.66, 0.80, pb) * 0.34 * smoothstep(0.40, 0.62, pa));
+  } else if (surf === SURFACE.STONE) {
+    out.lerp(P_ROCK_DEEP, smoothstep(0.35, 0.92, sl) * 0.42);
+    out.lerp(P_CLIFF_WARM, smoothstep(34, 4, h) * 0.34);
+    // Mineral banding: warm ochre seams through cool violet-grey rock.
+    out.lerp(P_CLIFF_WARM, smoothstep(0.46, 0.84, pa) * 0.52);
+    out.lerp(P_ROCK_DEEP, smoothstep(0.48, 0.10, pb) * 0.38);
+    out.lerp(P_EARTH_DEEP, smoothstep(0.62, 0.92, big) * 0.22);
+    // STRATA. On a near-vertical face the two planar noises above barely move —
+    // every sample down the wall shares the same x,z — so a sea cliff comes out
+    // as one flat sheet of plaster. Keying a band off absolute height instead
+    // gives the horizontal bedding that makes a cliff read as rock, and it is
+    // exactly what a painter puts there. Only on genuinely steep ground: on a
+    // hillside the same term would draw contour lines.
+    const strata = smoothstep(0.42, 0.72, sl);
+    if (strata > 0.01) {
+      // Keep the phase noise weak or the bands tilt and smear into diagonal
+      // streaks — bedding planes are close to level, that is what identifies
+      // them as bedding rather than as dirt.
+      const seam = 0.5 + 0.5 * Math.sin(h * 0.42 + pa * 3.0);
+      out.lerp(P_CLIFF_WARM, strata * seam * 0.44);
+      out.lerp(P_ROCK_DEEP, strata * (1 - seam) * 0.32);
+    }
+  } else if (surf === SURFACE.DIRT) {
+    // Terrace risers, cart tracks and the haul road: earth, but not a paint
+    // spill — a riser is half overgrown, so it keeps some of the field in it.
+    // Too much grass in the mix and it stops being earth at all: it turns into
+    // a grey-olive smear that reads as a rendering fault rather than a surface.
+    out.lerp(P_GRASS_DEEP, 0.20);
+    out.lerp(P_EARTH_DEEP, smoothstep(0.34, 0.74, sl) * 0.38);
+    out.lerp(P_GRASS_LIT, smoothstep(0.58, 0.88, pa) * 0.26);
+    out.lerp(P_CLIFF_WARM, smoothstep(0.42, 0.14, pb) * 0.30);
+  } else if (surf === SURFACE.SAND) {
+    if (h < 0.6) out.lerp(P_WATER_SHALLOW, smoothstep(0.4, -1.2, h) * 0.5);
+    out.lerp(P_GRASS_DRY, smoothstep(0.55, 0.90, pa) * 0.30);
+    out.lerp(P_CLIFF_WARM, smoothstep(0.62, 0.92, pb) * 0.18);
+  }
+  // Aerial perspective by altitude: high ground goes warm, hollows go cool.
+  out.lerp(P_HAZE, smoothstep(30, 215, h) * 0.13);
+  out.lerp(P_SHADOW, smoothstep(16, 1, h) * 0.10);
+  return out;
+}
+
+/** Surfaces sampled per vertex for the anti-speckle average, and their weights. */
+const STENCIL_S = new Int32Array(5);
+const STENCIL_W = [0.44, 0.14, 0.14, 0.14, 0.14];
+
+/**
+ * Debug terrain mesh: one grid, two precomputed colour sets.
+ *
+ * The surface set has warm/cool cel lighting and ray-cast sun shadows baked
+ * straight into the vertex colours, so it needs no runtime light at all. That
+ * is partly presentation — hard cast shadows are what make a landscape read —
+ * and partly a stress test: baking it fires one `Heightfield.raycast` per
+ * vertex, a quarter of a million oblique rays through the pyramid.
+ */
+function buildTerrain(res) {
+  const S = hf.size;
+  const geo = new THREE.PlaneGeometry(S, S, res - 1, res - 1);
+  geo.rotateX(-Math.PI / 2);
+  const pos = geo.attributes.position;
+  const nrm = geo.attributes.normal;
+  const count = pos.count;
+  const cs = new Float32Array(count * 3);
+  const cl = new Float32Array(count * 3);
+
+  const S3 = SUN_DIR;
+  const hit = { point: new THREE.Vector3(), normal: new THREE.Vector3() };
+  const ro = new THREE.Vector3();
+  // Stencil radius: just over half a heightfield cell, so the average spans the
+  // classifier's own sampling scale and no more.
+  const e = hf.cell * 0.6;
+
+  // Pass 1: geometry, albedo and a hard shadow bit.
+  const shadow = new Float32Array(count);
+  const albedo = new Float32Array(count * 3);
+  const ndlArr = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i);
+    const h = hf.height(x, z);
+    pos.setY(i, h);
+    hf.normal(x, z, _n);
+    nrm.setXYZ(i, _n.x, _n.y, _n.z);
+
+    const sl = hf.slope(x, z);
+
+    // A painted landscape is a patchwork, never one flat swatch. Two octaves of
+    // low-frequency mottling stand in for fields, scrub and the shifting
+    // mineral colour of exposed rock.
+    const big = fbm2(x * 0.0016 + 3.3, z * 0.0016 + 44.1, 3);
+    const pa = fbm2(x * 0.0058 + 31.7, z * 0.0058 - 12.4, 3);
+    const pb = fbm2(x * 0.0185 - 7.1, z * 0.0185 + 22.9, 2);
+
+    STENCIL_S[0] = hf.surfaceAt(x, z);
+    STENCIL_S[1] = hf.surfaceAt(x - e, z - e);
+    STENCIL_S[2] = hf.surfaceAt(x + e, z - e);
+    STENCIL_S[3] = hf.surfaceAt(x - e, z + e);
+    STENCIL_S[4] = hf.surfaceAt(x + e, z + e);
+    _c.setRGB(0, 0, 0);
+    for (let k = 0; k < 5; k++) {
+      surfaceAlbedo(STENCIL_S[k], _t, h, sl, big, pa, pb);
+      const w = STENCIL_W[k];
+      _c.r += _t.r * w; _c.g += _t.g * w; _c.b += _t.b * w;
+    }
+    albedo[i * 3] = _c.r; albedo[i * 3 + 1] = _c.g; albedo[i * 3 + 2] = _c.b;
+
+    const ndl = _n.x * S3.x + _n.y * S3.y + _n.z * S3.z;
+    ndlArr[i] = ndl;
+    // Only faces that could see the sun need a ray; back faces are already
+    // dark, which roughly halves the cast count.
+    let sh = 1;
+    if (ndl <= 0.02) sh = 0;
+    else {
+      ro.set(x + _n.x * 0.6, h + 0.6, z + _n.z * 0.6);
+      if (hf.raycast(ro, S3, 1500, hit)) sh = 0;
+    }
+    shadow[i] = sh;
+
+    slopeColor(sl, _c).convertSRGBToLinear();
+    cl[i * 3] = _c.r; cl[i * 3 + 1] = _c.g; cl[i * 3 + 2] = _c.b;
+  }
+
+  // Pass 2: blur the shadow bit into a penumbra. A hard 1-bit shadow at grid
+  // resolution aliases into a dotted mess on grazing terrain.
+  // A 5x5 box on a 3.5 m grid is a 17 m penumbra: correct-looking two km away
+  // and a grey smudge from fifty metres. 3x3 keeps the aliasing off without
+  // turning every shadow into a bruise.
+  const soft = new Float32Array(count);
+  for (let k = 0; k < res; k++) {
+    for (let i = 0; i < res; i++) {
+      let s = 0, c = 0;
+      for (let b = -1; b <= 1; b++) {
+        const kk = k + b; if (kk < 0 || kk >= res) continue;
+        for (let a = -1; a <= 1; a++) {
+          const ii = i + a; if (ii < 0 || ii >= res) continue;
+          const w = 1 / (1 + a * a + b * b);
+          s += shadow[kk * res + ii] * w; c += w;
+        }
+      }
+      soft[k * res + i] = s / c;
+    }
+  }
+
+  // Pass 3: compose. Warm key, cool indigo fill, sky bounce on upward faces.
+  for (let i = 0; i < count; i++) {
+    const direct = celBand(ndlArr[i]) * (0.30 + 0.70 * soft[i]);
+    const ny = nrm.getY(i);
+    const ar = albedo[i * 3], ag = albedo[i * 3 + 1], ab = albedo[i * 3 + 2];
+    // Shadow side: darker AND hue-shifted toward indigo — never merely darker,
+    // and never anywhere near black. Blue is held up relative to red and green,
+    // which is what makes the shade read as sky-lit rather than as a black
+    // multiply.
+    const sr = lerp(ar * 0.50, P_SHADOW.r, 0.50);
+    const sg = lerp(ag * 0.50, P_SHADOW.g, 0.50);
+    const sb = lerp(ab * 0.60, P_SHADOW.b, 0.55);
+    // Lit side: lifted and pulled toward warm cream, more in red than in blue
+    // so the hue shifts toward amber instead of just brightening.
+    const lr = lerp(ar * 1.06, P_SUN.r, 0.22);
+    const lg = lerp(ag * 1.04, P_SUN.g, 0.17);
+    const lb = lerp(ab * 0.96, P_SUN.b, 0.10);
+    // Sky bounce is strongest on upward faces and, crucially, is added AFTER
+    // the key mix — so it lifts the shadow side without touching the contrast
+    // of the lit side. A big unlit volcano flank is otherwise one dead violet
+    // shape with no form in it at all.
+    const bounce = (0.34 + 0.66 * ny) * (0.11 + 0.07 * (1 - direct));
+    _c.setRGB(
+      lerp(sr, lr, direct) + P_SKY_BOUNCE.r * bounce,
+      lerp(sg, lg, direct) + P_SKY_BOUNCE.g * bounce,
+      lerp(sb, lb, direct) + P_SKY_BOUNCE.b * bounce);
+    _c.convertSRGBToLinear();
+    cs[i * 3] = _c.r; cs[i * 3 + 1] = _c.g; cs[i * 3 + 2] = _c.b;
+  }
+
+  pos.needsUpdate = true;
+  nrm.needsUpdate = true;
+  geo.computeBoundingSphere();
+  colSurface = cs;
+  colSlope = cl;
+  geo.setAttribute('color', new THREE.BufferAttribute(cs.slice(), 3));
+
+  // Lighting is already in the vertex colours, so the material is unlit.
+  const mat = new THREE.MeshBasicMaterial({ vertexColors: true, fog: true });
+  return new THREE.Mesh(geo, mat);
+}
+
+function setColourMode(mode) {
+  const attr = terrain.geometry.attributes.color;
+  attr.array.set(mode === 'slope' ? colSlope : colSurface);
+  attr.needsUpdate = true;
+}
+
+/**
+ * Debug sea: a grid whose vertex colour is driven by the depth of the terrain
+ * beneath it, with a bright shoal band at the waterline. The real water system
+ * belongs to another agent — this exists so the coastline is legible enough to
+ * judge, and so the shape of the shallows proves the beaches are beaches.
+ */
+function buildSea(scene) {
+  const shallow = paint(HEX.waterShallow);
+  const mid = paint(HEX.waterMid);
+  const deep = paint(HEX.waterDeep);
+  const foam = paint(HEX.waterFoam);
+  const haze = paint(HEX.skyHaze);
+  const edge = hf.half - 2;
+  const group = new THREE.Group();
+
+  /**
+   * @param {number} R    plane edge length, metres
+   * @param {number} N    segments per side
+   * @param {number} y    plane height
+   * @param {boolean} shore  sample the shoreline foam collar (inner tier only)
+   */
+  const tier = (R, N, y, shore) => {
+    const g = new THREE.PlaneGeometry(R, R, N, N);
+    g.rotateX(-Math.PI / 2);
+    const pos = g.attributes.position;
+    const col = new Float32Array(pos.count * 3);
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), z = pos.getZ(i);
+      // Outside the heightfield the sampler clamps to the domain edge, which
+      // would smear the coastal depth into radial streaks across the open
+      // ocean. Clamp the lookup and then let the open ocean deepen with
+      // distance, so there is no rectangle where the domain stops.
+      const cx = clamp01((x + edge) / (2 * edge)) * 2 * edge - edge;
+      const cz = clamp01((z + edge) / (2 * edge)) * 2 * edge - edge;
+      const r = Math.max(Math.abs(x), Math.abs(z));
+      const under = hf.height(cx, cz);
+      const depth = Math.max(Math.max(0, -under), Math.min(58, (r - 640) * 0.11));
+      _c.copy(shallow).lerp(mid, smoothstep(1.5, 14, depth));
+      _c.lerp(deep, smoothstep(12, 52, depth) * 0.82);
+      _c.lerp(foam, (1 - smoothstep(0.0, 2.4, depth)) * 0.55);
+      if (shore) {
+        // A depth test alone finds beaches and misses cliffs entirely: off a
+        // cliff the water is 10 m deep one metre from the rock, so the shoal
+        // band never appears and the sea meets the wall in a dead butt joint.
+        // Probing the neighbourhood for *any* land gives every shoreline its
+        // white wash, which is the thing that actually says "sea" in a painting.
+        const near = Math.max(under,
+          hf.height(cx + 26, cz), hf.height(cx - 26, cz),
+          hf.height(cx, cz + 26), hf.height(cx, cz - 26));
+        _c.lerp(foam, smoothstep(-7, 1.5, near) * 0.42);
+      }
+      // A long ocean swell. Without it the water is one flat slab of teal
+      // across the bottom third of every low shot. It only exists on the fine
+      // tier — the coarse one cannot sample a 300 m wave without aliasing —
+      // and it has to fade out before the tier's rim, or the two tiers disagree
+      // along that rim and draw a ruler-straight line across the open sea.
+      if (shore) {
+        const rimFade = 1 - smoothstep(R * 0.30, R * 0.46, Math.max(Math.abs(x), Math.abs(z)));
+        const swell = fbm2(x * 0.0032 + 12.7, z * 0.0032 - 5.1, 3) - 0.5;
+        _c.lerp(swell > 0 ? foam : deep, Math.abs(swell) * 0.20 * rimFade);
+      }
+      // Aerial perspective on the water too — and the sea has to reach the
+      // sky's own horizon cream by the time it gets there, or the two meet at a
+      // hard seam that reads as the edge of a painted backdrop.
+      _c.lerp(haze, smoothstep(700, 5200, Math.hypot(x, z)) * 0.86);
+      _c.convertSRGBToLinear();
+      col[i * 3] = _c.r; col[i * 3 + 1] = _c.g; col[i * 3 + 2] = _c.b;
+    }
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    const m = new THREE.MeshStandardMaterial({
+      vertexColors: true, roughness: 0.22, metalness: 0.0,
+      emissive: lin(HEX.waterMid), emissiveIntensity: 0.24,
+      // The beach ramps at ~1:19, so terrain and sea plane stay within a few
+      // centimetres of each other for tens of metres — from 2 km away that is a
+      // guaranteed depth tie, and a tie renders as a rash of speckles along
+      // every shoreline. Biasing the sea toward the camera makes the waterline
+      // resolve as a clean edge in the water's favour.
+      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -6,
+    });
+    const mesh = new THREE.Mesh(g, m);
+    mesh.position.y = y;
+    group.add(mesh);
+    return mesh;
+  };
+
+  // Two tiers. One uniform plane cannot do both jobs: fine enough at the coast
+  // to carry a foam line means half a million vertices out at the horizon.
+  tier(26000, 90, SEA - 0.16, false);   // open ocean, out past the visible edge
+  tier(5400, 540, SEA - 0.04, true);    // 10 m quads over the island and its shelf
+  scene.add(group);
+  return group;
+}
+
+/**
+ * Painted gradient dome with a warm horizon band, a sun disc and two soft
+ * gouache cloud bands. Not the real sky system — just enough that the island
+ * has something to be silhouetted against and the shots can be judged on their
+ * own terms. Uniforms are LINEAR (see the colour-space note at the top).
+ */
+function buildSky(scene) {
+  const geo = new THREE.SphereGeometry(6000, 64, 40);
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: {
+      uTop: { value: lin(HEX.skyZenith) },
+      uMid: { value: lin(HEX.skyMid) },
+      uHorizon: { value: lin(HEX.skyHorizon) },
+      uHaze: { value: lin(HEX.skyHaze) },
+      uCloudLit: { value: lin(HEX.cloudLit) },
+      uCloudShade: { value: lin(HEX.cloudShadow) },
+      uSunCore: { value: lin(HEX.sunCore) },
+      uSunWarm: { value: lin(HEX.sunWarm) },
+      uSunDir: { value: SUN_DIR.clone() },
+    },
+    vertexShader: `varying vec3 vP;
+      void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+    fragmentShader: `
+      uniform vec3 uTop, uMid, uHorizon, uHaze, uCloudLit, uCloudShade, uSunCore, uSunWarm;
+      uniform vec3 uSunDir;
+      varying vec3 vP;
+
+      float h21(vec2 p){ p = fract(p*vec2(127.1,311.7)); p += dot(p,p+34.5); return fract(p.x*p.y*95.43); }
+      float vnoise(vec2 p){
+        vec2 i = floor(p), f = fract(p);
+        f = f*f*(3.0-2.0*f);
+        return mix(mix(h21(i), h21(i+vec2(1,0)), f.x),
+                   mix(h21(i+vec2(0,1)), h21(i+vec2(1,1)), f.x), f.y);
+      }
+      float fbm(vec2 p){
+        float s = 0.0, a = 0.5;
+        for (int i = 0; i < 5; i++){ s += vnoise(p)*a; p *= 2.03; p += 11.3; a *= 0.5; }
+        return s;
+      }
+
+      void main(){
+        vec3 d = normalize(vP);
+        float y = d.y;
+        vec3 c = mix(uMid, uTop, smoothstep(0.30, 1.05, y));
+        c = mix(uHorizon, c, smoothstep(0.0, 0.26, y));
+        // A wide warm band hugging the horizon: the aerial-perspective cue that
+        // makes distance read as air rather than as fog.
+        c = mix(c, uHaze, smoothstep(0.24, -0.06, y) * 0.92);
+
+        // Sun: a small hard core inside a wide warm bloom, warmest low down.
+        float sd = max(dot(d, uSunDir), 0.0);
+        c += uSunWarm * pow(sd, 90.0) * 0.55;
+        c += uSunCore * pow(sd, 3000.0) * 2.2;
+
+        // Two cumulus bands. Flattening the domain by 1/y projects them onto a
+        // plane, so they compress toward the horizon the way real cloud decks
+        // do instead of hanging as a spherical wallpaper.
+        float lift = max(y, 0.035);
+        vec2 q = d.xz / lift;
+        float band = smoothstep(0.02, 0.16, y) * (1.0 - smoothstep(0.58, 1.0, y));
+        float n = fbm(q * 0.55 + vec2(3.1, 1.7));
+        float n2 = fbm(q * 1.60 - vec2(7.4, 2.2));
+        float m = n * 0.75 + n2 * 0.25;
+        float cover = smoothstep(0.44, 0.61, m) * band;
+        // Gouache edge: the cloud body is nearly flat, the rim is a hard-ish
+        // step, and the underside keeps a cool violet — never a grey airbrush.
+        float lit = smoothstep(0.50, 0.78, m);
+        vec3 cloud = mix(uCloudShade, uCloudLit, lit);
+        cloud = mix(cloud, uSunWarm, pow(sd, 6.0) * 0.45);
+        c = mix(c, cloud, cover * 0.85);
+
+        gl_FragColor = vec4(c, 1.0);
+        // A raw ShaderMaterial gets none of Three's output plumbing, so the
+        // linear uniforms would land un-encoded in an sRGB buffer and read as
+        // an over-saturated navy. These two chunks are not optional.
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -1;
+  scene.add(mesh);
+  return mesh;
+}
+
+/** Thin ribbons along the carved road centrelines so the corridor is legible. */
+function buildRoadRibbons(scene, roads) {
+  const group = new THREE.Group();
+  for (const { pts, width } of roads) {
+    const n = pts.length;
+    const verts = new Float32Array(n * 2 * 3);
+    const idx = [];
+    const t = new THREE.Vector3(), r = new THREE.Vector3();
+    for (let i = 0; i < n; i++) {
+      const a = pts[Math.max(0, i - 1)], b = pts[Math.min(n - 1, i + 1)];
+      t.set(b.x - a.x, 0, b.z - a.z).normalize();
+      r.set(-t.z, 0, t.x).multiplyScalar(width * 0.5);
+      const p = pts[i];
+      const y = hf.height(p.x, p.z) + 0.30;
+      verts[i * 6] = p.x - r.x; verts[i * 6 + 1] = y; verts[i * 6 + 2] = p.z - r.z;
+      verts[i * 6 + 3] = p.x + r.x; verts[i * 6 + 4] = y; verts[i * 6 + 5] = p.z + r.z;
+      if (i < n - 1) {
+        const o = i * 2;
+        idx.push(o, o + 1, o + 2, o + 1, o + 3, o + 2);
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+    g.setIndex(idx);
+    g.computeVertexNormals();
+    // Unlit like the terrain, so the colour has to include its own key light:
+    // flat asphalt facing a 31° sun sits on the ramp's upper step.
+    const litCol = paint(HEX.asphalt).lerp(P_SUN, 0.16).convertSRGBToLinear();
+    group.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+      color: litCol, side: THREE.DoubleSide, fog: true,
+    })));
+  }
+  group.visible = false;
+  scene.add(group);
+  return group;
+}
+
+/** Draw the river / switchback / haul-road authored polylines as ribbons. */
+function buildPathOverlay(scene) {
+  const group = new THREE.Group();
+  const add = (P, hex, lift) => {
+    const pts = [];
+    for (let i = 0; i < P.length; i += 3) {
+      pts.push(new THREE.Vector3(P[i], hf.height(P[i], P[i + 2]) + lift, P[i + 2]));
+    }
+    const geo = new THREE.BufferGeometry().setFromPoints(pts);
+    const mat = new THREE.LineBasicMaterial({
+      color: lin(hex), transparent: true, opacity: 0.92,
+    });
+    group.add(new THREE.Line(geo, mat));
+  };
+  add(hf.riverPath, HEX.popCyan, 1.2);
+  add(hf.switchbackPath, HEX.popYellow, 1.2);
+  add(hf.haulRoadPath, HEX.popOrange, 1.2);
+  group.visible = false;
+  scene.add(group);
+  return group;
+}
+
+// --- legend / stats panel --------------------------------------------------
+
+function makePanel(camera) {
+  panelCanvas = document.createElement('canvas');
+  panelCanvas.width = 660;
+  panelCanvas.height = 560;
+  panelTex = new THREE.CanvasTexture(panelCanvas);
+  panelTex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.MeshBasicMaterial({
+    map: panelTex, transparent: true, depthTest: false, depthWrite: false,
+    toneMapped: false,
+  });
+  panel = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
+  panel.renderOrder = 999;
+  panel.frustumCulled = false;
+  camera.add(panel);
+  return panel;
+}
+
+function layoutPanel(camera, aspect, frac = 0.40) {
+  // Must clear the near plane (1.5 m) or the whole card is clipped away and the
+  // assertions vanish from the screenshot — which is how you ship a green run
+  // with no evidence in it.
+  const dist = 2.6;
+  const vh = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) * dist;
+  const vw = vh * aspect;
+  const h = vh * frac;
+  const w = h * (panelCanvas.width / panelCanvas.height);
+  panel.scale.set(w, h, 1);
+  panel.position.set(-vw * 0.5 + w * 0.5 + vw * 0.02, -vh * 0.5 + h * 0.5 + vh * 0.02, -dist);
+}
+
+function drawPanel(kind) {
+  const g = panelCanvas.getContext('2d');
+  const W = panelCanvas.width, H = panelCanvas.height;
+  g.clearRect(0, 0, W, H);
+  // Warm paper card with an ink border — no pure black, no pure white.
+  g.fillStyle = 'rgba(253,246,230,0.90)';
+  roundRect(g, 6, 6, W - 12, H - 12, 14);
+  g.fill();
+  g.strokeStyle = HEX.inkMid;
+  g.lineWidth = 3;
+  g.stroke();
+
+  g.fillStyle = HEX.inkDark;
+  g.font = '600 30px ui-monospace, monospace';
+  g.fillText(kind === 'slope' ? 'SLOPE  sin(θ)' : 'SURFACE', 28, 48);
+
+  let y = 84;
+  g.font = '22px ui-monospace, monospace';
+  const swatch = (hex, label) => {
+    g.fillStyle = hex;
+    g.fillRect(28, y - 17, 46, 22);
+    g.strokeStyle = HEX.inkMid; g.lineWidth = 1.5;
+    g.strokeRect(28, y - 17, 46, 22);
+    g.fillStyle = HEX.inkDark;
+    g.fillText(label, 88, y);
+    y += 30;
+  };
+  if (kind === 'slope') {
+    for (const s of SLOPE_STOPS) swatch(s.hex, s.label);
+  } else {
+    for (const k of [SURFACE.SAND, SURFACE.GRASS, SURFACE.DIRT, SURFACE.STONE, SURFACE.WATER]) {
+      swatch(SURF_HEX[k], SURF_NAME[k]);
+    }
+  }
+
+  y += 14;
+  g.strokeStyle = HEX.paperShade; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(24, y - 16); g.lineTo(W - 24, y - 16); g.stroke();
+  g.font = '600 22px ui-monospace, monospace';
+  g.fillStyle = HEX.inkDark;
+  g.fillText('ASSERTIONS', 28, y + 12);
+  y += 42;
+  g.font = '19px ui-monospace, monospace';
+  for (const line of (stats ? stats.lines : ['(pending)'])) {
+    g.fillStyle = line.startsWith('FAIL') ? HEX.popRed
+      : line.startsWith('PASS') ? '#2f6b47' : HEX.inkMid;
+    g.fillText(line, 28, y);
+    y += 25;
+  }
+  panelTex.needsUpdate = true;
+}
+
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+// --- assertions -----------------------------------------------------------
+
+function runAssertions() {
+  const rng = makeRng('hf-assert');
+  const half = hf.half;
+  const lines = [];
+  const res = { pass: true };
+
+  // 1. C1: analytic normal vs central-difference normal, plus a dedicated
+  //    cell-boundary gradient-continuity probe (the thing a wheel would feel).
+  let maxGradErr = 0;
+  const eps = 0.35;
+  for (let i = 0; i < 600; i++) {
+    const x = rng.range(-half + 40, half - 40);
+    const z = rng.range(-half + 40, half - 40);
+    const gxA = -(hf.normal(x, z, _n).x / hf.normal(x, z, _n).y);
+    const gzA = -(hf.normal(x, z, _n).z / hf.normal(x, z, _n).y);
+    const gxF = (hf.height(x + eps, z) - hf.height(x - eps, z)) / (2 * eps);
+    const gzF = (hf.height(x, z + eps) - hf.height(x, z - eps)) / (2 * eps);
+    maxGradErr = Math.max(maxGradErr, Math.abs(gxA - gxF), Math.abs(gzA - gzF));
+  }
+  let maxJump = 0;
+  for (let i = 0; i < 400; i++) {
+    // Land exactly on a grid line, then read the gradient either side of it.
+    const gi = rng.int(6, hf.n - 8), gk = rng.int(6, hf.n - 8);
+    const x = -half + gi * hf.cell, z = -half + gk * hf.cell;
+    const d = 1e-3;
+    const a = hf.gradient(x - d, z), b = hf.gradient(x + d, z);
+    const c = hf.gradient(x, z - d), e = hf.gradient(x, z + d);
+    maxJump = Math.max(maxJump, Math.abs(a - b), Math.abs(c - e));
+  }
+  const c1ok = maxGradErr < 0.06 && maxJump < 0.02;
+  res.pass = res.pass && c1ok;
+  lines.push(`${c1ok ? 'PASS' : 'FAIL'} C1  grad err ${maxGradErr.toFixed(4)}  seam jump ${maxJump.toFixed(5)}`);
+  res.maxGradErr = maxGradErr;
+  res.maxSeamJump = maxJump;
+
+  // 2. raycast agrees with height() for 500 random downward rays.
+  const hit = { point: new THREE.Vector3(), normal: new THREE.Vector3() };
+  const o = new THREE.Vector3(), d = new THREE.Vector3(0, -1, 0);
+  let maxRayErr = 0, misses = 0;
+  for (let i = 0; i < 500; i++) {
+    const x = rng.range(-half + 20, half - 20);
+    const z = rng.range(-half + 20, half - 20);
+    o.set(x, hf.maxHeight + 60, z);
+    if (hf.raycast(o, d, 600, hit)) {
+      maxRayErr = Math.max(maxRayErr, Math.abs(hit.point.y - hf.height(x, z)));
+    } else misses++;
+  }
+  const rayOk = misses === 0 && maxRayErr < 0.02;
+  res.pass = res.pass && rayOk;
+  lines.push(`${rayOk ? 'PASS' : 'FAIL'} raycast  max err ${(maxRayErr * 100).toFixed(3)} cm  misses ${misses}`);
+  res.maxRayErr = maxRayErr;
+  res.rayMisses = misses;
+
+  // 2b. Oblique rays must not tunnel: fire low-angle rays across the island and
+  //     verify the reported point really is on the surface.
+  let obliqueBad = 0, obliqueMax = 0;
+  const od = new THREE.Vector3();
+  for (let i = 0; i < 200; i++) {
+    const a = rng.range(0, Math.PI * 2);
+    o.set(Math.cos(a) * 1150, rng.range(6, 120), Math.sin(a) * 1150);
+    od.set(-Math.cos(a), rng.range(-0.16, -0.01), -Math.sin(a)).normalize();
+    if (hf.raycast(o, od, 2600, hit)) {
+      const e = Math.abs(hit.point.y - hf.height(hit.point.x, hit.point.z));
+      obliqueMax = Math.max(obliqueMax, e);
+      if (e > 0.02) obliqueBad++;
+    }
+  }
+  const obOk = obliqueBad === 0;
+  res.pass = res.pass && obOk;
+  lines.push(`${obOk ? 'PASS' : 'FAIL'} oblique  max err ${(obliqueMax * 100).toFixed(3)} cm`);
+
+  // 3/4/5. One 400x400 sweep for NaNs, sea-level area and drivable fraction.
+  const G = 400;
+  let nan = 0, sea = 0, land = 0, drivable = 0;
+  let hmin = Infinity, hmax = -Infinity;
+  const surfCount = {};
+  for (let k = 0; k < G; k++) {
+    const z = -half + (k + 0.5) * (hf.size / G);
+    for (let i = 0; i < G; i++) {
+      const x = -half + (i + 0.5) * (hf.size / G);
+      const h = hf.height(x, z);
+      const s = hf.slope(x, z);
+      const sf = hf.surfaceAt(x, z);
+      hf.normal(x, z, _n);
+      if (!Number.isFinite(h) || !Number.isFinite(s) || !Number.isFinite(_n.y) ||
+          !Number.isFinite(sf)) nan++;
+      if (h < hmin) hmin = h;
+      if (h > hmax) hmax = h;
+      surfCount[sf] = (surfCount[sf] || 0) + 1;
+      if (h <= SEA) sea++;
+      else { land++; if (s < 0.35) drivable++; }
+    }
+  }
+  const total = G * G;
+  const seaFrac = sea / total;
+  const drivFrac = land ? drivable / land : 0;
+
+  const nanOk = nan === 0;
+  res.pass = res.pass && nanOk;
+  lines.push(`${nanOk ? 'PASS' : 'FAIL'} no NaN over ${G}x${G} (${nan} bad)`);
+
+  const seaOk = seaFrac > 0.18 && seaFrac < 0.45;
+  res.pass = res.pass && seaOk;
+  lines.push(`${seaOk ? 'PASS' : 'FAIL'} sea area ${(seaFrac * 100).toFixed(1)}%  (want 18-45)`);
+
+  const drivOk = drivFrac > 0.55;
+  res.pass = res.pass && drivOk;
+  lines.push(`${drivOk ? 'PASS' : 'FAIL'} drivable ${(drivFrac * 100).toFixed(1)}% of land (want >55)`);
+
+  lines.push(`     h ${hmin.toFixed(1)} .. ${hmax.toFixed(1)} m   fall ${hf.waterfall.drop.toFixed(1)} m`);
+  const sc = Object.keys(surfCount)
+    .sort((a, b) => surfCount[b] - surfCount[a])
+    .map((k) => `${SURF_NAME[k] || k}:${((surfCount[k] / total) * 100).toFixed(0)}%`)
+    .join(' ');
+  lines.push(`     ${sc}`);
+  lines.push(`     grid ${hf.n}x${hf.n} @ ${hf.cell.toFixed(2)} m   build ${hf.buildMs.toFixed(0)} ms`);
+
+  Object.assign(res, {
+    seaFraction: seaFrac, drivableFraction: drivFrac, nan,
+    minHeight: hmin, maxHeight: hmax, surfaceHistogram: surfCount, lines,
+  });
+  for (const l of lines) console.log('[heightfield] ' + l);
+  if (!res.pass) console.error('heightfield: assertions FAILED\n' + lines.join('\n'));
+  return res;
+}
+
+// --- carve test -----------------------------------------------------------
+
+/**
+ * Two roads carved over deliberately rough ground — one climbing the valley's
+ * east shoulder onto the ridge toe, one crossing it — so the shot can show both
+ * a smooth corridor and a sane junction.
+ */
+function carveTestRoads() {
+  const mk = (raw, smoothPasses) => {
+    const pts = raw.map(([x, z]) => new THREE.Vector3(x, hf.height(x, z), z));
+    // A road has its own vertical curvature: low-pass the sampled ground so the
+    // profile is something a car could actually take at speed.
+    for (let p = 0; p < smoothPasses; p++) {
+      const y = pts.map((v) => v.y);
+      for (let i = 1; i < pts.length - 1; i++) {
+        pts[i].y = (y[i - 1] + 2 * y[i] + y[i + 1]) * 0.25;
+      }
+    }
+    return pts;
+  };
+
+  // roadA traverses the volcano's gullied west flank: every gully is a fill,
+  // every spur is a cut, which is exactly what the shoulder blend has to hide.
+  const a = [];
+  for (let i = 0; i <= 34; i++) {
+    const t = i / 34;
+    a.push([lerp(58, 392, t), lerp(258, 84, t) + Math.sin(t * 3.3) * 46]);
+  }
+  // roadB crosses it, to prove two carves in the same ground do not fight.
+  const b = [];
+  for (let i = 0; i <= 24; i++) {
+    const t = i / 24;
+    b.push([lerp(300, 190, t) + Math.sin(t * 2.6) * 34, lerp(-46, 300, t)]);
+  }
+  const roadA = mk(a, 40);
+  const roadB = mk(b, 34);
+  hf.carveRoad(roadA, 12, 16);
+  hf.carveRoad(roadB, 9, 13);
+  // Idempotency + order independence: carving the same corridors again, in the
+  // reverse order, must leave the field bit-for-bit where it already was.
+  hf.carveRoad(roadB, 9, 13);
+  hf.carveRoad(roadA, 12, 16);
+  // A plaza pad sitting exactly on the crossing of the two roads (they meet
+  // near 257,196). Three carves fighting over the same cells is the case the
+  // accumulator exists for; putting the pad anywhere else would be a softer
+  // test. The blend is as wide as the pad because on sloping ground a narrow
+  // one leaves a steep collar that classifies as rock and reads as a crater.
+  hf.carveFlat(257, 196, 22, hf.height(257, 196), 24);
+  hf.finalize();
+  return { roadA, roadB };
+}
+
+// ---------------------------------------------------------------------------
+
+previewPage({
+  title: 'heightfield',
+  prefix: 'hf_',
+  background: HEX.skyHaze,
+  cameraPos: [-980, 780, 1180],
+  cameraTarget: [60, 40, -180],
+  fov: 42,
+  // A 0.1 m near plane against a 9 km far plane throws away almost the whole
+  // depth buffer. At 2 km the beach and the sea plane then tie, and the
+  // waterline dissolves into speckle. 1.5 m costs nothing here and buys back
+  // more than four bits of precision.
+  near: 1.5,
+  far: 9000,
+  shots: {
+    island: {
+      pos: [-950, 830, 1030], target: [130, 22, -140], fov: 45, warmup: 4,
+      setup(ctx) { poseFor(ctx, 'surface', true, 0.32); },
+    },
+    carve: {
+      pos: [40, 106, 330], target: [252, 44, 152], fov: 48, warmup: 4,
+      setup(ctx) { poseFor(ctx, 'surface', false, 0.30, true); },
+    },
+    slopes: {
+      pos: [-20, 2460, 470], target: [-20, 6, -80], fov: 43, warmup: 4,
+      setup(ctx) { poseFor(ctx, 'slope', true, 0.42); },
+    },
+    coast: {
+      pos: [-1030, 3.5, -370], target: [-740, 52, -210], fov: 52, warmup: 4,
+      setup(ctx) {
+        poseFor(ctx, 'surface', false);
+        // Hand-picking a camera position out at sea is guesswork: the coastline
+        // is noise-displaced by up to 200 m, so a hard-coded point can end up
+        // buried inside a headland. Walk out from the cliff instead.
+        // Aiming well above the cliff top pushes the horizon down the frame:
+        // half a screen of empty water is not a composition.
+        placeSeaCamera(ctx, -740, 52, -210, -0.876, -0.482, 335, 3.5);
+      },
+    },
+  },
+
+  async init(ctx) {
+    const { scene, camera, renderer } = ctx;
+
+    hf = new Heightfield({ seed: 'sunset-runners', resolution: 513 });
+    window.__HF__ = hf;
+
+    // Carving happens before the mesh is built so the debug mesh shows the
+    // final, finalized field.
+    const roads = carveTestRoads();
+
+    terrain = buildTerrain(513);
+    scene.add(terrain);
+    buildSky(scene);
+    ctx.sea = buildSea(scene);
+    ctx.paths = buildPathOverlay(scene);
+    ctx.ribbons = buildRoadRibbons(scene, [
+      { pts: roads.roadA, width: 12 }, { pts: roads.roadB, width: 9 },
+    ]);
+
+    // Terrain lighting is baked; the real lights exist only for the sea, whose
+    // cel-glint off a low warm sun is what stops the water reading as a slab.
+    if (ctx.sun) {
+      ctx.sun.castShadow = false;
+      ctx.sun.color = lin(HEX.sunLight);
+      ctx.sun.intensity = 2.4;
+      ctx.sun.position.copy(SUN_DIR).multiplyScalar(2600);
+    }
+    if (ctx.hemi) {
+      ctx.hemi.color = lin(HEX.skyBounce);
+      ctx.hemi.groundColor = lin(HEX.groundBounce);
+      ctx.hemi.intensity = 1.0;
+    }
+    renderer.shadowMap.enabled = false;
+    // Every colour in this page is authored straight out of the palette and
+    // hand-composited, so a filmic curve on top only muddies it. The real game
+    // tonemaps in postfx; this page shows the palette as written.
+    renderer.toneMapping = THREE.NoToneMapping;
+    renderer.toneMappingExposure = 1.0;
+    // Aerial perspective goes warm cream-rose, never grey — and stays light
+    // enough that the far side of the island is still readable.
+    ctx.hazeFog = new THREE.FogExp2(lin(HEX.skyHaze), 0.00019);
+    scene.fog = ctx.hazeFog;
+
+    // The panel is a camera child, so the camera has to be in the graph.
+    scene.add(camera);
+    makePanel(camera);
+
+    stats = runAssertions();
+    window.__TEST_RESULT__ = {
+      name: 'heightfield',
+      pass: stats.pass,
+      lines: stats.lines,
+      maxGradErr: stats.maxGradErr,
+      maxSeamJump: stats.maxSeamJump,
+      maxRayErr: stats.maxRayErr,
+      rayMisses: stats.rayMisses,
+      nan: stats.nan,
+      seaFraction: stats.seaFraction,
+      drivableFraction: stats.drivableFraction,
+      minHeight: stats.minHeight,
+      maxHeight: stats.maxHeight,
+      buildMs: hf.buildMs,
+    };
+    drawPanel('surface');
+    panel.visible = false;
+
+    if (!window.__CAPTURE_DONE__ && !location.search.includes('capture')) {
+      // Interactive use: show the surface legend and the authored paths.
+      panel.visible = true;
+      ctx.paths.visible = true;
+      ctx.ribbons.visible = true;
+      drawPanel('surface');
+      layoutPanel(camera, camera.aspect, 0.42);
+    }
+  },
+});
+
+/** Per-shot presentation: colour mode, legend visibility, panel size. */
+function poseFor(ctx, mode, showPanel, frac = 0.42, ribbons = false) {
+  setColourMode(mode);
+  ctx.paths.visible = mode !== 'slope' && !ribbons;
+  ctx.ribbons.visible = !!ribbons;
+  // The slope view is a data readout, not a landscape. Aerial perspective is
+  // right for every other shot and is a lie in this one — from 2.5 km up it
+  // washes the ramp out by a fifth and the legend stops matching the image.
+  ctx.scene.fog = mode === 'slope' ? null : ctx.hazeFog;
+  panel.visible = !!showPanel;
+  if (showPanel) {
+    drawPanel(mode);
+    layoutPanel(ctx.camera, ctx.camera.aspect, frac);
+  }
+}
+
+/**
+ * Put the camera out at sea, `dist` metres from `(tx,tz)` along the outward
+ * direction, at eye height — and keep walking seaward until the ground under it
+ * really is submerged. The coastline is displaced by up to 200 m of noise, so a
+ * literal coordinate is a coin flip between "boat" and "inside a headland".
+ */
+function placeSeaCamera(ctx, tx, ty, tz, dx, dz, dist, eye) {
+  const l = Math.hypot(dx, dz) || 1;
+  dx /= l; dz /= l;
+  let d = dist;
+  for (let i = 0; i < 90; i++) {
+    const cx = tx + dx * d, cz = tz + dz * d;
+    if (Math.abs(cx) > hf.half - 30 || Math.abs(cz) > hf.half - 30) break;
+    if (hf.height(cx, cz) < -1.5) break;
+    d += 9;
+  }
+  ctx.camera.position.set(tx + dx * d, eye, tz + dz * d);
+  ctx.camera.lookAt(tx, ty, tz);
+  ctx.controls.target.set(tx, ty, tz);
+  ctx.camera.updateMatrixWorld(true);
+}
+</script>
+</body>
+</html>

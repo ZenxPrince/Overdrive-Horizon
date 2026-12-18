@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>drive stress test</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>
+  html,body{margin:0;background:#1a1730;color:#fdf6e6;font:13px/1.5 ui-monospace,Menlo,monospace}
+  #cv{display:block;margin:0 auto}
+  #log{padding:12px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<canvas id="cv" width="1600" height="1000"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+/**
+ * HEADLESS DRIVING STRESS TEST.
+ *
+ * Simulates a long, deliberately abusive driving session against the real
+ * vehicle physics and the real world collision, with no rendering, then draws a
+ * report: a top-down trace of everywhere the car went, with every failure
+ * marked. This is the test that proves the single hardest requirement — that a
+ * car can never get permanently stuck, wedged, inverted or dropped out of the
+ * world.
+ *
+ *   python3 tools/shot.py tests/drive.html --expect drive_report_v1 \
+ *       --report drive_ --label v1 --timeout 600 --extra 'sim=600&cars=4'
+ *
+ * Query params: sim=<simulated seconds> cars=<n> seed=<s> chaos=<0..1>
+ */
+import * as THREE from 'three';
+import { World, makeHit } from '../src/world/world.js';
+import { makeRng, clamp, clamp01, damp } from '../src/core/rng.js';
+import { HEX, SURFACE } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+
+const qs = new URLSearchParams(location.search);
+const SIM_SECONDS = parseFloat(qs.get('sim') || '420');
+const CAR_COUNT = parseInt(qs.get('cars') || '4', 10);
+const SEED = qs.get('seed') || 'stress';
+const CHAOS = parseFloat(qs.get('chaos') || '0.55');
+const LABEL = qs.get('label') || 'v1';
+const FIXED_DT = 1 / 120;
+
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+window.addEventListener('unhandledrejection', (e) => errors.push('rejection: ' + String(e.reason)));
+const origErr = console.error;
+console.error = (...a) => { errors.push(a.map(String).join(' ')); origErr.apply(console, a); };
+
+// ---------------------------------------------------------------------------
+// An autopilot that drives the road network competently, then periodically does
+// something stupid on purpose. The stupid parts are the point: real players ram
+// walls, reverse into scenery and land upside down on a roof.
+// ---------------------------------------------------------------------------
+const _fwd = new THREE.Vector3();
+const _tgt = new THREE.Vector3();
+const _toTgt = new THREE.Vector3();
+const _nearOut = {};
+
+class AutoPilot {
+  constructor(vehicle, world, rng) {
+    this.v = vehicle;
+    this.world = world;
+    this.rng = rng;
+    this.input = {
+      throttle: 0, brake: 0, steer: 0, handbrake: 0, boost: 0,
+      lookBack: false, reset: false, horn: false, camToggle: false, pause: false,
+      ui: { up: false, down: false, left: false, right: false, confirm: false, back: false },
+      device: 'keyboard', gamepadIndex: null,
+    };
+    this.mode = 'drive';
+    this.modeTimer = rng.range(3, 9);
+    this.lookAhead = 18;
+  }
+
+  /** Pick a new behaviour. Weighted toward driving, with regular abuse. */
+  _reroll() {
+    const r = this.rng.next();
+    if (r < 1 - CHAOS) { this.mode = 'drive'; this.modeTimer = this.rng.range(6, 18); return; }
+    const abuse = this.rng.pick([
+      'rammWall', 'offroad', 'handbrakeSpin', 'reverse', 'fullLock',
+      'brakeStand', 'zigzag', 'stopDead', 'boostEverything',
+    ]);
+    this.mode = abuse;
+    this.modeTimer = this.rng.range(1.5, 5);
+  }
+
+  update(dt) {
+    this.modeTimer -= dt;
+    if (this.modeTimer <= 0) this._reroll();
+
+    const inp = this.input;
+    inp.reset = false;
+    inp.handbrake = 0;
+    inp.boost = 0;
+    inp.brake = 0;
+    inp.throttle = 1;
+
+    // Steering toward a point ahead on the road, which is also what makes the
+    // "wander off and come back" recovery behaviour exercise the road edges.
+    let steer = 0;
+    const net = this.world.network;
+    if (net && net.nearest) {
+      const near = net.nearest(this.v.position.x, this.v.position.z, _nearOut);
+      if (near && near.point) {
+        const ahead = this.lookAhead + this.v.speed * 0.35;
+        if (near.tangent) {
+          _tgt.copy(near.point).addScaledVector(near.tangent, ahead);
+        } else {
+          _tgt.copy(near.point);
+        }
+        _toTgt.copy(_tgt).sub(this.v.position);
+        _toTgt.y = 0;
+        _fwd.copy(this.v.forward || _fwd.set(0, 0, 1));
+        _fwd.y = 0;
+        if (_fwd.lengthSq() > 1e-6 && _toTgt.lengthSq() > 1e-6) {
+          _fwd.normalize();
+          _toTgt.normalize();
+          const cross = _fwd.x * _toTgt.z - _fwd.z * _toTgt.x;
+          const dot = clamp(_fwd.dot(_toTgt), -1, 1);
+          steer = clamp(-Math.atan2(cross, dot) * 1.4, -1, 1);
+        }
+      }
+    } else {
+      // No road network: drive in a big circle so we still cover ground.
+      steer = 0.25;
+    }
+
+    switch (this.mode) {
+      case 'drive':
+        inp.steer = steer;
+        inp.throttle = 1;
+        if (this.v.speed > 55) inp.boost = 1;
+        break;
+      case 'rammWall':
+        inp.steer = clamp(steer + (this.rng.next() < 0.5 ? 1 : -1) * 1.2, -1, 1);
+        inp.throttle = 1;
+        break;
+      case 'offroad':
+        inp.steer = clamp(steer + this.rng.range(-0.8, 0.8), -1, 1);
+        inp.throttle = 1;
+        break;
+      case 'handbrakeSpin':
+        inp.steer = this.rng.next() < 0.5 ? 1 : -1;
+        inp.handbrake = 1;
+        inp.throttle = 0.6;
+        break;
+      case 'reverse':
+        inp.throttle = 0;
+        inp.brake = 1;
+        inp.steer = -steer;
+        break;
+      case 'fullLock':
+        inp.steer = this.rng.next() < 0.5 ? 1 : -1;
+        inp.throttle = 1;
+        break;
+      case 'brakeStand':
+        inp.throttle = 1;
+        inp.brake = 1;
+        inp.steer = steer * 0.3;
+        break;
+      case 'zigzag':
+        inp.steer = Math.sin(performance.now() * 0.02) * 0.9;
+        inp.throttle = 1;
+        break;
+      case 'stopDead':
+        inp.throttle = 0;
+        inp.brake = 1;
+        inp.steer = 0;
+        break;
+      case 'boostEverything':
+        inp.steer = steer;
+        inp.throttle = 1;
+        inp.boost = 1;
+        break;
+    }
+    return inp;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Per-car failure tracking. These thresholds define "it just works".
+// ---------------------------------------------------------------------------
+class Watchdog {
+  constructor(vehicle, index) {
+    this.v = vehicle;
+    this.index = index;
+    this.stuckTimer = 0;
+    this.invertTimer = 0;
+    this.trace = [];          // sampled path, for the map
+    this.incidents = [];      // {kind, x, z, t}
+    this.maxSpeed = 0;
+    this.speedSum = 0;
+    this.speedSamples = 0;
+    this.distance = 0;
+    this.respawns = 0;
+    this._lastX = vehicle.position.x;
+    this._lastZ = vehicle.position.z;
+    this._lastY = vehicle.position.y;
+    this._traceAccum = 0;
+    // Displacement references for the stuck / phantom-speed checks.
+    this._stuckRefX = vehicle.position.x;
+    this._stuckRefZ = vehicle.position.z;
+    this._stuckRefT = 0;
+    this._ghostRefX = vehicle.position.x;
+    this._ghostRefZ = vehicle.position.z;
+    this._ghostRefT = 0;
+    this._ghostClaimed = 0;
+  }
+
+  record(kind, t) {
+    this.incidents.push({
+      kind, t,
+      x: this.v.position.x, y: this.v.position.y, z: this.v.position.z,
+      speed: this.v.speed, gear: this.v.gear,
+      wheels: this.v.groundedWheels, recovering: !!this.v.recovering,
+      dispSpeed: this.v._dispSpeed, stuckTimer: this.v._stuckTimer,
+    });
+  }
+
+  update(dt, t, world) {
+    const v = this.v;
+    const p = v.position;
+
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z) ||
+        !Number.isFinite(v.speed)) {
+      this.record('NaN', t);
+      return;
+    }
+
+    const dx = p.x - this._lastX, dz = p.z - this._lastZ, dy = p.y - this._lastY;
+    const stepDist = Math.hypot(dx, dy, dz);
+    // A single 1/120 s step should never move a car more than ~1 m even at
+    // 330 km/h; anything more means a teleport or a solver explosion — unless
+    // the vehicle is mid-recovery, whose deliberate slide home is the fix
+    // working, not a defect.
+    if (stepDist > 3.0 && !v.recovering) this.record('teleport', t);
+    if (v.recovering) this.respawns++;
+    this.distance += Math.hypot(dx, dz);
+    this._lastX = p.x; this._lastZ = p.z; this._lastY = p.y;
+
+    this.maxSpeed = Math.max(this.maxSpeed, v.speed || 0);
+    this.speedSum += v.speed || 0;
+    this.speedSamples++;
+
+    if (p.y < -60) this.record('fellThroughWorld', t);
+
+    // Below the ground surface by a real margin => penetration recovery failed.
+    if (world.heightfield) {
+      const h = world.heightfield.height(p.x, p.z);
+      if (p.y < h - 2.5) this.record('belowTerrain', t);
+    }
+
+    // STUCK: throttle held but the car is not actually going anywhere.
+    //
+    // This MUST be measured as real displacement, not as `vehicle.speed`. A car
+    // wedged against a wall keeps a large velocity vector — the solver blocks
+    // the position but never zeroes the velocity — so it happily reports
+    // 78 km/h while sitting still. An earlier version of this watchdog checked
+    // `v.speed` and therefore scored a pinned car as perfectly healthy.
+    const wantsToMove = (v.throttle || 0) > 0.4 || (this._inputThrottle || 0) > 0.4;
+    this._stuckRefT += dt;
+    if (this._stuckRefT >= 0.5) {
+      const moved = Math.hypot(p.x - this._stuckRefX, p.z - this._stuckRefZ);
+      // Under 0.35 m in half a second is 0.7 m/s — slower than walking pace,
+      // which no car under throttle should ever be.
+      if (wantsToMove && moved < 0.35) this.stuckTimer += this._stuckRefT;
+      else this.stuckTimer = 0;
+      this._stuckRefT = 0;
+      this._stuckRefX = p.x;
+      this._stuckRefZ = p.z;
+    }
+    if (this.stuckTimer > 3.0) {
+      this.record('stuck', t);
+      this.stuckTimer = 0;   // count each 3 s window once
+    }
+
+    // A car reporting real speed while not moving is its own distinct defect,
+    // and it is the one that hides stuck cars from every other check.
+    const planarSpeed = v.velocity
+      ? Math.hypot(v.velocity.x, v.velocity.z)
+      : (v.speed || 0);
+    this._ghostRefT += dt;
+    this._ghostClaimed += planarSpeed * dt;
+    if (this._ghostRefT >= 0.6) {
+      const moved = Math.hypot(p.x - this._ghostRefX, p.z - this._ghostRefZ);
+      // Compare like with like: this is a PLANAR displacement check. A car
+      // falling off a bridge can have 40 m/s of real vertical speed while
+      // barely moving in x/z; counting that as pinned is a false positive.
+      // Integrate speed across the window as well: using only the final sample
+      // overstates claimed distance whenever the car accelerates late.
+      const claimed = this._ghostClaimed;
+      if (claimed > 3 && moved < claimed * 0.25) this.record('phantomSpeed', t);
+      this._ghostRefT = 0;
+      this._ghostClaimed = 0;
+      this._ghostRefX = p.x;
+      this._ghostRefZ = p.z;
+    }
+
+    // Inverted and staying inverted.
+    if (v.up && v.up.y < 0.1) this.invertTimer += dt;
+    else this.invertTimer = 0;
+    if (this.invertTimer > 4.0) {
+      this.record('stayedInverted', t);
+      this.invertTimer = 0;
+    }
+
+    this._traceAccum += dt;
+    if (this._traceAccum >= 0.25) {
+      this._traceAccum = 0;
+      this.trace.push(p.x, p.z, clamp01((v.speed || 0) / 92));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+async function run() {
+  say(`drive stress test — ${SIM_SECONDS}s simulated, ${CAR_COUNT} cars, seed "${SEED}", chaos ${CHAOS}`);
+  Settings.set('quality', 'medium');
+
+  // A renderer must exist because some world systems allocate GPU resources at
+  // construction, but we never draw a frame.
+  const gl = document.createElement('canvas');
+  let renderer = null;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas: gl, antialias: false, powerPreference: 'low-power' });
+  } catch (err) {
+    say('warn: no WebGL context; continuing without one');
+  }
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+
+  say('building the island…');
+  const t0 = performance.now();
+  const world = new World({ scene, renderer, camera, seed: 'sunset-runners', quality: 'medium' });
+  await world.build((f, label) => { if (f === 1 || (f * 100) % 20 < 1) say(`  ${(f * 100) | 0}% ${label}`); });
+  say(`island built in ${((performance.now() - t0) / 1000).toFixed(1)}s` +
+      (world.missing.length ? `  (missing: ${world.missing.join(', ')})` : ''));
+
+  // Vehicles.
+  let vehMod = null, tuneMod = null, physMod = null;
+  try { vehMod = await import('../src/vehicle/vehicle.js'); } catch (e) { say('FAIL: vehicle.js not available — ' + e.message); }
+  try { tuneMod = await import('../src/vehicle/tuning.js'); } catch (e) { say('note: tuning.js not available'); }
+  try { physMod = await import('../src/core/physics.js'); } catch (e) { say('note: physics.js not available'); }
+
+  const result = {
+    name: 'drive_' + LABEL,
+    simSeconds: SIM_SECONDS, cars: CAR_COUNT, seed: SEED, chaos: CHAOS,
+    missingWorldSystems: world.missing,
+    pass: 0, fail: 0, failures: [], metrics: {}, errors,
+  };
+
+  const assert = (ok, label, detail = '') => {
+    if (ok) { result.pass++; say(`PASS  ${label} ${detail}`); }
+    else { result.fail++; result.failures.push(label + ' ' + detail); say(`FAIL  ${label} ${detail}`); }
+  };
+
+  if (!vehMod || !vehMod.Vehicle) {
+    assert(false, 'vehicle module present', '(cannot run the stress test yet)');
+    await finish(world, [], result);
+    return;
+  }
+
+  const physics = physMod && physMod.PhysicsWorld
+    ? new physMod.PhysicsWorld({ world, gravity: -22 }) : null;
+  const carIds = tuneMod && tuneMod.CAR_LIST ? tuneMod.CAR_LIST : ['default'];
+  const tuningFor = tuneMod && tuneMod.tuningFor ? tuneMod.tuningFor : () => ({});
+
+  const rng = makeRng(SEED);
+  const cars = [];
+  for (let i = 0; i < CAR_COUNT; i++) {
+    const spot = world.respawnPointNear(
+      rng.range(-700, 700), rng.range(-700, 700));
+    const id = carIds[i % carIds.length];
+    const v = new vehMod.Vehicle({
+      world, physics, tuning: tuningFor(id), tuningId: id,
+      position: spot.position, heading: spot.heading,
+      index: i, isPlayer: i === 0,
+    });
+    cars.push({
+      v,
+      pilot: new AutoPilot(v, world, rng.fork('pilot' + i)),
+      dog: new Watchdog(v, i),
+    });
+  }
+  say(`${cars.length} cars spawned (${carIds.join(', ')})`);
+
+  // ---- the simulation loop, chunked so the page stays responsive -----------
+  const state = {
+    dt: FIXED_DT, elapsed: 0, frame: 0, paused: false, mode: 'freeroam',
+    players: [], vehicles: cars.map((c) => c.v), quality: 'medium', world,
+  };
+  const totalSteps = Math.round(SIM_SECONDS / FIXED_DT);
+  const CHUNK = 900;                 // ~7.5 simulated seconds per yield
+  let step = 0;
+  const simStart = performance.now();
+  let worstStepMs = 0;
+
+  while (step < totalSteps) {
+    const chunkStart = performance.now();
+    const end = Math.min(step + CHUNK, totalSteps);
+    for (; step < end; step++) {
+      const t = step * FIXED_DT;
+      state.elapsed = t;
+      state.frame = step;
+      for (const c of cars) {
+        const inp = c.pilot.update(FIXED_DT);
+        c.dog._inputThrottle = inp.throttle;
+        if (c.v.setInput) c.v.setInput(inp);
+      }
+      for (const c of cars) {
+        try { c.v.update(FIXED_DT, state); } catch (err) {
+          errors.push('vehicle.update threw: ' + (err && err.message));
+          c.dog.record('threw', t);
+        }
+      }
+      if (physics && physics.step) {
+        try { physics.step(FIXED_DT); } catch (err) { errors.push('physics.step threw: ' + err.message); }
+      }
+      if (world.update) world.update(FIXED_DT, state);
+      for (const c of cars) c.dog.update(FIXED_DT, t, world);
+    }
+    const chunkMs = performance.now() - chunkStart;
+    worstStepMs = Math.max(worstStepMs, chunkMs / CHUNK);
+    if ((step / CHUNK) % 8 === 0) {
+      say(`  simulated ${(step * FIXED_DT).toFixed(0)}s / ${SIM_SECONDS}s ` +
+          `(${(chunkMs / CHUNK * 1000).toFixed(0)} µs per step per world)`);
+    }
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  const wall = (performance.now() - simStart) / 1000;
+  say(`simulated ${SIM_SECONDS}s of driving in ${wall.toFixed(1)}s wall clock ` +
+      `(${(SIM_SECONDS / wall).toFixed(1)}x realtime)`);
+
+  // ---- assertions ---------------------------------------------------------
+  const all = cars.flatMap((c) => c.dog.incidents);
+  const count = (k) => all.filter((i) => i.kind === k).length;
+  const totalDist = cars.reduce((s, c) => s + c.dog.distance, 0);
+  const avgSpeed = cars.reduce((s, c) => s + c.dog.speedSum / Math.max(1, c.dog.speedSamples), 0) / cars.length;
+  const maxSpeed = Math.max(...cars.map((c) => c.dog.maxSpeed));
+
+  result.metrics = {
+    wallSeconds: +wall.toFixed(2),
+    realtimeFactor: +(SIM_SECONDS / wall).toFixed(2),
+    usPerStepPerWorld: +(worstStepMs * 1000).toFixed(1),
+    totalDistanceKm: +(totalDist / 1000).toFixed(2),
+    avgSpeedKmh: +(avgSpeed * 3.6).toFixed(1),
+    maxSpeedKmh: +(maxSpeed * 3.6).toFixed(1),
+    incidents: Object.fromEntries(
+      [...new Set(all.map((i) => i.kind))].map((k) => [k, count(k)])),
+    incidentSamples: all.slice(0, 80),
+  };
+
+  assert(count('NaN') === 0, 'no NaN in vehicle state', `(${count('NaN')})`);
+  assert(count('fellThroughWorld') === 0, 'never fell out of the world', `(${count('fellThroughWorld')})`);
+  assert(count('belowTerrain') === 0, 'never sank below the terrain', `(${count('belowTerrain')})`);
+  assert(count('teleport') === 0, 'no teleports / solver explosions', `(${count('teleport')})`);
+  assert(count('threw') === 0, 'vehicle.update never threw', `(${count('threw')})`);
+  assert(count('stuck') === 0, 'never stuck for 3s with throttle held (by real displacement)', `(${count('stuck')})`);
+  assert(count('phantomSpeed') === 0, 'never reports speed while pinned in place', `(${count('phantomSpeed')})`);
+  assert(count('stayedInverted') === 0, 'never stayed inverted for 4s', `(${count('stayedInverted')})`);
+  assert(avgSpeed * 3.6 > 45, 'average speed above 45 km/h despite abuse',
+    `(${(avgSpeed * 3.6).toFixed(0)} km/h)`);
+  assert(maxSpeed * 3.6 > 180, 'reached at least 180 km/h', `(${(maxSpeed * 3.6).toFixed(0)} km/h)`);
+  assert(totalDist / cars.length > SIM_SECONDS * 8,
+    'each car covered real ground', `(${(totalDist / cars.length / 1000).toFixed(1)} km each)`);
+  assert(errors.length === 0, 'zero console errors', `(${errors.length})`);
+  assert(worstStepMs * cars.length < 8.0,
+    'sim budget: all cars step in under 8 ms', `(${(worstStepMs * cars.length).toFixed(2)} ms)`);
+
+  await finish(world, cars, result);
+}
+
+// ---------------------------------------------------------------------------
+// The report image: a top-down trace map plus the PASS/FAIL list. This picture
+// is the artefact a reviewer looks at to see WHERE the problems are.
+// ---------------------------------------------------------------------------
+async function finish(world, cars, result) {
+  const cv = document.getElementById('cv');
+  const g = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+
+  g.fillStyle = HEX.inkDark;
+  g.fillRect(0, 0, W, H);
+
+  const mapSize = 960;
+  const mx = 24, my = 24;
+  const extent = 950;                       // world half-size drawn
+  const toX = (x) => mx + ((x + extent) / (extent * 2)) * mapSize;
+  const toY = (z) => my + ((z + extent) / (extent * 2)) * mapSize;
+
+  g.fillStyle = '#221f36';
+  g.fillRect(mx, my, mapSize, mapSize);
+
+  // Terrain silhouette: land vs sea, so the trace has context.
+  if (world.heightfield) {
+    const N = 240;
+    const cell = mapSize / N;
+    for (let j = 0; j < N; j++) {
+      for (let i = 0; i < N; i++) {
+        const wx = -extent + (i / N) * extent * 2;
+        const wz = -extent + (j / N) * extent * 2;
+        const h = world.heightfield.height(wx, wz);
+        if (h <= 0.2) g.fillStyle = '#1c3f5a';
+        else {
+          const t = clamp01(h / 210);
+          const r = Math.round(0x3a + t * 0x70);
+          const gg = Math.round(0x5a + t * 0x50);
+          const b = Math.round(0x47 + t * 0x30);
+          g.fillStyle = `rgb(${r},${gg},${b})`;
+        }
+        g.fillRect(mx + i * cell, my + j * cell, cell + 1, cell + 1);
+      }
+    }
+  }
+
+  // Road network under the trace.
+  if (world.network && world.network.sample && world.network.graph) {
+    g.strokeStyle = 'rgba(253,246,230,0.35)';
+    g.lineWidth = 2;
+    const out = {};
+    for (const edge of (world.network.graph.edges || [])) {
+      g.beginPath();
+      for (let k = 0; k <= 24; k++) {
+        const s = world.network.sample(edge.id, k / 24, out);
+        if (!s || !s.point) break;
+        const px = toX(s.point.x), py = toY(s.point.z);
+        if (k === 0) g.moveTo(px, py); else g.lineTo(px, py);
+      }
+      g.stroke();
+    }
+  }
+
+  // Driven traces, coloured by speed.
+  for (const c of cars) {
+    const tr = c.dog.trace;
+    for (let i = 0; i + 5 < tr.length; i += 3) {
+      const sp = tr[i + 2];
+      g.strokeStyle = `rgba(${Math.round(80 + sp * 175)},${Math.round(226 - sp * 90)},${Math.round(232 - sp * 90)},0.75)`;
+      g.lineWidth = 1.2 + sp * 2.2;
+      g.beginPath();
+      g.moveTo(toX(tr[i]), toY(tr[i + 1]));
+      g.lineTo(toX(tr[i + 3]), toY(tr[i + 4]));
+      g.stroke();
+    }
+  }
+
+  // Incidents on top, colour-coded, biggest problems most visible.
+  const COLORS = {
+    stuck: HEX.popRed, stayedInverted: HEX.popMagenta, belowTerrain: HEX.popYellow,
+    fellThroughWorld: '#ffffff', teleport: HEX.popCyan, NaN: '#ff0000', threw: HEX.popOrange,
+    phantomSpeed: HEX.popViolet,
+  };
+  for (const c of cars) {
+    for (const inc of c.dog.incidents) {
+      g.fillStyle = COLORS[inc.kind] || HEX.popViolet;
+      g.beginPath();
+      g.arc(toX(inc.x), toY(inc.z), 6, 0, Math.PI * 2);
+      g.fill();
+      g.strokeStyle = HEX.inkDark;
+      g.lineWidth = 1.5;
+      g.stroke();
+    }
+  }
+
+  // ---- text panel --------------------------------------------------------
+  const px = mx + mapSize + 24;
+  let py = my + 8;
+  const write = (text, size = 17, color = HEX.paper, weight = '') => {
+    g.font = `${weight} ${size}px ui-monospace, Menlo, monospace`;
+    g.fillStyle = color;
+    g.fillText(text, px, py);
+    py += size * 1.5;
+  };
+
+  write('DRIVE STRESS TEST', 26, HEX.popYellow, 'bold');
+  py += 4;
+  write(`${result.simSeconds}s simulated · ${result.cars} cars · chaos ${result.chaos}`, 15, HEX.paperShade);
+  if (result.missingWorldSystems && result.missingWorldSystems.length) {
+    // Wrap, or a long list runs off the edge of the report image.
+    const words = ('missing: ' + result.missingWorldSystems.join(', ')).split(' ');
+    let line = '';
+    for (const w of words) {
+      if ((line + ' ' + w).length > 44) { write(line, 14, HEX.popOrange); line = w; }
+      else line = line ? line + ' ' + w : w;
+    }
+    if (line) write(line, 14, HEX.popOrange);
+  }
+  py += 8;
+
+  const verdict = result.fail === 0 && result.pass > 0;
+  write(verdict ? `ALL ${result.pass} CHECKS PASSED` : `${result.fail} FAILED / ${result.pass} passed`,
+    30, verdict ? HEX.popLime : HEX.popRed, 'bold');
+  py += 10;
+
+  const m = result.metrics || {};
+  write(`distance      ${m.totalDistanceKm ?? '-'} km total`, 16, HEX.paper);
+  write(`avg speed     ${m.avgSpeedKmh ?? '-'} km/h`, 16, HEX.paper);
+  write(`top speed     ${m.maxSpeedKmh ?? '-'} km/h`, 16, HEX.paper);
+  write(`sim cost      ${m.usPerStepPerWorld ?? '-'} µs / step`, 16, HEX.paper);
+  write(`realtime      ${m.realtimeFactor ?? '-'}x`, 16, HEX.paper);
+  py += 10;
+
+  write('INCIDENTS', 19, HEX.popCyan, 'bold');
+  const inc = m.incidents || {};
+  const keys = Object.keys(inc);
+  if (!keys.length) write('none — clean run', 16, HEX.popLime);
+  for (const k of keys) {
+    write(`${k.padEnd(18)} ${inc[k]}`, 16, COLORS[k] || HEX.paper);
+  }
+  py += 10;
+
+  if (result.failures.length) {
+    write('FAILURES', 19, HEX.popRed, 'bold');
+    for (const f of result.failures.slice(0, 12)) write('· ' + f, 15, HEX.popRed);
+  }
+  if (result.errors && result.errors.length) {
+    py += 6;
+    write(`CONSOLE ERRORS (${result.errors.length})`, 18, HEX.popOrange, 'bold');
+    for (const e of result.errors.slice(0, 6)) {
+      write('· ' + String(e).slice(0, 58), 13, HEX.popOrange);
+    }
+  }
+
+  // Legend
+  py = my + mapSize - 8;
+  g.font = '14px ui-monospace, monospace';
+  let lx = mx + 8;
+  for (const [k, col] of Object.entries(COLORS)) {
+    if (!(k in inc)) continue;
+    g.fillStyle = col;
+    g.beginPath(); g.arc(lx, py - 5, 6, 0, Math.PI * 2); g.fill();
+    g.fillStyle = HEX.paper;
+    g.fillText(k, lx + 12, py);
+    lx += 40 + g.measureText(k).width;
+  }
+
+  window.__TEST_RESULT__ = result;
+  await postCanvas(cv, `drive_report_${LABEL}`);
+  await postReport(result);
+  window.__CAPTURE_DONE__ = true;
+  say(result.fail === 0 ? '\nDONE — all checks passed' : `\nDONE — ${result.fail} failure(s)`);
+}
+
+run().catch((err) => {
+  say('FATAL: ' + (err && err.stack || err));
+  errors.push(String(err && err.stack || err));
+  finish({ }, [], {
+    name: 'drive_' + LABEL, pass: 0, fail: 1,
+    failures: ['harness threw: ' + (err && err.message)], metrics: {}, errors,
+    missingWorldSystems: [],
+  });
+});
+</script>
+</body>
+</html>

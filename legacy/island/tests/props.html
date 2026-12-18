@@ -1,0 +1,945 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>props — destructibles test bench</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Test bench for src/world/props.js.
+ *
+ *   intact    — every kind down a receding avenue; judges modelling quality
+ *   breaking  — six kinds hit on the same frame, debris coming at the lens
+ *   debris    — a settled heap after a rampage; judges chunk quality and rest
+ *   variety   — place() run against a stub road network: a dense street verge
+ *
+ * Everything outside props.js — plaza, road ribbon, sky dome, distant hills,
+ * the stub Heightfield/RoadNetwork — is throwaway scaffolding so the system
+ * under test has a world to sit in. The ColliderSet, PhysicsWorld and
+ * ParticleSystem are the real ones.
+ *
+ * Framing principle: a prop is judged by what a player actually sees, which is
+ * a big one six metres away and a small one forty metres away in the same
+ * frame. The 'intact' stage is therefore an avenue, not a spreadsheet — the
+ * near props are large enough to read every batten and the far ones are judged
+ * on silhouette, which is exactly the pair of tests that matter.
+ *
+ * The plaza is deliberately COOL grey-violet. Almost every prop in the set is
+ * warm (pine, straw, terracotta, rust), so a warm ground would swallow them;
+ * the cool stone is what lets a crate read as a crate at forty metres.
+ *
+ * The sun is re-posed per shot to come over the camera's shoulder, with the
+ * shadow frustum tightened onto the shot so contact shadows are real.
+ */
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { COL, HEX, SURFACE, TIME_OF_DAY } from '../src/art/palette.js';
+import { makeRng, clamp01, fbm2 } from '../src/core/rng.js';
+import { createToonMaterial, updateToonUniforms } from '../src/art/toon.js';
+import { Tex } from '../src/core/assets.js';
+import { ColliderSet } from '../src/core/trimesh.js';
+import { ParticleSystem } from '../src/fx/particles.js';
+import { PropSystem, PROP_KINDS } from '../src/world/props.js';
+
+const PRESET = TIME_OF_DAY.goldenAfternoon;
+const TAU = Math.PI * 2;
+const _sphere = new THREE.Vector3();
+const _vel = new THREE.Vector3();
+const _origin = new THREE.Vector3(0, 1, 0);
+
+/** Mutable copy of the preset — only the sun azimuth moves, per shot. */
+const live = {
+  name: PRESET.name,
+  sunDirection: PRESET.sunDirection.clone(),
+  sunColor: PRESET.sunColor.clone(),
+  sunIntensity: PRESET.sunIntensity,
+  hazeColor: PRESET.hazeColor.clone(),
+  hazeDensity: PRESET.hazeDensity,
+  ambientSky: PRESET.ambientSky.clone(),
+  ambientGround: PRESET.ambientGround.clone(),
+  ambientIntensity: PRESET.ambientIntensity,
+  shadowTint: PRESET.shadowTint.clone(),
+};
+
+// ---------------------------------------------------------------------------
+// Scaffolding
+// ---------------------------------------------------------------------------
+
+function makeSky() {
+  const g = new THREE.SphereGeometry(2200, 32, 20);
+  const pos = g.getAttribute('position');
+  const col = new Float32Array(pos.count * 3);
+  const c = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const t = clamp01((pos.getY(i) / 2200) * 0.5 + 0.5);
+    if (t > 0.54) c.copy(PRESET.skyMid).lerp(PRESET.skyTop, (t - 0.54) / 0.46);
+    else c.copy(PRESET.skyHorizon).lerp(PRESET.skyMid, clamp01(t / 0.54));
+    // Warm the last few degrees above the horizon so the haze the toon shader
+    // paints onto distant geometry has something to melt into.
+    if (t < 0.53) c.lerp(PRESET.hazeColor, Math.pow(1 - t / 0.53, 2.2) * 0.85);
+    col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  const mesh = new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+    vertexColors: true, side: THREE.BackSide, fog: false,
+  }));
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -10;
+  return mesh;
+}
+
+/**
+ * Three ridge lines far behind the stage. Without them the horizon is a ruled
+ * line between two flat colours and every shot reads as a turntable.
+ *
+ * They are unlit meshes, so aerial perspective has to be painted into their
+ * vertex colours by hand: each band is pre-mixed toward the haze by distance,
+ * saturation is pulled down as it recedes, and the base of every ridge fades
+ * further still so the foot of the hills dissolves instead of ruling a second
+ * hard line across the frame.
+ */
+function distantHills() {
+  const group = new THREE.Group();
+  const haze = PRESET.hazeColor.clone();
+  const bands = [
+    { r: 1500, h: 250, col: '#9fb4d8', seed: 71, mix: 0.80, warp: 1.7 },
+    { r: 1000, h: 170, col: '#8fb0c4', seed: 11, mix: 0.66, warp: 2.6 },
+    { r: 640, h: 92, col: '#86a894', seed: 27, mix: 0.52, warp: 3.4 },
+  ];
+  const lit = new THREE.Color();
+  const foot = new THREE.Color();
+  for (const band of bands) {
+    const seg = 220;
+    const pos = [], idx = [], col = [];
+    lit.set(band.col).convertSRGBToLinear().lerp(haze, band.mix);
+    foot.copy(lit).lerp(haze, 0.62);
+    for (let i = 0; i <= seg; i++) {
+      const a = (i / seg) * TAU;
+      const cx = Math.cos(a) * band.warp + band.seed;
+      const cz = Math.sin(a) * band.warp;
+      const n = fbm2(cx, cz, 5);
+      const rid = fbm2(cx * 3.7 + 5, cz * 3.7, 3);
+      const y = band.h * (0.2 + n * 0.9 + rid * 0.22);
+      pos.push(Math.cos(a) * band.r, -20, Math.sin(a) * band.r);
+      pos.push(Math.cos(a) * band.r, y, Math.sin(a) * band.r);
+      col.push(foot.r, foot.g, foot.b, lit.r, lit.g, lit.b);
+      if (i < seg) {
+        const k = i * 2;
+        idx.push(k, k + 2, k + 1, k + 1, k + 2, k + 3);
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    g.setIndex(idx);
+    const mesh = new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+      vertexColors: true, side: THREE.DoubleSide, fog: false,
+    }));
+    mesh.frustumCulled = false;
+    mesh.renderOrder = -9 + bands.indexOf(band) * 0.01;
+    group.add(mesh);
+  }
+  return group;
+}
+
+/**
+ * Gouache cumulus: clusters of squashed spheres, unlit, with the sun side
+ * painted cream and the underside pushed cool violet through vertex colour.
+ * A flat blue sky makes every prop shot look like a modelling turntable.
+ */
+function cloudLayer() {
+  const rng = makeRng('clouds');
+  const group = new THREE.Group();
+  const litC = new THREE.Color(HEX.cloudLit).convertSRGBToLinear();
+  const midC = new THREE.Color(HEX.cloudMid).convertSRGBToLinear();
+  const shadeC = new THREE.Color(HEX.cloudShadow).convertSRGBToLinear();
+  const haze = PRESET.hazeColor.clone();
+  const c = new THREE.Color();
+  const mat = new THREE.MeshBasicMaterial({
+    vertexColors: true, fog: false, side: THREE.FrontSide,
+  });
+
+  for (let k = 0; k < 26; k++) {
+    const a = rng.range(0, TAU);
+    const dist = rng.range(900, 1900);
+    const cx = Math.cos(a) * dist;
+    const cz = Math.sin(a) * dist;
+    const cy = rng.range(240, 560);
+    const s = rng.range(0.7, 1.9);
+    const lobes = rng.int(5, 9);
+    const parts = [];
+    for (let i = 0; i < lobes; i++) {
+      const r = rng.range(46, 96) * s;
+      const g = new THREE.SphereGeometry(r, 12, 8);
+      g.scale(1.35, rng.range(0.44, 0.7), 1.0);
+      g.translate(
+        rng.range(-1.5, 1.5) * r,
+        rng.range(-0.28, 0.34) * r,
+        rng.range(-0.5, 0.5) * r);
+      const pos = g.getAttribute('position');
+      const cols = new Float32Array(pos.count * 3);
+      for (let v = 0; v < pos.count; v++) {
+        // Vertical ramp: cream crown, cool violet belly, and a haze mix that
+        // rises with distance so the far clouds sit behind the near ones.
+        const t = clamp01(pos.getY(v) / (r * 0.62) * 0.5 + 0.5);
+        if (t > 0.55) c.copy(midC).lerp(litC, (t - 0.55) / 0.45);
+        else c.copy(shadeC).lerp(midC, t / 0.55);
+        c.lerp(haze, clamp01((dist - 700) / 2400) * 0.55);
+        cols[v * 3] = c.r; cols[v * 3 + 1] = c.g; cols[v * 3 + 2] = c.b;
+      }
+      g.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+      parts.push(g);
+    }
+    for (let i = 0; i < parts.length; i++) {
+      const mm = new THREE.Mesh(parts[i], mat);
+      mm.position.set(cx, cy, cz);
+      mm.frustumCulled = false;
+      mm.renderOrder = -8;
+      group.add(mm);
+    }
+  }
+  return group;
+}
+
+/** Flat plateau. Props only ask a heightfield for height/normal/slope/raycast. */
+function stubHeightfield(y0) {
+  return {
+    size: 400,
+    height: () => y0,
+    normal: (x, z, out) => out.set(0, 1, 0),
+    slope: () => 0,
+    surfaceAt: () => SURFACE.ASPHALT,
+    raycast: (origin, dir, maxDist, out) => {
+      if (dir.y >= -1e-6) return false;
+      const t = (origin.y - y0) / -dir.y;
+      if (t < 0 || t > maxDist) return false;
+      out.hit = true;
+      out.distance = t;
+      out.point.set(origin.x + dir.x * t, y0, origin.z + dir.z * t);
+      out.normal.set(0, 1, 0);
+      out.surface = SURFACE.ASPHALT;
+      out.object = null;
+      return true;
+    },
+  };
+}
+
+/**
+ * Ground plane at the texture's authored texel density, subdivided so painted
+ * tonal drift can be baked into the vertices — a single flat quad of tiling
+ * cobble is the fastest way to make a stage look like a stage.
+ *
+ * `rimStrength` is dropped to almost nothing: a rim term on a plane seen at a
+ * grazing angle turns the whole distance cream, which is a lighting artefact,
+ * not aerial perspective.
+ */
+function groundMesh(size, y, texName, colour, opts = {}) {
+  const info = Tex.info(texName);
+  const tileM = (info ? info.tileMeters : 4) * (opts.tileScale || 1);
+  const tex = Tex.get(texName).clone();
+  tex.needsUpdate = true;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 16;
+  const rep = size / tileM;
+  tex.repeat.set(rep, rep);
+
+  const seg = 48;
+  const g = new THREE.PlaneGeometry(size, size, seg, seg);
+  g.rotateX(-Math.PI / 2);
+  const pos = g.getAttribute('position');
+  const cols = new Float32Array(pos.count * 3);
+  const warm = new THREE.Color(opts.warm || 1.09, opts.warmG || 1.03, opts.warmB || 0.95);
+  const cool = new THREE.Color(0.84, 0.87, 1.0);
+  const c = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i);
+    // Broad painted pools of warm sun and cool damp, at plaza scale.
+    const n = fbm2(x * 0.018 + 4.2, z * 0.018 - 1.7, 4);
+    c.copy(cool).lerp(warm, clamp01(n * 1.5 - 0.1));
+    cols[i * 3] = c.r; cols[i * 3 + 1] = c.g; cols[i * 3 + 2] = c.b;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+
+  const m = createToonMaterial({
+    color: colour, map: tex, roughness: 0.95, outline: false,
+    rimStrength: 0.06, cache: false, vertexColors: true,
+    // A cast shadow on a big flat plane covers hundreds of pixels; at the
+    // prop-scale default it stops reading as cool shade and starts reading as
+    // spilled indigo paint.
+    shadowDepth: 0.07, shadeTint: 0.22, shadeDark: 0.7,
+    steps: opts.steps === undefined ? 3 : opts.steps,
+  });
+  const mesh = new THREE.Mesh(g, m);
+  mesh.position.y = y;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+/** One curving main street plus a narrow alley branch. Only nearest() matters. */
+function stubNetwork(baseY) {
+  const main = [];
+  for (let i = 0; i <= 320; i++) {
+    const x = -160 + (i / 320) * 320;
+    main.push(new THREE.Vector3(x, baseY, 14 * Math.sin(x / 46)));
+  }
+  const alley = [];
+  for (let i = 0; i <= 90; i++) {
+    alley.push(new THREE.Vector3(18, baseY, 5.3 + (i / 90) * 96));
+  }
+  const roads = [{ pts: main, width: 12, id: 0 }, { pts: alley, width: 6, id: 1 }];
+  const tan = new THREE.Vector3();
+  const right = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0);
+
+  return {
+    roads,
+    nearest(x, z, out = {}) {
+      let bestD = Infinity, bestRoad = null, bestI = 0;
+      for (const r of roads) {
+        const p = r.pts;
+        for (let i = 0; i < p.length; i++) {
+          const dx = p[i].x - x, dz = p[i].z - z;
+          const d = dx * dx + dz * dz;
+          if (d < bestD) { bestD = d; bestRoad = r; bestI = i; }
+        }
+      }
+      if (!bestRoad) return null;
+      const p = bestRoad.pts;
+      tan.copy(p[Math.min(p.length - 1, bestI + 1)]).sub(p[Math.max(0, bestI - 1)]);
+      tan.y = 0;
+      if (tan.lengthSq() < 1e-9) tan.set(1, 0, 0);
+      tan.normalize();
+      right.copy(tan).cross(up).normalize();
+      const c = p[bestI];
+      out.edgeId = bestRoad.id;
+      out.t = bestI / (p.length - 1);
+      out.point = out.point || new THREE.Vector3();
+      out.point.copy(c);
+      out.tangent = out.tangent || new THREE.Vector3();
+      out.tangent.copy(tan);
+      out.width = bestRoad.width;
+      out.lateral = (x - c.x) * right.x + (z - c.z) * right.z;
+      out.onRoad = Math.abs(out.lateral) < bestRoad.width * 0.5;
+      return out;
+    },
+  };
+}
+
+/**
+ * Asphalt ribbon + kerb + a dashed centreline. The tint colours are near-white
+ * on purpose: the painted texture already carries the asphalt's hue and value,
+ * so multiplying it by COL.asphalt again lands the albedo near black.
+ */
+function roadRibbon(net, baseY) {
+  const group = new THREE.Group();
+  const up = new THREE.Vector3(0, 1, 0);
+  const tan = new THREE.Vector3();
+  const right = new THREE.Vector3();
+  const tileM = (Tex.info('asphalt') || { tileMeters: 8 }).tileMeters;
+  const asphaltTex = Tex.get('asphalt');
+  asphaltTex.anisotropy = 16;
+
+  for (const r of net.roads) {
+    const pts = r.pts;
+    const half = r.width * 0.5;
+    const pos = [], uv = [], nrm = [], idx = [];
+    const kPos = [], kUv = [], kIdx = [];
+    const lPos = [], lUv = [], lIdx = [];
+    let run = 0;
+    for (let i = 0; i < pts.length; i++) {
+      tan.copy(pts[Math.min(pts.length - 1, i + 1)]).sub(pts[Math.max(0, i - 1)]);
+      tan.y = 0; tan.normalize();
+      right.copy(tan).cross(up).normalize();
+      const c = pts[i];
+      if (i > 0) run += c.distanceTo(pts[i - 1]);
+      pos.push(c.x - right.x * half, baseY + 0.014, c.z - right.z * half);
+      pos.push(c.x + right.x * half, baseY + 0.014, c.z + right.z * half);
+      nrm.push(0, 1, 0, 0, 1, 0);
+      uv.push(0, run / tileM, r.width / tileM, run / tileM);
+      for (const s of [-1, 1]) {
+        kPos.push(c.x + right.x * half * s, baseY + 0.014, c.z + right.z * half * s);
+        kPos.push(c.x + right.x * (half + 0.55) * s, baseY + 0.17, c.z + right.z * (half + 0.55) * s);
+        kUv.push(0, run / 2, 1, run / 2);
+      }
+      lPos.push(c.x - right.x * 0.14, baseY + 0.022, c.z - right.z * 0.14);
+      lPos.push(c.x + right.x * 0.14, baseY + 0.022, c.z + right.z * 0.14);
+      lUv.push(0, run / 4, 1, run / 4);
+      if (i < pts.length - 1) {
+        const k = i * 2, q = i * 4;
+        idx.push(k, k + 1, k + 2, k + 1, k + 3, k + 2);
+        lIdx.push(k, k + 1, k + 2, k + 1, k + 3, k + 2);
+        kIdx.push(q, q + 4, q + 1, q + 1, q + 4, q + 5);
+        kIdx.push(q + 2, q + 6, q + 3, q + 3, q + 6, q + 7);
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    g.setIndex(idx);
+    const mesh = new THREE.Mesh(g, createToonMaterial({
+      color: new THREE.Color('#e8e6f2').convertSRGBToLinear(),
+      map: asphaltTex, roughness: 0.95,
+      outline: false, side: THREE.DoubleSide, rimStrength: 0.08, cache: false,
+      shadowDepth: 0.07, shadeTint: 0.2, shadeDark: 0.7,
+    }));
+    mesh.receiveShadow = true;
+    group.add(mesh);
+
+    const kg = new THREE.BufferGeometry();
+    kg.setAttribute('position', new THREE.Float32BufferAttribute(kPos, 3));
+    kg.setAttribute('uv', new THREE.Float32BufferAttribute(kUv, 2));
+    kg.setIndex(kIdx);
+    kg.computeVertexNormals();
+    const kmesh = new THREE.Mesh(kg, createToonMaterial({
+      color: new THREE.Color('#f4ead6').convertSRGBToLinear(),
+      map: Tex.get('plaster'), roughness: 0.9,
+      outline: false, side: THREE.DoubleSide, rimStrength: 0.2, cache: false,
+    }));
+    kmesh.receiveShadow = true;
+    group.add(kmesh);
+
+    if (r.width > 8) {
+      const lg = new THREE.BufferGeometry();
+      lg.setAttribute('position', new THREE.Float32BufferAttribute(lPos, 3));
+      lg.setAttribute('uv', new THREE.Float32BufferAttribute(lUv, 2));
+      lg.setIndex(lIdx);
+      lg.computeVertexNormals();
+      const lmesh = new THREE.Mesh(lg, createToonMaterial({
+        color: new THREE.Color('#fff8e6').convertSRGBToLinear(),
+        map: Tex.get('roadLineDash'), roughness: 0.9, outline: false,
+        transparent: true, side: THREE.DoubleSide, rimStrength: 0.1, cache: false,
+      }));
+      lmesh.renderOrder = 1;
+      group.add(lmesh);
+    }
+  }
+  return group;
+}
+
+/**
+ * Ink-on-paper label plaque, drawn on a 2D canvas. No external assets.
+ *
+ * Kept narrow (2.9:1) and short: a plaque is annotation, not set dressing, and
+ * the previous 4:1 banner covered more of the avenue than the props did.
+ */
+const _labelTex = new Map();
+function labelSprite(text, worldHeight) {
+  let tex = _labelTex.get(text);
+  if (!tex) {
+    const w = 384, h = 132;
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    const g = cv.getContext('2d');
+    g.fillStyle = HEX.paper;
+    g.globalAlpha = 0.93;
+    g.beginPath();
+    g.roundRect(5, 22, w - 10, h - 44, 13);
+    g.fill();
+    g.globalAlpha = 1;
+    g.strokeStyle = HEX.inkMid;
+    g.lineWidth = 3;
+    g.stroke();
+    g.fillStyle = HEX.inkDark;
+    let size = 52;
+    g.font = `700 ${size}px ui-monospace, Menlo, monospace`;
+    while (g.measureText(text).width > w - 34 && size > 20) {
+      size -= 2;
+      g.font = `700 ${size}px ui-monospace, Menlo, monospace`;
+    }
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(text, w / 2, h / 2);
+    tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 8;
+    tex.needsUpdate = true;
+    _labelTex.set(text, tex);
+  }
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: tex, transparent: true, depthTest: true, depthWrite: false, fog: false,
+  }));
+  s.scale.set(worldHeight * 2.9, worldHeight, 1);
+  return s;
+}
+
+// ---------------------------------------------------------------------------
+// Stage layout
+// ---------------------------------------------------------------------------
+
+/**
+ * The avenue, authored in SCREEN space and projected back out to world space.
+ *
+ * Laying a receding line of props out by world x/z is a trap: perspective drags
+ * everything toward the centre, so the far props end up hidden behind the near
+ * ones on the same side. Each entry instead names where it should land in the
+ * frame — `ndc` is the horizontal position as a fraction of the half-frame —
+ * and the world position is solved for that. The values deliberately zig-zag so
+ * no two props on the same side share a screen column.
+ *
+ * Ordered near → far, smallest first: the closest props fill a fifth of the
+ * frame height so joinery is judgeable, the tall ones are judged on silhouette
+ * against the sky, and the water tower closes the vanishing point.
+ *
+ * The camera sits at 2.35 m — bonnet height, the height this game is actually
+ * played from — which is also what lets the 6 m props keep their feet in frame.
+ *
+ * [kind, ndcX, distance, yaw]
+ */
+const AVENUE = [
+  ['crate', -0.58, 6.6, -0.62],
+  ['plantPot', 0.60, 7.3, 0.40],
+  ['barrel', -0.14, 9.5, 0.30],
+  ['mailbox', 0.17, 10.2, -0.55],
+  ['bollard', -0.76, 13.0, 0.00],
+  ['bench', 0.78, 13.8, 0.66],
+  ['hayBale', -0.42, 17.0, 0.34],
+  ['fence', 0.44, 18.0, 0.14],
+  ['lantern', -0.62, 22.5, -0.34],
+  ['fruitCart', 0.64, 23.5, 0.76],
+  ['signBoard', 0.02, 28.0, 0.28],
+  ['snowmanStack', 0.31, 29.5, -0.22],
+  ['vendingMachine', -0.30, 34.0, -0.46],
+  ['phoneBox', 0.49, 35.5, 0.52],
+  ['marketStall', -0.41, 42.0, -0.58],
+  ['bamboo', 0.70, 44.0, 0.00],
+  ['scaffold', -0.17, 55.0, -0.34],
+  ['billboard', 0.36, 58.0, 0.44],
+  ['waterTower', -0.02, 80.0, 0.50],
+];
+const AVENUE_CAM = { x: 0.0, y: 2.35, z: 20.0, fov: 46, aspect: 16 / 9 };
+
+/**
+ * The 'breaking' shot: six kinds on a shallow arc, struck from BEHIND so the
+ * planks, staves, produce and glass come at the lens rather than away from it.
+ * A row of intact crates and fencing sits behind them — a destruction frame
+ * with nothing intact in it has no before to compare the after to.
+ */
+const SMASH_Z = 140;
+const SMASH = [
+  ['crate', -4.9, 1.6],
+  ['barrel', -2.0, -0.5],
+  ['fruitCart', 1.7, -0.3],
+  ['lantern', 5.3, 1.5],
+  ['hayBale', -8.1, -4.4],
+  ['vendingMachine', 6.8, -4.8],
+];
+/** Untouched dressing behind the smash line. */
+const SMASH_BG = [
+  ['fence', -12.4, -11.0, 0.06], ['fence', -9.9, -10.8, 0.06],
+  ['fence', 9.6, -11.4, -0.05], ['fence', 12.1, -11.6, -0.05],
+  ['crate', -1.2, -13.0, 0.5], ['crate', 0.1, -13.6, -0.3],
+  ['barrel', 2.6, -12.6, 0], ['marketStall', -5.6, -15.5, 0.15],
+  ['bamboo', 15.5, -9.0, 0], ['bamboo', -16.0, -8.0, 0],
+];
+
+const PILE_CENTRE = new THREE.Vector3(70, 0, 40);
+
+/** A varied heap so the debris shot judges every chunk family, not just wood. */
+const PILE_KINDS = [
+  'crate', 'barrel', 'vendingMachine', 'plantPot', 'crate', 'fruitCart',
+  'barrel', 'mailbox', 'crate', 'phoneBox', 'plantPot', 'fence',
+  'crate', 'barrel', 'snowmanStack', 'lantern', 'crate', 'bamboo',
+  'plantPot', 'crate', 'marketStall', 'barrel', 'signBoard', 'hayBale',
+];
+const PILE_RADIUS = 2.2;
+
+const groups = { grid: null, street: null, labels: null };
+let sysGrid = null, sysStreet = null;
+let colGrid = null, colStreet = null;
+let particles = null;
+let mode = 'grid';
+let shotTime = 0;
+let pendingSmash = -1;
+let pendingRampage = -1;
+const smashProps = [];
+const report = { lines: [], pass: 0, fail: 0 };
+
+const fakeCar = {
+  mass: 1400, lastKick: 0, totalDv: 0,
+  applyHit(impulse) {
+    fakeCar.lastKick = impulse.length() / fakeCar.mass;
+    fakeCar.totalDv += fakeCar.lastKick;
+  },
+};
+
+function assert(name, ok, detail) {
+  const line = `${ok ? 'PASS' : 'FAIL'} · ${name}${detail ? ' — ' + detail : ''}`;
+  report.lines.push(line);
+  if (ok) { report.pass++; console.log(line); }
+  else { report.fail++; console.warn(line); }
+}
+
+function setMode(m, showLabels) {
+  mode = m;
+  groups.grid.visible = m === 'grid';
+  groups.street.visible = m === 'street';
+  groups.labels.visible = !!showLabels;
+  if (particles) particles.clear();
+}
+
+/**
+ * Key light over the camera's left shoulder at ~37° elevation, with the shadow
+ * frustum tightened onto the shot so we get real contact shadows instead of a
+ * 600 m ortho smeared across four texels.
+ */
+const _camV = new THREE.Vector3();
+const _tgtV = new THREE.Vector3();
+function poseShot(ctx, shot) {
+  _camV.set(shot.pos[0], shot.pos[1], shot.pos[2]);
+  _tgtV.set(shot.target[0], shot.target[1], shot.target[2]);
+  const bx = _camV.x - _tgtV.x, bz = _camV.z - _tgtV.z;
+  const bl = Math.hypot(bx, bz) || 1;
+  const a = shot.sunSwing === undefined ? 0.62 : shot.sunSwing;
+  const nx = (bx / bl) * Math.cos(a) - (bz / bl) * Math.sin(a);
+  const nz = (bx / bl) * Math.sin(a) + (bz / bl) * Math.cos(a);
+  const el = shot.sunEl === undefined ? 0.62 : shot.sunEl;
+  live.sunDirection.set(nx, el, nz).normalize();
+  live.hazeDensity = shot.haze === undefined ? PRESET.hazeDensity : shot.haze;
+  updateToonUniforms(live, 0, ctx.camera);
+
+  const s = ctx.sun;
+  if (!s) return;
+  const extent = shot.extent || 30;
+  const dist = extent * 3.2;
+  const focus = shot.shadowAt ? _camV.set(...shot.shadowAt) : _tgtV;
+  s.position.copy(live.sunDirection).multiplyScalar(dist).add(focus);
+  s.target.position.copy(focus);
+  s.target.updateMatrixWorld();
+  s.color.copy(live.sunColor);
+  s.intensity = live.sunIntensity;
+  const cam = s.shadow.camera;
+  cam.left = -extent; cam.right = extent;
+  cam.top = extent; cam.bottom = -extent;
+  cam.near = 1; cam.far = dist * 2.6;
+  cam.updateProjectionMatrix();
+  s.shadow.mapSize.set(2048, 2048);
+  s.shadow.bias = -0.0004;
+  s.shadow.normalBias = 0.03;
+}
+
+previewPage({
+  title: 'props',
+  prefix: 'prop_',
+  background: HEX.skyHorizon,
+  cameraPos: [0, 2.4, 20],
+  cameraTarget: [0, 2.6, -26],
+  fov: 46,
+
+  shots: {
+    intact: {
+      // Standing in the avenue at bonnet height: crate 6.6 m away, tower 80 m.
+      pos: [AVENUE_CAM.x, AVENUE_CAM.y, AVENUE_CAM.z], target: [0.0, 2.62, -30],
+      fov: AVENUE_CAM.fov,
+      extent: 30, shadowAt: [0, 0, 6], warmup: 40, sunSwing: 0.84, sunEl: 0.66,
+      haze: 0.00062,
+      setup(ctx) {
+        setMode('grid', true); sysGrid.reset(); shotTime = 0;
+        pendingSmash = -1; pendingRampage = -1; poseShot(ctx, this);
+      },
+    },
+    breaking: {
+      // Smash at 0.05 s, capture at frame 22 (~0.37 s): the pieces have cleared
+      // the prop but are still recognisably its planks, staves and produce.
+      pos: [0.0, 2.7, SMASH_Z + 10.5], target: [0, 2.35, SMASH_Z - 3.5], fov: 54,
+      extent: 16, shadowAt: [0, 0, SMASH_Z - 2], warmup: 22,
+      sunSwing: 0.80, sunEl: 0.60, haze: 0.0006,
+      setup(ctx) {
+        setMode('grid', false); sysGrid.reset(); shotTime = 0;
+        pendingSmash = 0.05; pendingRampage = -1; poseShot(ctx, this);
+      },
+    },
+    debris: {
+      // Close enough that a stave reads as a stave: 8 m from the heap centre.
+      pos: [70.9, 2.9, 48.6], target: [70, 0.55, 40.4], fov: 44,
+      extent: 9, shadowAt: [70, 0, 40], warmup: 190,
+      sunSwing: 0.72, sunEl: 0.58, haze: 0.00035,
+      setup(ctx) {
+        setMode('grid', false); sysGrid.reset(); shotTime = 0;
+        pendingSmash = -1; pendingRampage = 0.08; poseShot(ctx, this);
+      },
+    },
+    variety: {
+      // Off the kerb at bonnet height, angled across the street so the verge
+      // props run from arm's length into the distance.
+      pos: [-44.0, 1.55, -14.2], target: [-4.0, 2.0, 1.0], fov: 58,
+      extent: 44, shadowAt: [-22, 0, -6], warmup: 60,
+      sunSwing: 0.90, sunEl: 0.62,
+      setup(ctx) {
+        setMode('street', false); sysStreet.reset(); shotTime = 0;
+        pendingSmash = -1; pendingRampage = -1; poseShot(ctx, this);
+      },
+    },
+  },
+
+  async init(ctx) {
+    ctx.renderer.toneMappingExposure = PRESET.exposure;
+    ctx.scene.background = PRESET.skyHorizon.clone();
+    if (ctx.hemi) ctx.hemi.intensity = 0;      // the toon shader owns ambient
+    if (ctx.sun) ctx.scene.add(ctx.sun.target);
+    updateToonUniforms(live, 0, ctx.camera);
+    ctx.scene.add(makeSky());
+    ctx.scene.add(cloudLayer());
+    ctx.scene.add(distantHills());
+
+    // The real particle system, shared by both stages. Prop destruction is
+    // half chunks and half FX; testing the chunks alone tests half the feature.
+    particles = new ParticleSystem({
+      scene: ctx.scene, quality: 'high', camera: ctx.camera, renderer: ctx.renderer,
+      seed: 'propbench',
+    });
+
+    // ---- grid stage -------------------------------------------------------
+    groups.grid = new THREE.Group();
+    ctx.scene.add(groups.grid);
+    groups.labels = new THREE.Group();
+    groups.grid.add(groups.labels);
+    // Cool grey-violet stone. Every prop in the set is warm; a warm plaza
+    // would eat them.
+    groups.grid.add(groundMesh(620, 0, 'cobble',
+      new THREE.Color('#c6c8dc').convertSRGBToLinear(),
+      { tileScale: 0.85, warm: 1.04, warmG: 1.0, warmB: 0.98 }));
+
+    colGrid = new ColliderSet();
+    sysGrid = new PropSystem({
+      scene: groups.grid,
+      collision: { colliders: colGrid, tri: null },
+      rng: makeRng('grid'),
+      heightfield: stubHeightfield(0),
+      network: null,
+      particles,
+      quality: 'high',
+      camera: ctx.camera,
+      propRadius: 1e5,
+    });
+
+    // Solve each avenue entry's world position from its intended screen slot.
+    const halfW = Math.tan((AVENUE_CAM.fov * Math.PI) / 360) * AVENUE_CAM.aspect;
+    for (const [kind, ndc, dist, yaw] of AVENUE) {
+      const x = AVENUE_CAM.x + ndc * halfW * dist;
+      const z = AVENUE_CAM.z - dist;
+      const prop = sysGrid.addProp(kind, x, 0, z, yaw);
+      // Plaque scaled with distance so every label is the same size on screen,
+      // and pushed forward of the prop so it never covers what it names.
+      const ls = 0.045 * dist;
+      const lab = labelSprite(kind, ls);
+      lab.position.set(x, ls * 0.52, z + (prop ? prop.radius : 1) + 0.55 + ls * 0.4);
+      groups.labels.add(lab);
+    }
+
+    // Arc for the 'breaking' shot, 120 m clear of the avenue.
+    for (let i = 0; i < SMASH.length; i++) {
+      const [kind, x, dz] = SMASH[i];
+      sysGrid.addProp(kind, x, 0, SMASH_Z + dz, -0.3 + i * 0.11);
+    }
+    for (const [kind, x, dz, yaw] of SMASH_BG) {
+      sysGrid.addProp(kind, x, 0, SMASH_Z + dz, yaw);
+    }
+
+    // The heap that gets demolished for the 'debris' shot.
+    const pr = makeRng('pile');
+    for (let i = 0; i < PILE_KINDS.length; i++) {
+      const a = i * 2.39996;
+      const r = PILE_RADIUS * Math.sqrt((i + 0.4) / PILE_KINDS.length);
+      sysGrid.addProp(PILE_KINDS[i],
+        PILE_CENTRE.x + Math.cos(a) * r, 0, PILE_CENTRE.z + Math.sin(a) * r,
+        pr.range(0, TAU));
+    }
+    sysGrid.commit();
+
+    for (let i = 0; i < SMASH.length; i++) {
+      const [kind, x, dz] = SMASH[i];
+      const p = sysGrid.props.find(
+        (q) => q.kind === kind && Math.abs(q.x - x) < 0.01 && Math.abs(q.z - (SMASH_Z + dz)) < 0.01);
+      if (p) smashProps.push(p);
+    }
+
+    // ---- street stage -----------------------------------------------------
+    const STREET_Y = 0.8;
+    groups.street = new THREE.Group();
+    groups.street.visible = false;
+    ctx.scene.add(groups.street);
+    groups.street.add(groundMesh(760, STREET_Y - 0.012, 'grassPainted',
+      new THREE.Color('#d8ecad').convertSRGBToLinear(), { tileScale: 1.2 }));
+    const net = stubNetwork(STREET_Y);
+    groups.street.add(roadRibbon(net, STREET_Y));
+
+    colStreet = new ColliderSet();
+    sysStreet = new PropSystem({
+      scene: groups.street,
+      collision: { colliders: colStreet, tri: null },
+      rng: makeRng('street'),
+      heightfield: stubHeightfield(STREET_Y),
+      network: net,
+      particles,
+      quality: 'high',
+      camera: ctx.camera,
+      propRadius: 1e5,
+      countScale: 0.62,
+    });
+    sysStreet.place();
+
+    runAssertions();
+
+    setMode('grid', true);
+    const result = {
+      name: 'propassert' + (new URLSearchParams(location.search).get('label') || ''),
+      pass: report.pass, fail: report.fail, lines: report.lines,
+      gridProps: sysGrid.props.length,
+      gridColliders: colGrid.count,
+      streetProps: sysStreet.props.length,
+      streetColliders: colStreet.count,
+      streetInstances: sysStreet.stats.instances,
+      debrisCap: sysStreet.debrisMax,
+      breaksPerFrame: sysStreet.breaksPerFrame,
+    };
+    window.__TEST_RESULT__ = result;
+    window.__PROPS__ = { sysGrid, sysStreet, colGrid, colStreet, particles };
+    fetch('/report', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(result),
+    }).catch(() => {});
+  },
+
+  update(dt, ctx) {
+    updateToonUniforms(live, ctx.elapsed, ctx.camera);
+    shotTime += dt;
+
+    if (pendingSmash >= 0 && shotTime >= pendingSmash) {
+      pendingSmash = -1;
+      // Six invisible spheres driven through six kinds on the same frame,
+      // travelling TOWARD the camera: exactly what a car doing 122 km/h does,
+      // minus the car.
+      for (const p of smashProps) {
+        _sphere.set(p.x, p.y + 0.7, p.z - 2.6);
+        _vel.set(0, 0, 34);
+        sysGrid.impact(_sphere, _vel, 3.0, fakeCar, 34);
+      }
+    }
+    if (pendingRampage >= 0 && shotTime >= pendingRampage) {
+      pendingRampage = -1;
+      // A modest blast: enough to level two dozen props, gentle enough that the
+      // chunks settle into a heap instead of a car-park's worth of litter.
+      sysGrid.damageAt(PILE_CENTRE, 5.5, 110, fakeCar);
+    }
+
+    if (mode === 'grid') sysGrid.update(dt, null);
+    else sysStreet.update(dt, null);
+    if (particles) particles.update(dt, ctx);
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Assertions
+// ---------------------------------------------------------------------------
+
+function runAssertions() {
+  const s = sysStreet;
+  const originalCount = s.props.length;
+  const originalColliders = colStreet.count;
+
+  assert('every contracted kind is implemented', PROP_KINDS.length === 19,
+    `${PROP_KINDS.length} kinds: ${PROP_KINDS.join(', ')}`);
+
+  const missing = PROP_KINDS.filter((k) => !sysGrid.props.some((p) => p.kind === k));
+  assert('grid stage holds one of every kind', missing.length === 0,
+    missing.length ? 'missing ' + missing.join(',') : `${PROP_KINDS.length} on stage`);
+
+  assert('place() scattered props along the stub network', originalCount > 200,
+    `${originalCount} props · ${originalColliders} colliders · ${s.stats.instances} instances`);
+
+  const clearance = s.minRoadClearance();
+  assert('no prop sits on a road centreline', clearance >= 1.5,
+    `min lateral clearance ${clearance.toFixed(2)} m (limit 1.50)`);
+
+  const t0 = performance.now();
+  const broke = s.damageAt(_origin, 400, 30000, fakeCar);
+  const queueMs = performance.now() - t0;
+
+  // --- temporary profiling ------------------------------------------------
+  const prof = { step: 0, debris: 0, flush: 0, sweep: 0, pend: 0, other: 0 };
+  const profWorst = { step: 0, debris: 0, flush: 0, pend: 0 };
+  const _step = s.physics.step.bind(s.physics);
+  s.physics.step = (dt) => { const a = performance.now(); _step(dt); const d = performance.now() - a; prof.step += d; if (d > profWorst.step) profWorst.step = d; };
+  const _ud = s._updateDebris.bind(s);
+  s._updateDebris = (dt) => { const a = performance.now(); _ud(dt); const d = performance.now() - a; prof.debris += d; if (d > profWorst.debris) profWorst.debris = d; };
+  const _fd = s._flushDirty.bind(s);
+  s._flushDirty = () => { const a = performance.now(); _fd(); const d = performance.now() - a; prof.flush += d; if (d > profWorst.flush) profWorst.flush = d; };
+  const _br = s._break.bind(s);
+  s._break = (...a) => { const t = performance.now(); _br(...a); const d = performance.now() - t; prof.pend += d; if (d > profWorst.pend) profWorst.pend = d; };
+
+  let worst = 0, totalMs = 0, peakDebris = 0, frames = 0;
+  for (let i = 0; i < 140; i++) {
+    const f0 = performance.now();
+    s.update(1 / 60, null);
+    const ms = performance.now() - f0;
+    totalMs += ms;
+    frames++;
+    if (ms > worst) worst = ms;
+    if (s.stats.debris > peakDebris) peakDebris = s.stats.debris;
+  }
+  assert('breaking 200+ props holds the frame budget', broke >= 200 && worst < 16.0,
+    `${broke} props · queue ${queueMs.toFixed(2)} ms · worst frame ${worst.toFixed(2)} ms · ` +
+    `mean ${(totalMs / frames).toFixed(2)} ms · cap ${s.breaksPerFrame}/frame`);
+
+  console.log('PROFILE total ms', JSON.stringify(prof), 'worst', JSON.stringify(profWorst));
+  report.lines.push('PROFILE ' + JSON.stringify(prof) + ' worst ' + JSON.stringify(profWorst));
+
+  assert('every queued prop actually broke', s.aliveCount === 0,
+    `${originalCount - s.aliveCount}/${originalCount} destroyed`);
+
+  assert('debris never exceeds the cap', peakDebris <= s.debrisMax,
+    `peak ${peakDebris} / cap ${s.debrisMax}`);
+
+  s.reset();
+  s.update(1 / 60, null);
+  assert('reset() restores the exact original prop count',
+    s.aliveCount === originalCount && colStreet.count === originalColliders,
+    `${s.aliveCount}/${originalCount} alive · ${colStreet.count}/${originalColliders} colliders`);
+  assert('reset() clears all debris', s.debrisCount === 0, `${s.debrisCount} chunks live`);
+
+  const cartKick = kickFor('fruitCart', 55);
+  const bollardKick = kickFor('bollard', 55);
+  const lanternKick = kickFor('lantern', 55);
+  const towerKick = kickFor('waterTower', 55);
+  assert('a fruit cart at 200 km/h barely slows the car', cartKick < 0.45,
+    `Δv ${cartKick.toFixed(3)} m/s of 55`);
+  assert('a lantern is essentially free', lanternKick < 0.1,
+    `Δv ${lanternKick.toFixed(3)} m/s`);
+  assert('a bollard genuinely hurts', bollardKick > 2.0, `Δv ${bollardKick.toFixed(2)} m/s`);
+  assert('mass is ordered: tower > bollard > cart > lantern',
+    towerKick > bollardKick && bollardKick > cartKick && cartKick > lanternKick,
+    `tower ${towerKick.toFixed(2)} · bollard ${bollardKick.toFixed(2)} · ` +
+    `cart ${cartKick.toFixed(2)} · lantern ${lanternKick.toFixed(2)}`);
+
+  console.log(
+    `props bench: grid=${sysGrid.props.length} street=${originalCount} ` +
+    `colliders=${originalColliders} instances=${s.stats.instances} ` +
+    `debrisCap=${s.debrisMax} peakDebris=${peakDebris} · ` +
+    `${report.pass} pass / ${report.fail} fail`);
+}
+
+/**
+ * Measure the real applyHit Δv for one kind at a given speed.
+ *
+ * The probe sphere is tiny and centred exactly on the prop: the avenue packs
+ * kinds a metre apart, and a generous sweep radius would report whichever
+ * neighbour happened to be swept last instead of the kind under test.
+ */
+function kickFor(kind, speed) {
+  const probe = { mass: 1400, dv: 0, applyHit(imp) { probe.dv = Math.max(probe.dv, imp.length() / probe.mass); } };
+  const p = sysGrid.props.find((q) => q.kind === kind && q.alive);
+  if (!p) return 0;
+  _sphere.set(p.x, p.y + 0.4, p.z);
+  _vel.set(0, 0, -speed);
+  sysGrid.impact(_sphere, _vel, 0.3, probe, speed);
+  sysGrid.reset();
+  return probe.dv;
+}
+</script>
+</body>
+</html>

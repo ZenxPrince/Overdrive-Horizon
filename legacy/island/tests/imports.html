@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>module contract check</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>
+  html,body{margin:0;background:#1a1730;color:#fdf6e6;font:14px/1.6 ui-monospace,Menlo,monospace}
+  #cv{display:block;margin:0 auto}
+</style>
+</head>
+<body>
+<canvas id="cv" width="1500" height="1100"></canvas>
+<script type="module">
+/**
+ * Contract check: every module either loads cleanly and exports exactly what
+ * CONTRACTS.md promises, or it is reported as missing. Catches the integration
+ * breakage that isolated per-module preview pages cannot see — a module that
+ * looks great on its own but renamed an export, or that throws at import time
+ * because it depends on a sibling that changed.
+ *
+ *   python3 tools/shot.py tests/imports.html --expect imports_report_v1 \
+ *       --report imports_ --label v1 --timeout 120
+ */
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { HEX } from '../src/art/palette.js';
+
+const LABEL = new URLSearchParams(location.search).get('label') || 'v1';
+
+/** [path, [required exports], optional? ] */
+const MODULES = [
+  ['../src/core/rng.js', ['makeRng', 'fbm2', 'ridged2', 'worley2', 'warpedFbm2', 'clamp01', 'damp']],
+  ['../src/core/events.js', ['bus', 'EventBus', 'EV']],
+  ['../src/core/settings.js', ['Settings', 'BUDGET', 'budget']],
+  ['../src/art/palette.js', ['HEX', 'COL', 'TIME_OF_DAY', 'SURFACE', 'SURFACE_PROPS', 'CAR_PAINTS', 'lerpTimeOfDay']],
+  ['../src/art/toon.js', ['createToonMaterial', 'createOutlineMaterial', 'attachOutline', 'updateToonUniforms', 'TOON_GLOBALS', 'createWaterToonMaterial', 'createFoliageToonMaterial']],
+  ['../src/core/assets.js', ['Tex']],
+  ['../src/core/trimesh.js', ['TriGrid', 'ColliderSet']],
+  ['../src/core/physics.js', ['PhysicsWorld', 'Body']],
+  ['../src/input/input.js', ['InputManager']],
+  ['../src/core/audio.js', ['AudioEngine']],
+  ['../src/core/renderer.js', ['createRenderer', 'RenderQuality']],
+  ['../src/core/postfx.js', ['PostFX']],
+  ['../src/world/heightfield.js', ['Heightfield']],
+  ['../src/world/terrain.js', ['TerrainSystem']],
+  ['../src/world/roadgraph.js', ['ROAD_GRAPH', 'RoadNetwork']],
+  ['../src/world/roads.js', ['RoadSystem']],
+  ['../src/world/town.js', ['TownSystem']],
+  ['../src/world/props.js', ['PropSystem']],
+  ['../src/world/world.js', ['World', 'makeHit']],
+  ['../src/art/sky.js', ['SkySystem']],
+  ['../src/art/water.js', ['WaterSystem']],
+  ['../src/art/foliage.js', ['FoliageSystem']],
+  ['../src/fx/particles.js', ['ParticleSystem', 'PARTICLE_KINDS']],
+  ['../src/fx/fx.js', ['FXDirector']],
+  ['../src/vehicle/tuning.js', ['CARS', 'CAR_LIST', 'tuningFor']],
+  ['../src/vehicle/vehicle.js', ['Vehicle']],
+  ['../src/vehicle/vehicleVisual.js', ['VehicleVisual']],
+  ['../src/vehicle/camera.js', ['ChaseCamera']],
+  ['../src/gameplay/ai.js', ['AIDriver', 'AIDirector']],
+  ['../src/gameplay/race.js', ['RaceDirector', 'EVENTS']],
+  ['../src/gameplay/powerplay.js', ['PowerplaySystem']],
+  ['../src/gameplay/scoring.js', ['ScoreSystem']],
+  ['../src/ui/hud.js', ['HUD']],
+  ['../src/ui/menu.js', ['MenuSystem']],
+  ['../src/net/net.js', ['NetSession']],
+  ['../src/net/splitscreen.js', ['Splitscreen']],
+  ['../src/dev/shots.js', ['GAME_SHOTS', 'SHOT_SETS']],
+];
+
+const rows = [];
+const errors = [];
+console.error = ((orig) => (...a) => { errors.push(a.map(String).join(' ')); orig(...a); })(console.error);
+
+for (const [path, required] of MODULES) {
+  const name = path.replace('../src/', '');
+  try {
+    const mod = await import(path);
+    const missing = required.filter((k) => mod[k] === undefined);
+    rows.push({
+      name,
+      state: missing.length ? 'BAD-EXPORTS' : 'OK',
+      detail: missing.length ? 'missing: ' + missing.join(', ') : `${Object.keys(mod).length} exports`,
+    });
+  } catch (err) {
+    const msg = String(err && err.message || err);
+    // A 404 means the module has not been written yet, which is expected during
+    // the build; anything else is a real load-time failure.
+    const notWritten = /Failed to fetch|404|not found|Cannot find/i.test(msg);
+    rows.push({
+      name,
+      state: notWritten ? 'MISSING' : 'THROWS',
+      detail: notWritten ? 'not written yet' : msg.slice(0, 90),
+    });
+  }
+}
+
+const ok = rows.filter((r) => r.state === 'OK').length;
+const bad = rows.filter((r) => r.state === 'BAD-EXPORTS' || r.state === 'THROWS').length;
+const miss = rows.filter((r) => r.state === 'MISSING').length;
+
+// ---- draw the report ------------------------------------------------------
+const cv = document.getElementById('cv');
+const g = cv.getContext('2d');
+g.fillStyle = HEX.inkDark;
+g.fillRect(0, 0, cv.width, cv.height);
+
+let y = 46;
+g.font = 'bold 28px ui-monospace, Menlo, monospace';
+g.fillStyle = HEX.popYellow;
+g.fillText('MODULE CONTRACT CHECK', 30, y);
+y += 34;
+g.font = '18px ui-monospace, Menlo, monospace';
+g.fillStyle = bad ? HEX.popRed : HEX.popLime;
+g.fillText(`${ok} ok · ${bad} broken · ${miss} not written yet`, 30, y);
+y += 34;
+
+const COLORS = { OK: HEX.popLime, MISSING: HEX.inkMid, 'BAD-EXPORTS': HEX.popOrange, THROWS: HEX.popRed };
+g.font = '16px ui-monospace, Menlo, monospace';
+for (const r of rows) {
+  g.fillStyle = COLORS[r.state];
+  g.fillText(r.state.padEnd(12), 30, y);
+  g.fillStyle = r.state === 'MISSING' ? HEX.inkMid : HEX.paper;
+  g.fillText(r.name.padEnd(28), 160, y);
+  g.fillStyle = r.state === 'OK' ? HEX.paperShade : COLORS[r.state];
+  g.fillText(r.detail.slice(0, 70), 480, y);
+  y += 24;
+  if (y > cv.height - 30) break;
+}
+
+const result = { name: 'imports_' + LABEL, ok, bad, missing: miss, rows, errors };
+window.__TEST_RESULT__ = result;
+await postCanvas(cv, `imports_report_${LABEL}`);
+await postReport(result);
+window.__CAPTURE_DONE__ = true;
+</script>
+</body>
+</html>

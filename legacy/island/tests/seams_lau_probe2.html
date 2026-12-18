@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>probe2 — tunnels, junction paving, deck gaps (agent lau)</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>html,body{margin:0;background:#1a1730;color:#fdf6e6;font:12px/1.4 ui-monospace,Menlo,monospace}#log{padding:10px;white-space:pre-wrap}</style>
+</head>
+<body>
+<canvas id="cv" width="600" height="200"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+import * as THREE from 'three';
+import { World, makeHit } from '../src/world/world.js';
+import { HEX, SURFACE } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'lau';
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+
+const hitA = makeHit(), hitB = makeHit(), hitC = makeHit();
+const SURF_NAME = Object.fromEntries(Object.entries(SURFACE).map(([k, v]) => [v, k]));
+const _o = new THREE.Vector3(), _d = new THREE.Vector3(0, -1, 0);
+const FR = {};
+const bump = (o, k, n = 1) => { o[k] = (o[k] || 0) + n; };
+function layerOf(h) {
+  const o = h.object;
+  if (!o) return 'heightfield';
+  if (typeof o.name === 'string' && o.name.startsWith('road:')) return o.name;
+  const cn = (o.constructor && o.constructor.name) || 'unknown';
+  if (cn === 'TerrainSystem') return 'terrainCell';
+  return cn;
+}
+
+async function run() {
+  const gl = document.createElement('canvas');
+  let renderer = null;
+  try { renderer = new THREE.WebGLRenderer({ canvas: gl, powerPreference: 'low-power' }); } catch {}
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+  Settings.set('quality', 'medium');
+  const world = new World({ scene, renderer, camera, seed: 'sunset-runners', quality: 'medium' });
+  await world.build(() => {});
+  const net = world.network, roads = world.roads, hf = world.heightfield;
+  const R = { name: 'seamprobe2_' + LABEL, errors };
+
+  // ---- 1. UNDERGROUND-ORIGIN CENSUS ---------------------------------------
+  // The wheel probe starts at deck+1.8. Count where that origin is BELOW the
+  // analytic heightfield surface — the state in which Heightfield.raycast
+  // reports an instant hit at the terrain top.
+  const out = {};
+  let ugSamples = 0, allSamples = 0;
+  const ugByEdge = {}, ugDepthByEdge = {};
+  for (const e of net.graph.edges) {
+    const len = net.edgeLength(e.id);
+    if (!len || len < 2) continue;
+    const n = Math.max(4, Math.ceil(len / 0.5));
+    for (let i = 0; i <= n; i++) {
+      const s = net.sample(e.id, i / n, out);
+      if (!s || !s.point) break;
+      allSamples++;
+      const originY = s.point.y + 1.8;
+      const hy = hf.height(s.point.x, s.point.z);
+      if (hy > originY) {
+        ugSamples++; bump(ugByEdge, e.id);
+        const d = hy - originY;
+        if (!(d <= ugDepthByEdge[e.id])) ugDepthByEdge[e.id] = +d.toFixed(2);
+      }
+    }
+  }
+  R.undergroundOrigin = { samples: ugSamples, of: allSamples, byEdge: ugByEdge, maxDepth: ugDepthByEdge };
+
+  // ---- 2. TUNNEL INTERIOR WALK --------------------------------------------
+  R.tunnelWalks = {};
+  for (const e of net.graph.edges) {
+    if (!e.tunnel) continue;
+    const len = net.edgeLength(e.id);
+    const rows = [];
+    const n = Math.ceil(len / 4);
+    for (let i = 0; i <= n; i++) {
+      const s = net.sample(e.id, i / n, out);
+      if (!s || !s.point) break;
+      const oy = s.point.y + 1.8;
+      _o.set(s.point.x, oy, s.point.z);
+      const okA = hf.raycast ? hf.raycast(_o, _d, 14, hitA) : false;
+      const okB = world.tri && world.tri.raycast ? world.tri.raycast(_o, _d, 14, hitB) : false;
+      const okC = world.raycastDown(s.point.x, s.point.y + 1.2, s.point.z, 14, hitC);
+      rows.push({
+        t: +(i / n).toFixed(3), x: +s.point.x.toFixed(1), z: +s.point.z.toFixed(1),
+        deckY: +s.point.y.toFixed(2), hfH: +hf.height(s.point.x, s.point.z).toFixed(2),
+        hfHit: okA ? +hitA.point.y.toFixed(2) : null, hfDist: okA ? +hitA.distance.toFixed(2) : null,
+        triHit: okB ? +hitB.point.y.toFixed(2) : null, triDist: okB ? +hitB.distance.toFixed(2) : null,
+        finalY: okC ? +hitC.point.y.toFixed(2) : null, finalDist: okC ? +hitC.distance.toFixed(2) : null,
+        finalSurf: okC ? SURF_NAME[hitC.surface] : null, finalLayer: okC ? layerOf(hitC) : null,
+      });
+    }
+    R.tunnelWalks[e.id] = rows;
+  }
+
+  // ---- 3. JUNCTION PAVING CENSUS ------------------------------------------
+  // roads.js _buildJunction paves the WHOLE disc with the widest approach's
+  // surface. Count nodes where that mis-paves at least one approach.
+  const jun = { nodes: 0, built: 0, mispaved: 0, mispavedApproaches: 0, detail: [] };
+  for (const node of net.nodes.values()) {
+    jun.nodes++;
+    if (node.degree < 3 || node.radius <= 0) continue;
+    jun.built++;
+    let widest = node.edges[0].edge;
+    for (const l of node.edges) if (l.edge.width > widest.width) widest = l.edge;
+    const wrong = node.edges.filter((l) => l.edge.surface !== widest.surface);
+    if (wrong.length) {
+      jun.mispaved++;
+      jun.mispavedApproaches += wrong.length;
+      jun.detail.push({
+        node: node.id, x: +node.x.toFixed(1), z: +node.z.toFixed(1),
+        radius: +node.radius.toFixed(1), paved: SURF_NAME[widest.surface],
+        widest: widest.id, widestW: widest.width,
+        wrong: wrong.map((l) => `${l.edge.id}:${SURF_NAME[l.edge.surface]}:w${l.edge.width}:trim${(l.atStart ? l.edge.trimA : l.edge.trimB).toFixed(1)}`),
+      });
+    }
+  }
+  R.junctions = jun;
+
+  // ---- 4. DECK-GAP FORENSICS ----------------------------------------------
+  // At the exact coordinates the first probe flagged, split the query into
+  // heightfield-only and triangle-only so we can see whether the ROAD MESH is
+  // simply absent there.
+  const SPOTS = [
+    ['H04', -247.7, -468.4], ['H03', -259.6, -486.5], ['X03', 654.0, -221.6],
+    ['X02', 652.2, -231.9], ['R05', 652.3, -232.4], ['H09', 544.5, 183.6],
+    ['H10', 549.6, 200.8], ['K11', 24.8, -328.9], ['K11', 23.8, -334.4],
+    ['H08', 515.8, -89.8], ['K04', -236.0, -475.5], ['S01', 350.3, 286.3],
+    ['K10', 87.7, -5.7], ['Q03', 627.2, -158.0], ['H01', -666.8, -313.2],
+    ['H01', -673.3, -308.7], ['T01', 0, 0],
+  ];
+  R.spots = [];
+  for (const [tag, x, z] of SPOTS) {
+    if (tag === 'T01' && x === 0) continue;
+    const row = { tag, x, z, scan: [] };
+    for (let d = -3; d <= 3; d += 1) {
+      const gx = x + d * 0.6, gz = z;
+      const hy = hf.height(gx, gz);
+      _o.set(gx, hy + 6, gz);
+      const okA = hf.raycast(_o, _d, 30, hitA);
+      const okB = world.tri && world.tri.raycast ? world.tri.raycast(_o, _d, 30, hitB) : false;
+      row.scan.push({
+        d, hfH: +hy.toFixed(2),
+        tri: okB ? { y: +hitB.point.y.toFixed(2), surf: SURF_NAME[hitB.surface], layer: layerOf(hitB) } : null,
+        hf: okA ? +hitA.point.y.toFixed(2) : null,
+      });
+    }
+    R.spots.push(row);
+  }
+
+  // ---- 5. LATERAL DECK COVERAGE -------------------------------------------
+  // Across every edge, walk u from -hw to +hw and find where the TRIANGLE
+  // layer stops answering within 0.6 m of the analytic deck. That is the true
+  // paved half-width vs the nominal one the wheel-track scan assumes.
+  const cov = { edges: {}, worst: [] };
+  for (const e of net.graph.edges) {
+    const be = net.edgeById && net.edgeById.get(e.id);
+    if (!be || !be.geo) continue;
+    const g = be.geo;
+    const len = net.edgeLength(e.id);
+    if (!len || len < 4) continue;
+    let miss = 0, tot = 0, worstGap = 0, worstAt = null;
+    const n = Math.min(160, Math.max(8, Math.ceil(len / 3)));
+    for (let i = 0; i <= n; i++) {
+      const t = i / n;
+      const s = net.sample(e.id, t, out);
+      if (!s || !s.point) break;
+      const sm = Math.min(t * be.length, be.length - 1e-4);
+      roads._frame(be, sm, FR);
+      for (const f of [-0.7, -0.35, 0, 0.35, 0.7]) {
+        const u = f * g.hw;
+        const dy = roads._surfaceY(be, FR, u);
+        const x = s.point.x + s.right.x * u, z = s.point.z + s.right.z * u;
+        _o.set(x, dy + 1.8, z);
+        tot++;
+        const okB = world.tri && world.tri.raycast ? world.tri.raycast(_o, _d, 8, hitB) : false;
+        const onDeck = okB && Math.abs(hitB.point.y - dy) < 0.6;
+        if (!onDeck) {
+          miss++;
+          const fall = okB ? dy - hitB.point.y : 99;
+          if (fall > worstGap) { worstGap = fall; worstAt = { t: +t.toFixed(3), f, x: +x.toFixed(1), z: +z.toFixed(1), fall: +fall.toFixed(2) }; }
+        }
+      }
+    }
+    if (miss) {
+      cov.edges[e.id] = { miss, tot, pct: +(100 * miss / tot).toFixed(1), worstGap: +worstGap.toFixed(2), worstAt };
+      cov.worst.push({ edge: e.id, pct: +(100 * miss / tot).toFixed(1), miss, worstGap: +worstGap.toFixed(2), worstAt });
+    }
+  }
+  cov.worst.sort((a, b) => b.pct - a.pct);
+  cov.worst = cov.worst.slice(0, 30);
+  R.deckCoverage = cov;
+
+  say('underground ' + JSON.stringify(R.undergroundOrigin.samples) + '/' + allSamples);
+  say('junctions ' + JSON.stringify({ built: jun.built, mispaved: jun.mispaved, approaches: jun.mispavedApproaches }));
+  say('deckCoverage worst ' + JSON.stringify(cov.worst.slice(0, 6)));
+
+  const cv = document.getElementById('cv');
+  const g2 = cv.getContext('2d');
+  g2.fillStyle = HEX.inkDark; g2.fillRect(0, 0, cv.width, cv.height);
+  g2.fillStyle = HEX.popYellow; g2.font = '18px monospace';
+  g2.fillText('probe2 ug=' + ugSamples + ' mispaved=' + jun.mispaved, 12, 40);
+  window.__TEST_RESULT__ = R;
+  await postCanvas(cv, 'seamprobe2_' + LABEL);
+  await postReport(R);
+  window.__CAPTURE_DONE__ = true;
+  say('DONE');
+}
+
+run().catch(async (err) => {
+  say('FATAL ' + (err && err.stack || err));
+  await postReport({ name: 'seamprobe2_' + LABEL, fatal: String(err && err.stack || err) });
+  window.__CAPTURE_DONE__ = true;
+});
+</script>
+</body>
+</html>

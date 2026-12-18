@@ -1,0 +1,12 @@
+{
+  "name": "overdrive-horizon",
+  "version": "1.0.0",
+  "description": "Overdrive Horizon: a cel-shaded browser racing game.",
+  "private": true,
+  "type": "module",
+  "license": "ISC",
+  "scripts": {
+    "serve": "python3 -m http.server 8100",
+    "build": "node tools/build.mjs"
+  }
+}

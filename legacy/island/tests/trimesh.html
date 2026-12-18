@@ -1,0 +1,1786 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>trimesh — collision unit tests</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Unit-test + visualisation page for src/core/trimesh.js.
+ *
+ * Every assertion is a real numeric check against a hand-computed analytic
+ * answer — no golden values scraped back out of the implementation. Results are
+ * printed to the DOM for a human AND painted onto a paper panel inside the 3D
+ * scene, because the capture harness only grabs the WebGL canvas and the
+ * screenshot is the permanent record.
+ *
+ *   shot 'grid'     — the whole fixture set with the spatial-hash cells drawn,
+ *                     plus every test ray and the surface point it found.
+ *   shot 'contacts' — the contact garden (V groove, ramp, exposed edge, 90°
+ *                     corner) with each sphere probe coloured green when its
+ *                     computed contact normal matches the analytic expectation.
+ */
+
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { HEX, COL, SURFACE } from '../src/art/palette.js';
+import { makeRng } from '../src/core/rng.js';
+import { TriGrid, ColliderSet, FEATURE } from '../src/core/trimesh.js';
+
+// ===========================================================================
+// Assertion plumbing
+// ===========================================================================
+
+const results = [];
+let passCount = 0, failCount = 0;
+const failures = [];
+
+function chk(label, pass) {
+  const ok = !!pass;
+  if (ok) passCount++; else { failCount++; failures.push(label); }
+  results.push({ n: results.length + 1, label, pass: ok });
+  return ok;
+}
+
+const f3 = (v) => (Number.isFinite(v) ? v.toFixed(3) : '--');
+const near = (a, b, eps = 1e-4) => Number.isFinite(a) && Math.abs(a - b) <= eps;
+const nvec = (v, x, y, z, eps = 2e-3) =>
+  near(v.x, x, eps) && near(v.y, y, eps) && near(v.z, z, eps);
+
+// ===========================================================================
+// Fixture geometry.
+//
+// Everything is authored with explicit winding so the face normal is a known,
+// deliberate direction — a collision test whose input normals are accidental
+// proves nothing. Coordinates are chosen to land ON 8 m cell boundaries
+// wherever a boundary case is being probed.
+// ===========================================================================
+
+/** Push a quad as two triangles. Face normal = (b-a) x (c-a). */
+function quad(t, a, b, c, d) {
+  t.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+  t.push(a[0], a[1], a[2], c[0], c[1], c[2], d[0], d[1], d[2]);
+}
+
+/** A closed, outward-facing axis-aligned box: 12 triangles. */
+function closedBox(t, x0, y0, z0, x1, y1, z1) {
+  quad(t, [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]);   // +X
+  quad(t, [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [x0, y0, z0]);   // -X
+  quad(t, [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]);   // +Y
+  quad(t, [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]);   // -Y
+  quad(t, [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]);   // +Z
+  quad(t, [x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]);   // -Z
+}
+
+const T10 = Math.tan(Math.PI / 18);        // 10° V-groove walls
+const T30 = Math.tan(Math.PI / 6);         // 30° ramp
+const C30 = Math.cos(Math.PI / 6);
+const C10 = Math.cos(Math.PI / 18);
+
+const CELL = 8;
+const tri = new TriGrid(CELL);
+
+const OBJ_TRI = { name: 'singleTriangle' };
+const OBJ_FLOOR = { name: 'floor' };
+
+const fixtures = [];
+function fixture(name, surface, color, build, object) {
+  const t = [];
+  build(t);
+  const positions = new Float32Array(t);
+  const groupId = tri.addTriangles(positions, surface, object || null);
+  const f = { name, surface, color, positions, groupId, object: object || null };
+  fixtures.push(f);
+  return f;
+}
+
+// --- the plaza floor: 3x3 grid of 8 m quads, aligned to cell edges ---------
+fixture('floor', SURFACE.ASPHALT, COL.cloudShadow, (t) => {
+  for (let ix = 0; ix < 3; ix++) {
+    for (let iz = 0; iz < 3; iz++) {
+      const x0 = ix * 8, z0 = iz * 8;
+      quad(t, [x0, 0, z0], [x0, 0, z0 + 8], [x0 + 8, 0, z0 + 8], [x0 + 8, 0, z0]);
+    }
+  }
+}, OBJ_FLOOR);
+
+// --- one lone triangle, +Y normal, for the bare ray/triangle cases ---------
+fixture('singleTri', SURFACE.GRASS, COL.leafLit, (t) => {
+  t.push(28, 0, 0, 28, 0, 8, 36, 0, 0);
+}, OBJ_TRI);
+
+// --- a wall standing exactly in the cell plane z = 24 ---------------------
+// 8 m wide rather than the full 16: at the wide shot's elevation a 16 m slab
+// spanning the plaza hides half the grid cells and rays behind it. The shared
+// diagonal of its two triangles still passes exactly through (x=8, y=8), which
+// is the boundary case the ray tests below are actually aiming at.
+fixture('boundaryWall', SURFACE.STONE, COL.roofBlue, (t) => {
+  quad(t, [4, 0, 24], [4, 16, 24], [12, 16, 24], [12, 0, 24]);       // -Z
+});
+
+// --- a closed box, every corner on a cell boundary ------------------------
+fixture('closedBox', SURFACE.WOOD, COL.wallOchre, (t) => {
+  closedBox(t, 32, 0, 8, 40, 8, 16);
+});
+
+// --- a 50 mm wall: the tunnelling torture test ---------------------------
+const WALL_BACK = 44.0, WALL_FRONT = 44.05;
+fixture('thinWall', SURFACE.METAL, COL.roofTerracotta, (t) => {
+  quad(t, [WALL_FRONT, 0, 0], [WALL_FRONT, 8, 0], [WALL_FRONT, 8, 8], [WALL_FRONT, 0, 8]);
+  quad(t, [WALL_BACK, 0, 8], [WALL_BACK, 8, 8], [WALL_BACK, 8, 0], [WALL_BACK, 0, 0]);
+});
+
+// --- the contact garden: four exhibits in a single 8 m wide column running
+//     up +Z. A column, not a 2x2 block, because the close-up render lives in a
+//     tall strip beside the results panel: a square plan view seen at any
+//     usable elevation projects wide and short and leaves two thirds of that
+//     strip as empty sand. Every plot also turns a LIT face to the camera —
+//     a back face going near-black would break the first art commandment.
+// --- plot 1: a shallow 20° V groove, trough along z = 32 ------------------
+fixture('shallowV', SURFACE.STONE, COL.wallPink, (t) => {
+  quad(t, [0, 4 * T10, 28], [0, 0, 32], [8, 0, 32], [8, 4 * T10, 28]);
+  quad(t, [0, 0, 32], [0, 4 * T10, 36], [8, 4 * T10, 36], [8, 0, 32]);
+});
+
+// --- plot 2: a 30° ramp, high at z = 40, falling toward the camera --------
+fixture('ramp30', SURFACE.WOOD, COL.dirtRoad, (t) => {
+  quad(t, [0, 8 * T30, 40], [0, 0, 48], [8, 0, 48], [8, 8 * T30, 40]);
+});
+
+// --- plot 3: a plate with an exposed edge at x=8 and a corner at (8,0,60) --
+fixture('edgePlate', SURFACE.SAND, COL.grassDry, (t) => {
+  quad(t, [0, 0, 52], [0, 0, 60], [8, 0, 60], [8, 0, 52]);
+});
+
+// --- plot 4: a 90° interior corner, opening toward +Z --------------------
+fixture('corner90', SURFACE.STONE, COL.wallMint, (t) => {
+  quad(t, [0, 0, 64], [0, 0, 72], [8, 0, 72], [8, 0, 64]);            // +Y floor
+  quad(t, [0, 0, 64], [8, 0, 64], [8, 3, 64], [0, 3, 64]);            // +Z wall
+});
+
+// --- a removable bridge deck, the powerplay case -------------------------
+const fxBridge = fixture('bridge', SURFACE.WOOD, COL.woodDark, (t) => {
+  quad(t, [0, 12, 0], [0, 12, 8], [8, 12, 8], [8, 12, 0]);
+});
+
+tri.build();
+
+// ===========================================================================
+// Analytic collider set, laid out inside the same visual frame.
+// ===========================================================================
+
+const colliders = new ColliderSet();
+const OFF = new THREE.Vector3(32, 2, 34);
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+const off = (dx, dy, dz) => V(OFF.x + dx, OFF.y + dy, OFF.z + dz);
+const qY = (deg) => new THREE.Quaternion().setFromAxisAngle(V(0, 1, 0), deg * Math.PI / 180);
+const qZ = (deg) => new THREE.Quaternion().setFromAxisAngle(V(0, 0, 1), deg * Math.PI / 180);
+
+const C_BOX = colliders.addBox(off(0, 0, 0), V(1, 1, 1), null, SURFACE.METAL, { name: 'box' });
+const C_ROT = colliders.addBox(off(0, 0, 7), V(1, 1, 1), qY(30), SURFACE.METAL, { name: 'rotBox' });
+const C_SPH = colliders.addSphere(off(8, 0, 0), 2, SURFACE.STONE, { name: 'sphere' });
+const C_CYL = colliders.addCylinder(off(15, 0, 0), 1.5, 4, null, SURFACE.METAL, { name: 'cyl' });
+// +90° about Z maps local +Y onto world -X, so this cylinder lies down.
+const C_CYX = colliders.addCylinder(off(15, 0, 7), 1, 6, qZ(90), SURFACE.METAL, { name: 'cylX' });
+const C_SAT = colliders.addBox(off(0, 0, -7), V(1, 1, 1), null, SURFACE.WOOD, { name: 'satBox' });
+const C_TMP = colliders.addBox(off(8, 0, 7), V(1, 1, 1), null, SURFACE.WOOD, { name: 'tmpBox' });
+
+// ===========================================================================
+// Test run
+// ===========================================================================
+
+const mkHit = () => ({
+  hit: false, point: new THREE.Vector3(), normal: new THREE.Vector3(),
+  distance: 0, surface: 0, object: null,
+});
+const hit = mkHit(), hit2 = mkHit();
+const contacts = [], contacts2 = [];
+
+const DOWN = V(0, -1, 0), UP = V(0, 1, 0);
+const PX = V(1, 0, 0), NX = V(-1, 0, 0);
+const PZ = V(0, 0, 1), NZ = V(0, 0, -1);
+
+/** Rays drawn in the 'grid' shot. */
+const rayViz = [];
+function ray(origin, dir, maxDist, out, cull) {
+  const got = tri.raycast(origin, dir, maxDist, out, cull);
+  rayViz.push({
+    o: origin.clone(), d: dir.clone().normalize(),
+    len: got ? out.distance : Math.min(maxDist, 24),
+    p: got ? out.point.clone() : null,
+  });
+  return got;
+}
+
+/** Sphere probes drawn in the 'contacts' shot. */
+const probeViz = [];
+/** The close-up frames this box; probes outside it are drawn only in 'grid'. */
+const inGarden = (v) => v.x > -6 && v.x < 16 && v.z > 24 && v.z < 78;
+function probe(center, radius, expectN, wantCount) {
+  const n = tri.sphereContacts(center, radius, contacts);
+  const vz = {
+    c: center.clone(), r: radius, ok: false, hits: [], count: n,
+    garden: inGarden(center),
+  };
+  for (let i = 0; i < n; i++) {
+    vz.hits.push({ p: contacts[i].point.clone(), n: contacts[i].normal.clone() });
+  }
+  if (expectN) vz.ok = n === (wantCount || 1) && nvec(contacts[0].normal, expectN[0], expectN[1], expectN[2], 3e-3);
+  else vz.ok = n === (wantCount === undefined ? 0 : wantCount);
+  probeViz.push(vz);
+  return n;
+}
+
+// --- A. single triangle ---------------------------------------------------
+{
+  let g = ray(V(30, 5, 2), DOWN, 20, hit);
+  chk(`ray>tri front d=${f3(hit.distance)} s=${hit.surface} obj ok`,
+    g && near(hit.distance, 5) && nvec(hit.normal, 0, 1, 0) &&
+    nvec(hit.point, 30, 0, 2, 1e-4) && hit.surface === SURFACE.GRASS &&
+    hit.object === OBJ_TRI);
+
+  g = ray(V(30, -5, 2), UP, 20, hit, false);
+  chk(`ray>tri from behind 2-sided d=${f3(hit.distance)} n.y=${f3(hit.normal.y)}`,
+    g && near(hit.distance, 5) && nvec(hit.normal, 0, -1, 0));
+
+  chk('ray>tri from behind, culled: miss',
+    tri.raycast(V(30, -5, 2), UP, 20, hit, true) === false);
+
+  chk('ray>tri outside barycentric bounds: miss',
+    ray(V(34, 5, 6), DOWN, 20, hit) === false);
+
+  chk('ray>tri beyond maxDist: miss',
+    tri.raycast(V(30, 5, 2), DOWN, 3, hit) === false);
+}
+
+// --- B. cell-boundary exactness ------------------------------------------
+{
+  let g = ray(V(8, 1, 0), PZ, 60, hit);
+  chk(`ray along cell plane x=8: d=${f3(hit.distance)}`,
+    g && near(hit.distance, 24) && nvec(hit.normal, 0, 0, -1));
+
+  g = ray(V(8, 8, 0), PZ, 60, hit);
+  chk(`ray on 2 cell planes + tri diagonal: d=${f3(hit.distance)}`,
+    g && near(hit.distance, 24) && nvec(hit.normal, 0, 0, -1));
+
+  chk('ray past wall edge: miss',
+    tri.raycast(V(16.5, 8, 0), PZ, 60, hit) === false);
+}
+
+// --- C. closed box, inside and out ---------------------------------------
+{
+  let g = ray(V(36, 4, 12), PX, 20, hit, false);
+  chk(`ray from inside closed box: d=${f3(hit.distance)} n.x=${f3(hit.normal.x)}`,
+    g && near(hit.distance, 4) && nvec(hit.normal, -1, 0, 0));
+
+  chk('ray from inside box, culled: miss',
+    tri.raycast(V(36, 4, 12), PX, 20, hit, true) === false);
+
+  g = ray(V(26, 4, 12), PX, 40, hit);
+  chk(`ray > box -X face: d=${f3(hit.distance)}`,
+    g && near(hit.distance, 6) && nvec(hit.normal, -1, 0, 0));
+
+  g = ray(V(48, 4, 12), NX, 40, hit);
+  chk(`ray > box +X face: d=${f3(hit.distance)}`,
+    g && near(hit.distance, 8) && nvec(hit.normal, 1, 0, 0));
+}
+
+// --- D. thin wall: no tunnelling at 200 m/s ------------------------------
+{
+  // 200 m/s over 1/60 s is a 3.33 m step; the wall is 50 mm thick.
+  const step = 200 / 60;
+  let hits = 0, hitX = NaN;
+  for (let i = 0; i < 5; i++) {
+    const x = 38 + i * step;
+    if (tri.raycast(V(x, 4, 4), PX, step, hit)) { hits++; hitX = hit.point.x; }
+  }
+  chk(`200 m/s stepped: ${hits} hit at x=${f3(hitX)}, no tunnel`,
+    hits === 1 && near(hitX, WALL_BACK, 1e-3));
+
+  const g = ray(V(WALL_BACK + 0.02, 4, 4), PX, 1, hit, false);
+  chk(`ray from inside 50mm wall: d=${f3(hit.distance)} n.x=${f3(hit.normal.x)}`,
+    g && near(hit.distance, 0.03, 1e-3) && nvec(hit.normal, -1, 0, 0));
+
+  const nf = probe(V(WALL_FRONT + 0.01, 4, 4), 0.5, [1, 0, 0]);
+  const okF = nf === 1 && nvec(contacts[0].normal, 1, 0, 0) && near(contacts[0].depth, 0.49, 1e-3);
+  const nb = probe(V(WALL_BACK - 0.01, 4, 4), 0.5, [-1, 0, 0]);
+  const okB = nb === 1 && nvec(contacts[0].normal, -1, 0, 0) && near(contacts[0].depth, 0.49, 1e-3);
+  chk('thin wall: front pushes +X, back pushes -X', okF && okB);
+}
+
+// --- E. sphere on a face, and across four cells --------------------------
+{
+  let n = probe(V(10, 0.4, 12), 0.5, [0, 1, 0]);
+  chk(`sphere on face: ${n} contact d=${f3(contacts[0] && contacts[0].depth)}`,
+    n === 1 && nvec(contacts[0].normal, 0, 1, 0) && near(contacts[0].depth, 0.1) &&
+    contacts[0].feature === FEATURE.FACE && contacts[0].surface === SURFACE.ASPHALT);
+
+  n = probe(V(16, 0.4, 16), 0.5, [0, 1, 0]);
+  chk(`sphere straddling 4 cells: ${n} contact (merged)`,
+    n === 1 && nvec(contacts[0].normal, 0, 1, 0) && near(contacts[0].depth, 0.1));
+
+  n = probe(V(10, 5, 12), 0.5, null);
+  chk(`sphere clear of floor: ${n} contacts`, n === 0);
+
+  n = tri.boxContacts(V(10, 0.45, 12), V(0.5, 0.5, 0.5), null, contacts);
+  chk(`OBB vs floor soup: ${n} contact d=${f3(contacts[0] && contacts[0].depth)}`,
+    n === 1 && nvec(contacts[0].normal, 0, 1, 0) && near(contacts[0].depth, 0.05, 1e-3));
+}
+
+// --- F. edge and vertex regions -----------------------------------------
+//
+// PR is a body-sized probe rather than a pebble: a 1.2 m sphere is what the
+// vehicle actually sweeps for penetration recovery, and it is big enough
+// relative to the 8 m plates to be legible in the screenshot.
+const PR = 1.2;
+{
+  const R2 = Math.SQRT1_2, R3 = 1 / Math.sqrt(3);
+  let n = probe(V(8.7, 0.7, 56), PR, [R2, R2, 0]);
+  chk(`sphere on exposed edge n=(${f3(contacts[0] && contacts[0].normal.x)},${f3(contacts[0] && contacts[0].normal.y)}) EDGE`,
+    n === 1 && nvec(contacts[0].normal, R2, R2, 0) &&
+    near(contacts[0].depth, PR - 0.7 * Math.SQRT2, 1e-3) &&
+    contacts[0].feature === FEATURE.EDGE);
+
+  n = probe(V(8.6, 0.6, 60.6), PR, [R3, R3, R3]);
+  chk(`sphere on corner vertex n=(${f3(contacts[0] && contacts[0].normal.x)},${f3(contacts[0] && contacts[0].normal.y)},${f3(contacts[0] && contacts[0].normal.z)})`,
+    n === 1 && nvec(contacts[0].normal, R3, R3, R3) &&
+    near(contacts[0].depth, PR - 0.6 * Math.sqrt(3), 1e-3) &&
+    contacts[0].feature === FEATURE.VERTEX);
+}
+
+// --- G. 90° interior corner ---------------------------------------------
+{
+  const HH = 0.9;
+  const n = probe(V(4, HH, 64 + HH), PR, null, 2);
+  let up = -1, side = -1;
+  for (let i = 0; i < n; i++) {
+    if (nvec(contacts[i].normal, 0, 1, 0)) up = i;
+    if (nvec(contacts[i].normal, 0, 0, 1)) side = i;
+  }
+  const good = n === 2 && up >= 0 && side >= 0 &&
+    near(contacts[up].depth, PR - HH) && near(contacts[side].depth, PR - HH);
+  probeViz[probeViz.length - 1].ok = good;
+  chk(`90 deg corner: ${n} contacts +Y/+Z, d=${f3(up >= 0 && contacts[up].depth)}`, good);
+}
+
+// --- H. shallow V groove -------------------------------------------------
+{
+  const H = 1.15;
+  const n = probe(V(4, H, 32), PR, null, 2);
+  let dot = 9;
+  if (n === 2) dot = contacts[0].normal.dot(contacts[1].normal);
+  const expectDepth = PR - H * C10;
+  const good = n === 2 && near(dot, Math.cos(20 * Math.PI / 180), 2e-3) &&
+    near(contacts[0].depth, expectDepth, 1e-3) && near(contacts[1].depth, expectDepth, 1e-3);
+  probeViz[probeViz.length - 1].ok = good;
+  chk(`shallow 20 deg V: ${n} contacts, ${f3(Math.acos(Math.min(1, dot)) * 180 / Math.PI)} deg apart`, good);
+}
+
+// --- I. 30° ramp ---------------------------------------------------------
+{
+  const ny = C30, nz = 0.5;
+  const n = probe(V(4, 4 * T30 + ny * (PR - 0.05), 44 + nz * (PR - 0.05)), PR, [0, ny, nz]);
+  chk(`sphere on 30 deg ramp: n.y=${f3(contacts[0] && contacts[0].normal.y)} d=${f3(contacts[0] && contacts[0].depth)}`,
+    n === 1 && nvec(contacts[0].normal, 0, ny, nz, 1e-3) && near(contacts[0].depth, 0.05, 1e-3));
+
+  const g = ray(V(4, 10, 44), DOWN, 20, hit);
+  chk(`ray > 30 deg ramp: d=${f3(hit.distance)} n.z=${f3(hit.normal.z)}`,
+    g && near(hit.distance, 10 - 4 * T30, 1e-3) && nvec(hit.normal, 0, ny, nz, 1e-3));
+}
+
+// --- J. removeGroup, then re-add ----------------------------------------
+{
+  const vStart = tri.version;
+  let g = ray(V(4, 22, 4), DOWN, 60, hit);
+  chk(`bridge present: d=${f3(hit.distance)}`,
+    g && near(hit.distance, 10) && hit.surface === SURFACE.WOOD);
+
+  const before = tri.triangleCount;
+  tri.removeGroup(fxBridge.groupId);
+
+  g = ray(V(4, 22, 4), DOWN, 60, hit);
+  chk(`after removeGroup ray falls to floor: d=${f3(hit.distance)}`,
+    g && near(hit.distance, 22) && hit.surface === SURFACE.ASPHALT &&
+    hit.object === OBJ_FLOOR);
+
+  chk(`triangleCount ${before}>${tri.triangleCount}, hasGroup false`,
+    tri.triangleCount === before - 2 && tri.hasGroup(fxBridge.groupId) === false);
+
+  // A powerplay does not only delete — it also drops NEW geometry in.
+  const fxDeck = fixture('newDeck', SURFACE.METAL, COL.roofBlue, (t) => {
+    quad(t, [0, 7, 0], [0, 7, 8], [8, 7, 8], [8, 7, 0]);
+  });
+  tri.build();
+  g = ray(V(4, 22, 4), DOWN, 60, hit);
+  chk(`re-added group after compaction: d=${f3(hit.distance)}`,
+    g && near(hit.distance, 15) && hit.surface === SURFACE.METAL &&
+    tri.hasGroup(fxDeck.groupId));
+
+  // A powerplay consumer polls `version` to know its cached route is stale.
+  chk(`version ${vStart}>${tri.version}, generations ${tri.groupGeneration(fxBridge.groupId)}/${tri.groupGeneration(fxDeck.groupId)}/${tri.groupGeneration(9999)}`,
+    tri.version > vStart + 1 && tri.groupGeneration(fxBridge.groupId) === 1 &&
+    tri.groupGeneration(fxDeck.groupId) === 0 && tri.groupGeneration(9999) === -1);
+}
+
+// --- K. ColliderSet ------------------------------------------------------
+const colRayViz = [];
+function colRay(origin, dir, maxDist) {
+  const got = colliders.raycast(origin, dir, maxDist, hit2);
+  colRayViz.push({
+    o: origin.clone(), d: dir.clone().normalize(),
+    len: got ? hit2.distance : Math.min(maxDist, 24),
+    p: got ? hit2.point.clone() : null,
+  });
+  return got;
+}
+{
+  let g = colRay(off(-5, 0, 0), PX, 40);
+  chk(`OBB ray: d=${f3(hit2.distance)} n.x=${f3(hit2.normal.x)}`,
+    g && near(hit2.distance, 4) && nvec(hit2.normal, -1, 0, 0));
+
+  // Slab solution for a unit cube yawed 30°, ray on its centre line.
+  const tRot = (5 * C30 - 1) / C30;
+  g = colRay(off(-5, 0, 7), PX, 40);
+  chk(`yawed OBB ray: d=${f3(hit2.distance)} n=(${f3(hit2.normal.x)},0,${f3(hit2.normal.z)})`,
+    g && near(hit2.distance, tRot, 1e-3) && nvec(hit2.normal, -C30, 0, 0.5, 1e-3));
+
+  g = colRay(off(3, 0, 0), PX, 40);
+  const d1 = hit2.distance, n1 = nvec(hit2.normal, -1, 0, 0);
+  const g2 = colRay(off(8, 0, 0), PX, 40);
+  chk(`sphere ray d=${f3(d1)}, from inside d=${f3(hit2.distance)}`,
+    g && near(d1, 3) && n1 && g2 && near(hit2.distance, 2) && nvec(hit2.normal, -1, 0, 0));
+
+  g = colRay(off(11, 0, 0), PX, 40);
+  chk(`cylinder side hit: d=${f3(hit2.distance)}`,
+    g && near(hit2.distance, 2.5) && nvec(hit2.normal, -1, 0, 0));
+
+  g = colRay(off(15, 10, 0), DOWN, 40);
+  const capMiss = colliders.raycast(off(16.6, 10, 0), DOWN, 40, hit);
+  chk(`cylinder cap d=${f3(hit2.distance)}, off-axis ray misses`,
+    g && near(hit2.distance, 8) && nvec(hit2.normal, 0, 1, 0) && capMiss === false);
+
+  g = colRay(off(15, 10, 7), DOWN, 40);
+  const dSide = hit2.distance, nSide = nvec(hit2.normal, 0, 1, 0);
+  const g3 = colRay(off(22, 0, 7), NX, 40);
+  chk(`lying cylinder: side d=${f3(dSide)}, cap d=${f3(hit2.distance)}`,
+    g && near(dSide, 9) && nSide && g3 && near(hit2.distance, 4) &&
+    nvec(hit2.normal, 1, 0, 0));
+
+  let n = colliders.sphereContacts(off(0, 1.4, 0), 0.5, contacts);
+  chk(`sphere vs OBB: ${n} contact d=${f3(contacts[0] && contacts[0].depth)}`,
+    n === 1 && nvec(contacts[0].normal, 0, 1, 0) && near(contacts[0].depth, 0.1));
+
+  n = colliders.sphereContacts(off(0.2, 0.9, 0), 0.5, contacts);
+  chk(`sphere inside OBB escapes nearest face d=${f3(contacts[0] && contacts[0].depth)}`,
+    n === 1 && nvec(contacts[0].normal, 0, 1, 0) && near(contacts[0].depth, 0.6));
+
+  n = colliders.boxContacts(off(1.5, 0, -7), V(1, 1, 1), null, contacts);
+  chk(`OBB-OBB SAT: MTV=+X d=${f3(contacts[0] && contacts[0].depth)}`,
+    n === 1 && nvec(contacts[0].normal, 1, 0, 0) && near(contacts[0].depth, 0.5));
+
+  // A unit cube yawed 45° has support sqrt(2) along X: 1.41421 + 1 - 2.2.
+  const wantDepth = Math.SQRT2 + 1 - 2.2;
+  n = colliders.boxContacts(off(2.2, 0, -7), V(1, 1, 1), qY(45), contacts);
+  const okOverlap = n === 1 && nvec(contacts[0].normal, 1, 0, 0) &&
+    near(contacts[0].depth, wantDepth, 1e-3);
+  const nSep = colliders.boxContacts(off(3.1, 0, -7), V(1, 1, 1), qY(45), contacts);
+  chk(`yawed OBB-OBB d=${f3(wantDepth)}, separated>${nSep} contacts`,
+    okOverlap && nSep === 0);
+
+  const probeRay = () => colliders.raycast(off(8, 0, 13), NZ, 8, hit);
+  const seen = probeRay();
+  const seenDist = hit.distance;
+  colliders.setEnabled(C_TMP, false);
+  const gone = probeRay();
+  colliders.setEnabled(C_TMP, true);
+  const cBefore = colliders.count;
+  colliders.remove(C_TMP);
+  const removed = probeRay();
+  chk(`setEnabled(false) then remove(): count ${cBefore}>${colliders.count}`,
+    seen && near(seenDist, 5) && gone === false && removed === false &&
+    colliders.count === cBefore - 1);
+}
+
+// --- K1. internal-edge (ghost contact) filter -------------------------------
+//
+// The failure this guards against: a body sphere resting on a flat surface
+// happens to sit near the diagonal that splits a quad into two triangles. The
+// far triangle legitimately reports its own closest feature — that diagonal —
+// and hands back a normal pointing sideways and down, deeper than the true
+// face contact. Obeying it flicks the car off a wall it was sliding along.
+{
+  // A big flat floor as ONE quad (so the diagonal runs corner to corner) plus a
+  // genuine 40° roof ridge, both far from everything else.
+  const fxFlat = fixture('ghostFloor', SURFACE.ASPHALT, COL.asphaltWorn, (t) => {
+    quad(t, [60, 0, 0], [60, 0, 16], [76, 0, 16], [76, 0, 0]);
+  });
+  const RID = Math.tan(40 * Math.PI / 180);
+  const fxRidge = fixture('realRidge', SURFACE.STONE, COL.rock, (t) => {
+    quad(t, [60, 0, 24], [60, 4 * RID, 28], [76, 4 * RID, 28], [76, 0, 24]);
+    quad(t, [60, 4 * RID, 28], [60, 0, 32], [76, 0, 32], [76, 4 * RID, 28]);
+  });
+  tri.build();
+
+  // Dead centre of the quad IS the diagonal — the worst case, not a near miss.
+  let n = tri.sphereContacts(V(68, 0.9, 8), PR, contacts);
+  const okGhost = n === 1 && nvec(contacts[0].normal, 0, 1, 0) &&
+    near(contacts[0].depth, PR - 0.9, 1e-4) && contacts[0].feature === FEATURE.FACE;
+  chk(`ghost filter: sphere over a quad diagonal gives ${n} contact n=(${f3(contacts[0] && contacts[0].normal.x)},${f3(contacts[0] && contacts[0].normal.y)},${f3(contacts[0] && contacts[0].normal.z)})`,
+    okGhost);
+
+  // Sweep the diagonal: every station must give exactly one straight-up push.
+  let bad = 0;
+  for (let k = 0; k <= 40; k++) {
+    const s = 1 + k * 0.35;
+    const m = tri.sphereContacts(V(60 + s, 0.8, s), PR, contacts);
+    if (m !== 1) { bad++; continue; }
+    if (!nvec(contacts[0].normal, 0, 1, 0) || !near(contacts[0].depth, PR - 0.8, 1e-4)) bad++;
+  }
+  chk(`ghost filter: 41 probes walked along the diagonal, ${bad} bad`, bad === 0);
+
+  // ...and the filter must NOT eat a real feature. A 40° ridge is a ridge.
+  const rx = tri.sphereContacts(V(68, 4 * RID + 0.6, 28), PR, contacts);
+  const onRidge = rx === 1 && contacts[0].feature === FEATURE.EDGE &&
+    nvec(contacts[0].normal, 0, 1, 0) && near(contacts[0].depth, PR - 0.6, 1e-4);
+  chk(`real 40 deg ridge keeps its EDGE contact: ${rx} contact, feature ${rx ? contacts[0].feature : -1}`,
+    onRidge);
+
+  // A boundary edge is not internal at all, so the plate rim still pushes out
+  // along the rim rather than straight up.
+  const R2b = Math.SQRT1_2;
+  const rim = tri.sphereContacts(V(76.7, 0.7, 8), PR, contacts);
+  chk(`outer rim of the same quad is still an EDGE: ${rim} contact n.x=${f3(contacts[0] && contacts[0].normal.x)}`,
+    rim === 1 && nvec(contacts[0].normal, R2b, R2b, 0) &&
+    contacts[0].feature === FEATURE.EDGE);
+
+  tri.removeGroup(fxFlat.groupId);
+  tri.removeGroup(fxRidge.groupId);
+  tri.build();
+  chk(`ghost fixtures retired, ${tri.triangleCount} tris remain`,
+    tri.sphereContacts(V(68, 0.9, 8), PR, contacts) === 0 && tri.triangleCount === 51);
+}
+
+// --- K2. ColliderSet broadphase --------------------------------------------
+//
+// The shipping island carries ~1500 prop colliders and up to 220 debris chunks
+// each probing them every physics sub-step, so the grid is not a nicety. Its
+// only licence to exist is that it returns exactly what the linear scan would,
+// so the whole section is an equivalence proof against a reference set built
+// from identical primitives with `useGrid = false`.
+let bpGridMs = 0, bpLinMs = 0;
+{
+  const N_SIDE = 40;                 // 1600 primitives on a 5 m lattice
+  const SPACING = 5;
+  const bulk = new ColliderSet();
+  const ref = new ColliderSet();
+  ref.useGrid = false;
+
+  const brng = makeRng('collider-broadphase');
+  const c0 = new THREE.Vector3(), h0 = new THREE.Vector3();
+  const q0 = new THREE.Quaternion(), axis = new THREE.Vector3();
+  const ids = [];
+  for (let i = 0; i < N_SIDE; i++) {
+    for (let j = 0; j < N_SIDE; j++) {
+      // Reach of any primitive is <= 1.04 m and of any probe <= 1.39 m, both
+      // well under the 2.5 m half-spacing, so a probe can only ever reach one
+      // lattice site. Contact ORDER is then unambiguous and the two sets can be
+      // compared element by element instead of as unordered bags.
+      c0.set(i * SPACING - 100, brng.range(-1.2, 1.2), j * SPACING - 100);
+      const kind = (i * N_SIDE + j) % 3;
+      axis.set(brng.range(-1, 1), brng.range(-1, 1), brng.range(-1, 1)).normalize();
+      q0.setFromAxisAngle(axis, brng.range(0, Math.PI));
+      let a, b;
+      if (kind === 0) {
+        h0.set(0.6, 0.6, 0.6);
+        a = bulk.addBox(c0, h0, q0, SURFACE.WOOD, null);
+        b = ref.addBox(c0, h0, q0, SURFACE.WOOD, null);
+      } else if (kind === 1) {
+        a = bulk.addSphere(c0, 0.8, SURFACE.STONE, null);
+        b = ref.addSphere(c0, 0.8, SURFACE.STONE, null);
+      } else {
+        a = bulk.addCylinder(c0, 0.5, 1.6, q0, SURFACE.METAL, null);
+        b = ref.addCylinder(c0, 0.5, 1.6, q0, SURFACE.METAL, null);
+      }
+      ids.push([a, b]);
+    }
+  }
+  bulk.build();
+  ref.build();
+  chk(`broadphase: ${bulk.count} colliders, grid on / reference linear`,
+    bulk.count === N_SIDE * N_SIDE && ref.count === bulk.count &&
+    bulk.gridActive === true && ref.gridActive === false);
+
+  // --- ray equivalence, including rays that start far outside the lattice ---
+  const o = new THREE.Vector3(), d = new THREE.Vector3();
+  let rayMismatch = 0, rayHits = 0;
+  for (let i = 0; i < 3000; i++) {
+    // Half the rays are aimed at a lattice site so the corridor traversal is
+    // actually exercised on hits; the rest are fired blind from well outside
+    // the built bounds, which is the case that stresses the AABB clip.
+    o.set(brng.range(-130, 130), brng.range(-30, 30), brng.range(-130, 130));
+    if (i & 1) {
+      d.set(brng.range(-100, 96) - o.x, brng.range(-1, 1) - o.y,
+        brng.range(-100, 96) - o.z);
+    } else {
+      d.set(brng.range(-1, 1), brng.range(-1, 1), brng.range(-1, 1));
+    }
+    if (d.lengthSq() < 1e-6) continue;
+    const ga = bulk.raycast(o, d, 90, hit);
+    const da = hit.distance, nax = hit.normal.x, nay = hit.normal.y, naz = hit.normal.z;
+    const gb = ref.raycast(o, d, 90, hit2);
+    if (ga !== gb) { rayMismatch++; continue; }
+    if (!ga) continue;
+    rayHits++;
+    if (Math.abs(da - hit2.distance) > 1e-9 ||
+      Math.abs(nax - hit2.normal.x) > 1e-9 ||
+      Math.abs(nay - hit2.normal.y) > 1e-9 ||
+      Math.abs(naz - hit2.normal.z) > 1e-9) rayMismatch++;
+  }
+  chk(`broadphase rays: 3000 queries, ${rayHits} hits, ${rayMismatch} mismatches`,
+    rayMismatch === 0 && rayHits > 150);
+
+  // --- sphere + box contact equivalence ------------------------------------
+  let sphMismatch = 0, sphContacts = 0, boxMismatch = 0, boxContactCount = 0;
+  const p = new THREE.Vector3(), hq = new THREE.Vector3(0.8, 0.5, 0.8);
+  for (let i = 0; i < 3000; i++) {
+    p.set(brng.range(-102, 98), brng.range(-2.5, 2.5), brng.range(-102, 98));
+    const na = bulk.sphereContacts(p, 0.5, contacts);
+    const nb = ref.sphereContacts(p, 0.5, contacts2);
+    if (na !== nb) { sphMismatch++; }
+    else {
+      sphContacts += na;
+      for (let k = 0; k < na; k++) {
+        if (Math.abs(contacts[k].depth - contacts2[k].depth) > 1e-9 ||
+          Math.abs(contacts[k].normal.x - contacts2[k].normal.x) > 1e-9 ||
+          Math.abs(contacts[k].normal.y - contacts2[k].normal.y) > 1e-9 ||
+          Math.abs(contacts[k].normal.z - contacts2[k].normal.z) > 1e-9) sphMismatch++;
+      }
+    }
+    q0.setFromAxisAngle(UP, brng.range(0, Math.PI));
+    const ba = bulk.boxContacts(p, hq, q0, contacts);
+    const bb = ref.boxContacts(p, hq, q0, contacts2);
+    if (ba !== bb) { boxMismatch++; continue; }
+    boxContactCount += ba;
+    for (let k = 0; k < ba; k++) {
+      if (Math.abs(contacts[k].depth - contacts2[k].depth) > 1e-9 ||
+        Math.abs(contacts[k].normal.x - contacts2[k].normal.x) > 1e-9) boxMismatch++;
+    }
+  }
+  chk(`broadphase spheres: ${sphContacts} contacts, ${sphMismatch} mismatches`,
+    sphMismatch === 0 && sphContacts > 150);
+  chk(`broadphase OBB: ${boxContactCount} contacts, ${boxMismatch} mismatches`,
+    boxMismatch === 0 && boxContactCount > 150);
+
+  // --- setEnabled / remove / setTransform must survive a built grid ---------
+  const movedId = ids[820][0];
+  const oldSpot = V(20 * SPACING - 100, 0, 20 * SPACING - 100);
+  const newSpot = V(-140, 40, -140);          // far outside the built bounds
+  const hadOld = bulk.sphereContacts(oldSpot, 1.2, contacts) > 0;
+  bulk.setTransform(movedId, newSpot, null);
+  const nOld = bulk.sphereContacts(oldSpot, 1.2, contacts);
+  const nNew = bulk.sphereContacts(newSpot, 1.2, contacts);
+  const rayNew = bulk.raycast(V(newSpot.x, newSpot.y + 30, newSpot.z), DOWN, 60, hit);
+  chk(`moved collider: old site ${nOld}, new site ${nNew}, ray from above ${rayNew ? 'hit' : 'miss'}`,
+    hadOld && nOld === 0 && nNew === 1 && rayNew === true);
+
+  bulk.setEnabled(movedId, false);
+  const offHit = bulk.sphereContacts(newSpot, 1.2, contacts);
+  bulk.remove(movedId);
+  const goneHit = bulk.sphereContacts(newSpot, 1.2, contacts);
+  // Keep the reference set identical, or the timing comparison below would be
+  // measuring two different worlds.
+  ref.remove(ids[820][1]);
+  chk(`disabled then removed in a built grid: ${offHit}/${goneHit} contacts`,
+    offHit === 0 && goneHit === 0 && bulk.count === N_SIDE * N_SIDE - 1);
+
+  // A rebuild triggered mid-session must not change a single answer.
+  bulk.build();
+  const afterRebuild = bulk.sphereContacts(oldSpot, 1.2, contacts);
+  chk(`explicit rebuild keeps answers: ${afterRebuild} contacts at the vacated site`,
+    afterRebuild === 0 && bulk.gridActive === true);
+
+  // --- and the reason all of the above exists ------------------------------
+  const QN = 4000;
+  const px = new Float64Array(QN), py = new Float64Array(QN), pz = new Float64Array(QN);
+  for (let i = 0; i < QN; i++) {
+    px[i] = brng.range(-100, 96);
+    py[i] = brng.range(-2, 2);
+    pz[i] = brng.range(-100, 96);
+  }
+  const sweepSet = (set) => {
+    let n = 0;
+    for (let i = 0; i < QN; i++) {
+      p.set(px[i], py[i], pz[i]);
+      n += set.sphereContacts(p, 0.45, contacts);
+    }
+    return n;
+  };
+  sweepSet(bulk); sweepSet(ref);                  // warm the JIT for both
+  let t0 = performance.now();
+  const gridN = sweepSet(bulk);
+  bpGridMs = performance.now() - t0;
+  t0 = performance.now();
+  const linN = sweepSet(ref);
+  bpLinMs = performance.now() - t0;
+  chk(`${QN} sphere probes / 1600 colliders: ${bpGridMs.toFixed(1)} ms grid vs ${bpLinMs.toFixed(1)} ms linear`,
+    gridN === linN && bpGridMs < 25 && bpGridMs < bpLinMs * 0.4);
+
+  bulk.dispose();
+  ref.dispose();
+}
+
+// --- L. never push a body into the mesh ---------------------------------
+{
+  const faces = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  const c = V(36, 4, 12);
+  let bad = 0, total = 0;
+
+  const sweep = (offset, spread, requireSingle) => {
+    for (const fn of faces) {
+      const t1 = fn[1] !== 0 ? [1, 0, 0] : [0, 1, 0];
+      const t2 = [
+        fn[1] * t1[2] - fn[2] * t1[1],
+        fn[2] * t1[0] - fn[0] * t1[2],
+        fn[0] * t1[1] - fn[1] * t1[0],
+      ];
+      for (let a = 0; a < 5; a++) {
+        for (let b = 0; b < 5; b++) {
+          const u = -spread + a * spread * 0.5, v = -spread + b * spread * 0.5;
+          const p = V(
+            c.x + fn[0] * offset + t1[0] * u + t2[0] * v,
+            c.y + fn[1] * offset + t1[1] * u + t2[1] * v,
+            c.z + fn[2] * offset + t1[2] * u + t2[2] * v
+          );
+          const n = tri.sphereContacts(p, 0.5, contacts);
+          total++;
+          if (n < 1 || (requireSingle && n !== 1)) { bad++; continue; }
+          let good = false;
+          for (let i = 0; i < n; i++) {
+            const d = contacts[i].normal.x * fn[0] + contacts[i].normal.y * fn[1] +
+              contacts[i].normal.z * fn[2];
+            if (d > 0.99) good = true;
+            // Any contact pointing back INTO the box is an instant failure.
+            if (d < -0.01) good = false;
+          }
+          if (!good) bad++;
+        }
+      }
+    }
+  };
+  sweep(4.4, 1.6, true);     // 150 probes just outside every face
+  sweep(3.9, 1.0, false);    // 150 probes just inside every face
+  chk(`${total} probes on closed box: ${bad} bad normals`, bad === 0 && total === 300);
+}
+
+// --- M. determinism + performance ---------------------------------------
+let perfMs = 0, perfHits = 0;
+{
+  const a = tri.raycast(V(13.37, 9.5, 11.25), V(0.2, -1, 0.35), 40, hit);
+  const b = tri.raycast(V(13.37, 9.5, 11.25), V(0.2, -1, 0.35), 40, hit2);
+  const na = tri.sphereContacts(V(4, 0.4, 64.4), 0.5, contacts);
+  const nb = tri.sphereContacts(V(4, 0.4, 64.4), 0.5, contacts2);
+  let same = a === b && hit.distance === hit2.distance &&
+    hit.normal.x === hit2.normal.x && hit.normal.y === hit2.normal.y &&
+    hit.normal.z === hit2.normal.z && na === nb && na === 2;
+  for (let i = 0; i < na && same; i++) {
+    same = contacts[i].depth === contacts2[i].depth &&
+      contacts[i].normal.x === contacts2[i].normal.x &&
+      contacts[i].normal.y === contacts2[i].normal.y &&
+      contacts[i].normal.z === contacts2[i].normal.z;
+  }
+  chk('determinism: repeat ray+sphere bit-identical', same);
+
+  const rng = makeRng('trimesh-perf');
+  const N = 10000;
+  const origins = new Float64Array(N * 3);
+  const dirs = new Float64Array(N * 3);
+  for (let i = 0; i < N; i++) {
+    origins[i * 3] = rng.range(-4, 50);
+    origins[i * 3 + 1] = rng.range(6, 26);
+    origins[i * 3 + 2] = rng.range(-4, 52);
+    dirs[i * 3] = rng.range(-0.45, 0.45);
+    dirs[i * 3 + 1] = -1;
+    dirs[i * 3 + 2] = rng.range(-0.45, 0.45);
+  }
+  const o = new THREE.Vector3(), d = new THREE.Vector3();
+  const runPass = () => {
+    let h = 0;
+    for (let i = 0; i < N; i++) {
+      o.set(origins[i * 3], origins[i * 3 + 1], origins[i * 3 + 2]);
+      d.set(dirs[i * 3], dirs[i * 3 + 1], dirs[i * 3 + 2]);
+      if (tri.raycast(o, d, 60, hit)) h++;
+    }
+    return h;
+  };
+  runPass();                                   // warm the JIT
+  const t0 = performance.now();
+  perfHits = runPass();
+  perfMs = performance.now() - t0;
+  const again = runPass();
+  chk(`10k rays in ${perfMs.toFixed(1)} ms (${perfHits} hits, stable)`,
+    perfMs < 50 && again === perfHits);
+}
+
+// --- N. closestPoint -----------------------------------------------------
+{
+  const g = tri.closestPoint(V(10, 0.3, 12), 1.0, hit);
+  chk(`closestPoint d=${f3(hit.distance)}, out of range false`,
+    g && near(hit.distance, 0.3) && nvec(hit.point, 10, 0, 12, 1e-4) &&
+    nvec(hit.normal, 0, 1, 0) &&
+    tri.closestPoint(V(10, 5, 12), 1.0, hit) === false);
+}
+
+// --- O. addGeometry: the entry point every world system actually calls ----
+//
+// Sections A–N bake through addTriangles because that keeps every fixture
+// coordinate explicit and hand-checkable. But roads, terrain, ramps and the
+// town all hand over a BufferGeometry plus a world matrix, so that path needs
+// its own proof: indexed and non-indexed must agree, and a transform carrying
+// rotation AND non-uniform scale must come out on the right plane with the
+// right normal. These use scratch grids so the visualised soup stays fixed.
+{
+  const plane = new THREE.PlaneGeometry(4, 4);                     // indexed, +Z
+  const flatM = new THREE.Matrix4().makeRotationX(-Math.PI / 2);   // +Z → +Y
+
+  const gA = new TriGrid(8);
+  const gidA = gA.addGeometry(plane, flatM, SURFACE.DIRT, OBJ_TRI);
+  gA.build();
+  const okA = gA.triangleCount === 2 && gA.hasGroup(gidA) &&
+    gA.raycast(V(0.5, 3, 0.5), DOWN, 10, hit) && near(hit.distance, 3) &&
+    nvec(hit.normal, 0, 1, 0) && hit.surface === SURFACE.DIRT &&
+    hit.object === OBJ_TRI;
+  const dA = hit.distance;
+
+  const nonIndexed = plane.toNonIndexed();
+  const gB = new TriGrid(8);
+  gB.addGeometry(nonIndexed, flatM, SURFACE.DIRT, OBJ_TRI);
+  gB.build();
+  const okB = gB.triangleCount === 2 &&
+    gB.raycast(V(0.5, 3, 0.5), DOWN, 10, hit2) && hit2.distance === dA &&
+    hit2.normal.y === 1 && gB.raycast(V(3.5, 3, 0.5), DOWN, 10, hit2) === false;
+  chk(`addGeometry indexed vs non-indexed agree: 2/2 tris d=${f3(dA)}, off-plane miss`,
+    okA && okB);
+
+  // Rotation + non-uniform scale + translation, composed the way three.js does.
+  // Local (x, y, 0) → world (10 + 2x, 5, -6 - y): an 8 x 4 m pad at y = 5.
+  const gC = new TriGrid(4);
+  const qC = new THREE.Quaternion().setFromAxisAngle(V(1, 0, 0), -Math.PI / 2);
+  const mC = new THREE.Matrix4().compose(V(10, 5, -6), qC, V(2, 1, 3));
+  gC.addGeometry(plane, mC, SURFACE.SAND, null);
+  gC.build();
+  const okC = gC.raycast(V(10, 9, -6), DOWN, 20, hit) && near(hit.distance, 4) &&
+    nvec(hit.normal, 0, 1, 0) && hit.surface === SURFACE.SAND &&
+    gC.raycast(V(13.9, 9, -6), DOWN, 20, hit2) && near(hit2.distance, 4) &&
+    gC.raycast(V(14.2, 9, -6), DOWN, 20, hit2) === false &&
+    gC.raycast(V(10, 9, -8.2), DOWN, 20, hit2) === false;
+
+  const gD = new TriGrid(8);
+  const gidD = gD.addGeometry(new THREE.BufferGeometry(), null, SURFACE.GRASS, null);
+  const okD = typeof gidD === 'number' && gD.triangleCount === 0 &&
+    gD.raycast(V(0, 10, 0), DOWN, 100, hit2) === false;
+  chk('addGeometry TRS matrix: 8x4 pad at y=5, edges exact; empty geometry safe',
+    okC && okD);
+
+  plane.dispose(); nonIndexed.dispose();
+  gA.dispose(); gB.dispose(); gC.dispose(); gD.dispose();
+}
+
+// --- P. degenerate input, empty grids, and the oversized-triangle path ----
+{
+  const g = new TriGrid(8);
+  const emptySafe =
+    g.raycast(V(0, 10, 0), DOWN, 100, hit) === false &&
+    g.sphereContacts(V(0, 0, 0), 1, contacts) === 0 &&
+    g.boxContacts(V(0, 0, 0), V(1, 1, 1), null, contacts) === 0 &&
+    g.closestPoint(V(0, 0, 0), 1, hit) === false;
+
+  // Three slivers a mesher genuinely emits (a collapsed quad, a colinear strip
+  // edge, a sub-micron seam) plus one real triangle. A sliver's normal is
+  // numerical noise, so keeping one would inject a random contact direction.
+  const soup = new Float32Array([
+    0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 1, 0, 0, 2, 0, 0,
+    0, 0, 0, 1e-7, 0, 0, 0, 0, 1e-7,
+    0, 0, 0, 4, 0, 0, 0, 0, 4,
+  ]);
+  g.addTriangles(soup, SURFACE.GRASS, null);
+  g.build();
+  const okSliver = g.triangleCount === 1 &&
+    g.raycast(V(1, 5, 1), DOWN, 20, hit) && near(hit.distance, 5);
+  g.clear();
+  const okClear = g.triangleCount === 0 &&
+    g.raycast(V(1, 5, 1), DOWN, 20, hit) === false;
+  g.addTriangles(soup, SURFACE.GRASS, null);
+  g.build();
+  const okRefill = g.triangleCount === 1 && g.raycast(V(1, 5, 1), DOWN, 20, hit);
+  chk('empty grid safe on all 4 queries, 3 slivers dropped, clear() + refill works',
+    emptySafe && okSliver && okClear && okRefill);
+  g.dispose();
+}
+
+{
+  // A 600 m ground triangle spans ~11 500 cells — far past MAX_CELLS_PER_TRI —
+  // so it must be diverted to the always-tested overflow list instead of being
+  // smeared over the buckets. Terrain skirts and the sea plane land here.
+  const g = new TriGrid(8);
+  g.addTriangles(new Float32Array([
+    -300, 0, -300, -300, 0, 300, 300, 0, -300,
+  ]), SURFACE.SAND, null);
+  g.build();
+  const inside = g.raycast(V(-200, 40, -100), DOWN, 100, hit) &&
+    near(hit.distance, 40) && hit.surface === SURFACE.SAND;
+  const sph = g.sphereContacts(V(-150, 0.5, -150), 1, contacts) === 1 &&
+    near(contacts[0].depth, 0.5) && nvec(contacts[0].normal, 0, 1, 0);
+  const outside = g.raycast(V(200, 40, 200), DOWN, 100, hit2) === false;
+  chk(`600 m overflow triangle: ray d=${f3(hit.distance)}, sphere depth 0.5, off-tri miss`,
+    inside && sph && outside);
+  g.dispose();
+}
+
+{
+  // A wheel probe hands over a scaled direction and often no maxDist at all.
+  const g = tri.raycast(V(10, 5, 12), V(0, -5, 0), 20, hit);
+  const gInf = tri.raycast(V(10, 5, 12), DOWN, Infinity, hit2);
+  chk(`unnormalised dir d=${f3(hit.distance)} still in metres, maxDist=Infinity d=${f3(hit2.distance)}`,
+    g && near(hit.distance, 5) && gInf && near(hit2.distance, 5));
+}
+
+// --- Q. analytic cylinder + OBB narrow phase ------------------------------
+{
+  const cs = new ColliderSet();
+  cs.addCylinder(V(0, 0, 0), 1.5, 4, null, SURFACE.METAL, null);
+  cs.build();
+  const K = 0.4 * Math.SQRT1_2;
+  const want = (n, nx, ny, nz, depth, feature) =>
+    n === 1 && nvec(contacts[0].normal, nx, ny, nz) &&
+    near(contacts[0].depth, depth, 1e-4) &&
+    (feature === undefined || contacts[0].feature === feature);
+
+  let bad = 0;
+  if (!want(cs.sphereContacts(V(2.2, 0, 0), 1, contacts), 1, 0, 0, 0.3, FEATURE.FACE)) bad++;
+  if (!want(cs.sphereContacts(V(0, 2.8, 0), 1, contacts), 0, 1, 0, 0.2, FEATURE.FACE)) bad++;
+  if (!want(cs.sphereContacts(V(1.5 + K, 2 + K, 0), 1, contacts),
+    Math.SQRT1_2, Math.SQRT1_2, 0, 0.6, FEATURE.EDGE)) bad++;
+  if (cs.sphereContacts(V(4, 0, 0), 1, contacts) !== 0) bad++;
+  // Centre inside: escape through the nearer of side wall and cap.
+  if (!want(cs.sphereContacts(V(1.2, 0, 0), 0.5, contacts), 1, 0, 0, 0.8)) bad++;
+  chk(`cylinder sphere contacts side/cap/rim(EDGE)/clear/interior: ${bad} bad`, bad === 0);
+
+  const nb = cs.boxContacts(V(2.4, 0, 0), V(1, 1, 1), null, contacts);
+  chk(`OBB vs cylinder tight-OBB SAT: MTV=+X d=${f3(contacts[0] && contacts[0].depth)}`,
+    nb === 1 && nvec(contacts[0].normal, 1, 0, 0) && near(contacts[0].depth, 0.1));
+  cs.dispose();
+}
+
+{
+  // Three clamped axes ⇒ the sphere is over a box CORNER, and the push must be
+  // the corner-to-centre diagonal, not any one face normal.
+  const s = 0.3 / Math.sqrt(3), R3 = 1 / Math.sqrt(3);
+  const n = colliders.sphereContacts(off(1 + s, 1 + s, 1 + s), 0.5, contacts);
+  chk(`sphere on OBB corner: VERTEX n=(${f3(contacts[0] && contacts[0].normal.x)},${f3(contacts[0] && contacts[0].normal.y)},${f3(contacts[0] && contacts[0].normal.z)}) d=${f3(contacts[0] && contacts[0].depth)}`,
+    n === 1 && nvec(contacts[0].normal, R3, R3, R3) &&
+    near(contacts[0].depth, 0.2) && contacts[0].feature === FEATURE.VERTEX);
+}
+
+// --- R. the merge cone, from the other side -------------------------------
+//
+// Section H proves a 20° fold survives as two contacts. This proves the cone
+// actually closes: a 6° fold is one physical surface seen through two
+// triangles, and returning both would double-push a resting body into a jitter.
+{
+  const s6 = Math.tan(3 * Math.PI / 180);
+  const t6 = [];
+  quad(t6, [0, 4 * s6, -4], [0, 0, 0], [8, 0, 0], [8, 4 * s6, -4]);
+  quad(t6, [0, 0, 0], [0, 4 * s6, 4], [8, 4 * s6, 4], [8, 0, 0]);
+  const g = new TriGrid(8);
+  g.addTriangles(new Float32Array(t6), SURFACE.STONE, null);
+  g.build();
+  const H6 = 1.0, PR6 = 1.2;
+  const n = g.sphereContacts(V(4, H6, 0), PR6, contacts);
+  const wantD = PR6 - H6 * Math.cos(3 * Math.PI / 180);
+  chk(`6 deg fold merges to ${n} contact d=${f3(contacts[0] && contacts[0].depth)} (20 deg stayed at 2)`,
+    n === 1 && near(contacts[0].depth, wantD, 2e-3) && contacts[0].normal.y > 0.998);
+  g.dispose();
+}
+
+// --- S. swept-sphere CCD against the 50 mm wall --------------------------
+//
+// Section D steps a bare ray. This steps the sweep the vehicle actually runs:
+// cast from the leading point of a 0.4 m body sphere over one 200 m/s frame and
+// clamp to the surface. The sphere must come to rest touching the wall, never
+// beyond it, and a re-probe from 1 cm short must still see the wall.
+{
+  const R = 0.4, step = 200 / 60;
+  let x = 38, stops = 0, crossed = false;
+  for (let i = 0; i < 6; i++) {
+    if (tri.raycast(V(x + R, 4, 4), PX, step, hit)) {
+      x = hit.point.x - R;
+      stops++;
+      break;
+    }
+    x += step;
+    if (x + R > WALL_BACK + 1e-6) crossed = true;
+  }
+  const reprobe = tri.raycast(V(WALL_BACK - 0.01, 4, 4), PX, 0.5, hit2);
+  chk(`swept sphere 200 m/s: rests at x=${f3(x)}, wall never crossed, 1 cm re-probe sees it`,
+    !crossed && stops === 1 && near(x, WALL_BACK - R, 1e-3) && reprobe &&
+    near(hit2.distance, 0.01, 1e-4));
+}
+
+window.__TEST_RESULT__ = { pass: passCount, fail: failCount, failures };
+
+// ===========================================================================
+// DOM report (for a human at the keyboard)
+// ===========================================================================
+
+function domReport() {
+  const box = document.createElement('div');
+  box.style.cssText =
+    'position:fixed;left:0;top:0;width:min(50vw,820px);height:100vh;overflow:auto;z-index:100;' +
+    `background:${HEX.paper}f2;color:${HEX.inkMid};padding:16px 20px;` +
+    'font:600 16px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;' +
+    `border-right:3px solid ${HEX.paperShade}`;
+  const head = document.createElement('div');
+  head.style.cssText = `font-size:24px;color:${HEX.inkDark};margin-bottom:8px`;
+  head.textContent = `TRIMESH — ${passCount} PASS / ${failCount} FAIL`;
+  box.appendChild(head);
+  for (const r of results) {
+    const line = document.createElement('div');
+    const tag = document.createElement('span');
+    tag.style.color = r.pass ? HEX.leafMid : HEX.popRed;
+    tag.textContent = r.pass ? 'PASS ' : 'FAIL ';
+    line.appendChild(tag);
+    line.appendChild(document.createTextNode(
+      String(r.n).padStart(2, '0') + ' ' + r.label));
+    box.appendChild(line);
+  }
+  document.body.appendChild(box);
+}
+
+// ===========================================================================
+// Results panel, painted onto a camera-locked paper sheet
+// ===========================================================================
+
+const PANEL_W = 0.56;
+const PANEL_DIST = 1.0;
+const panelCanvas = document.createElement('canvas');
+panelCanvas.width = 896;
+panelCanvas.height = 900;
+const pg = panelCanvas.getContext('2d');
+const panelTex = new THREE.CanvasTexture(panelCanvas);
+panelTex.colorSpace = THREE.SRGBColorSpace;
+panelTex.anisotropy = 4;
+
+const PAGES = 2;
+const perPage = Math.ceil(results.length / PAGES);
+
+function drawPanel(page) {
+  const W = panelCanvas.width, H = panelCanvas.height;
+  pg.clearRect(0, 0, W, H);
+
+  // Warm paper, never pure white, with a soft watercolour bleed on the edge
+  // where it meets the render so the join does not read as a hard UI rectangle.
+  pg.fillStyle = HEX.paper;
+  pg.globalAlpha = 0.96;
+  pg.fillRect(0, 0, W, H);
+  pg.globalAlpha = 1;
+  const bleed = pg.createLinearGradient(W - 130, 0, W, 0);
+  bleed.addColorStop(0, 'rgba(239,224,196,0)');
+  bleed.addColorStop(0.65, 'rgba(239,224,196,0.75)');
+  bleed.addColorStop(1, 'rgba(196,175,150,0.95)');
+  pg.fillStyle = bleed;
+  pg.fillRect(W - 130, 0, 130, H);
+
+  const M = 26;
+  pg.textBaseline = 'alphabetic';
+  pg.fillStyle = HEX.inkDark;
+  pg.font = '700 34px ui-monospace, SFMono-Regular, Menlo, monospace';
+  pg.fillText('TRIMESH COLLISION CORE', M, 44);
+
+  pg.font = '700 32px ui-monospace, SFMono-Regular, Menlo, monospace';
+  pg.fillStyle = failCount ? HEX.popRed : HEX.grassDeep;
+  pg.fillText(`${passCount} PASS   ${failCount} FAIL`, M, 84);
+  pg.fillStyle = HEX.inkMid;
+  pg.font = '600 21px ui-monospace, SFMono-Regular, Menlo, monospace';
+  pg.fillText(`${tri.triangleCount} tris  ${CELL} m cells   ${page + 1}/${PAGES}`, M + 330, 84);
+
+  pg.fillStyle = HEX.paperShade;
+  pg.fillRect(M, 98, W - M * 2 - 40, 3);
+
+  const top = 120;
+  const avail = H - top - 12;
+  const lh = Math.min(38, avail / perPage);
+  const fs = Math.max(13, Math.round(lh * 0.66));
+  const start = page * perPage;
+  const end = Math.min(results.length, start + perPage);
+
+  for (let i = start; i < end; i++) {
+    const r = results[i];
+    const y = top + (i - start) * lh;
+    if ((i & 1) === 0) {
+      pg.fillStyle = 'rgba(239,224,196,0.45)';
+      pg.fillRect(M - 9, y - lh * 0.74, W - M * 2 - 28, lh * 0.95);
+    }
+    pg.font = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    pg.fillStyle = r.pass ? HEX.grassDeep : HEX.popRed;
+    pg.fillText(r.pass ? 'PASS' : 'FAIL', M, y);
+    pg.fillStyle = HEX.inkMid;
+    pg.font = `600 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    pg.fillText(String(r.n).padStart(2, '0'), M + fs * 2.8, y);
+    pg.fillStyle = HEX.inkDark;
+    pg.font = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    let label = String(r.label);
+    const maxChars = Math.floor((W - M * 2 - 40 - fs * 4.4) / (fs * 0.605));
+    if (label.length > maxChars) label = label.slice(0, maxChars - 1) + '…';
+    pg.fillText(label, M + fs * 4.4, y);
+  }
+  panelTex.needsUpdate = true;
+}
+
+/**
+ * The render is pushed into the strip to the right of the panel with an
+ * asymmetric frustum rather than a camera yaw: a frustum shift is exactly
+ * linear in NDC, so both the framing solver and the panel placement below can
+ * be solved in closed form instead of being eyeballed.
+ *
+ * With this offset applied, ndc_x = x_at_unit_depth / halfW + 2 * NDC_SHIFT.
+ */
+const NDC_SHIFT = PANEL_W / 2;
+
+/**
+ * The frame aspect the shots are composed for. Captured once from the sized
+ * camera, because `setViewOffset` below destroys `camera.aspect`.
+ */
+let VIEW_ASPECT = 16 / 9;
+
+/**
+ * PerspectiveCamera.setViewOffset assigns `this.aspect = fullWidth/fullHeight`
+ * as a side effect. Passing the tidy-looking (1, 1, …) therefore silently
+ * forces a square aspect on a 16:9 canvas — every sphere renders as a squashed
+ * ellipse and the vertical framing collapses to a bit over half of what the
+ * geometry asks for. Feed it the real proportions instead; the offset is
+ * expressed as a fraction of fullWidth so the shift itself is unchanged.
+ */
+function applyViewOffset(camera) {
+  const fh = 1000, fw = VIEW_ASPECT * fh;
+  camera.setViewOffset(fw, fh, -NDC_SHIFT * fw, 0, fw, fh);
+}
+
+let panelMesh = null;
+function layoutPanel(camera) {
+  if (!panelMesh) return;
+  const halfH = Math.tan((camera.fov * Math.PI / 180) / 2) * PANEL_DIST;
+  const halfW = halfH * camera.aspect;
+  // Panel spans ndc_x from -1 to (2*PANEL_W - 1); invert the mapping above.
+  const l = (-1 - 2 * NDC_SHIFT) * halfW;
+  const r = (2 * PANEL_W - 1 - 2 * NDC_SHIFT) * halfW;
+  panelMesh.scale.set(r - l, 2 * halfH, 1);
+  panelMesh.position.set((l + r) * 0.5, 0, -PANEL_DIST);
+}
+
+// ===========================================================================
+// Scene
+// ===========================================================================
+
+const disposables = [];
+function track(x) { disposables.push(x); return x; }
+
+/**
+ * A hand-painted ground wash: overlapping soft strokes of warm sand over a
+ * cream base, so the diagram never sits on dead flat colour.
+ */
+function groundTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 512;
+  const g = c.getContext('2d');
+  g.fillStyle = HEX.wallCream;
+  g.fillRect(0, 0, 512, 512);
+  const rng = makeRng('trimesh-ground');
+  const warm = [HEX.sand, HEX.wallOchre, HEX.grassDry, HEX.paperShade];
+  const cool = [HEX.skyBounce, HEX.wallMint, HEX.cloudShadow];
+  for (let i = 0; i < 900; i++) {
+    const useCool = rng.chance(0.24);
+    g.globalAlpha = useCool ? 0.055 : 0.10;
+    g.fillStyle = rng.pick(useCool ? cool : warm);
+    const x = rng.range(0, 512), y = rng.range(0, 512);
+    const w = rng.range(24, 130), h = rng.range(6, 22);
+    g.save();
+    g.translate(x, y);
+    g.rotate(rng.range(-0.7, 0.7));
+    g.beginPath();
+    g.ellipse(0, 0, w * 0.5, h * 0.5, 0, 0, Math.PI * 2);
+    g.fill();
+    g.restore();
+  }
+  // A few darker drybrush flecks so the eye finds grain at close range.
+  g.globalAlpha = 0.09;
+  g.fillStyle = HEX.groundBounce;
+  for (let i = 0; i < 500; i++) {
+    const x = rng.range(0, 512), y = rng.range(0, 512);
+    g.fillRect(x, y, rng.range(2, 9), rng.range(1, 3));
+  }
+  g.globalAlpha = 1;
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  // ~26 m per tile: coarse enough that the wide shot shows no obvious repeat,
+  // fine enough that the close-up still reads individual brush strokes rather
+  // than a flat wash under the contact garden.
+  tex.repeat.set(27, 27);
+  tex.anisotropy = 8;
+  return track(tex);
+}
+
+/** Fixtures that make up the close-up "contact garden". */
+const GARDEN = new Set(['shallowV', 'ramp30', 'edgePlate', 'corner90']);
+
+/** The decorative plinths drop to just under the painted ground plate. */
+const PLINTH_Y = -0.52;
+
+/**
+ * A purely decorative solid under a fixture: every roughly-horizontal triangle
+ * gets a skirt down to `baseY` plus a floor cap, exactly like a terrain chunk's
+ * skirt. Collision still uses only the authored sheet — this is here because a
+ * zero-thickness sheet has no silhouette and no cast shadow, and a diagram made
+ * of infinitely thin coloured rectangles reads as clip art rather than as a
+ * place. Steep triangles are skipped: extruding a vertical wall straight down
+ * produces a spurious fin rather than a base.
+ *
+ * @returns {Float32Array|null} loose triangle positions, or null when nothing
+ *          in the fixture is horizontal enough to stand on a plinth.
+ */
+function buildPlinth(positions, baseY) {
+  const out = [];
+  const side = (ax, ay, az, bx, by, bz) => {
+    out.push(ax, ay, az, bx, baseY, bz, bx, by, bz);
+    out.push(ax, ay, az, ax, baseY, az, bx, baseY, bz);
+  };
+  for (let i = 0; i < positions.length; i += 9) {
+    const ax = positions[i], ay = positions[i + 1], az = positions[i + 2];
+    const bx = positions[i + 3], by = positions[i + 4], bz = positions[i + 5];
+    const cx = positions[i + 6], cy = positions[i + 7], cz = positions[i + 8];
+    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+    const nx = e1y * e2z - e1z * e2y;
+    const ny = e1z * e2x - e1x * e2z;
+    const nz = e1x * e2y - e1y * e2x;
+    const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+    if (len < 1e-9 || Math.abs(ny / len) < 0.3) continue;
+    side(ax, ay, az, bx, by, bz);
+    side(bx, by, bz, cx, cy, cz);
+    side(cx, cy, cz, ax, ay, az);
+    out.push(ax, baseY, az, bx, baseY, bz, cx, baseY, cz);
+  }
+  return out.length ? new Float32Array(out) : null;
+}
+
+function buildFixtureMeshes(scene) {
+  const inkMat = track(new THREE.LineBasicMaterial({
+    color: COL.inkMid, transparent: true, opacity: 0.55,
+  }));
+  // Cool stone for every plinth so the warm, saturated top surfaces — the parts
+  // the collision queries actually touch — stay the thing your eye lands on.
+  const plinthMat = track(new THREE.MeshStandardMaterial({
+    color: COL.rock, roughness: 0.96, metalness: 0,
+    side: THREE.DoubleSide, flatShading: true,
+    emissive: COL.shadowTint, emissiveIntensity: 0.34,
+  }));
+  const byName = new Map();
+  for (const f of fixtures) {
+    if (!tri.hasGroup(f.groupId)) continue;
+    const geo = track(new THREE.BufferGeometry());
+    geo.setAttribute('position', new THREE.BufferAttribute(f.positions.slice(), 3));
+    geo.computeVertexNormals();
+    // The soup is double-sided by design (the car drives inside the loop pipe),
+    // so a back face will sometimes be the one facing the camera and it must
+    // not crush to black. A whisper of cool emissive stands in for the bounce
+    // light a real scene would give it — commandment one, no pure black.
+    const mat = track(new THREE.MeshStandardMaterial({
+      color: f.color, roughness: 0.93, metalness: 0.0,
+      side: THREE.DoubleSide, flatShading: true,
+      emissive: COL.shadowTint, emissiveIntensity: 0.30,
+    }));
+    const g = new THREE.Group();
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    g.add(mesh);
+    // Every silhouette gets a drawn edge — no raw polygon boundary anywhere.
+    g.add(new THREE.LineSegments(track(new THREE.EdgesGeometry(geo, 18)), inkMat));
+
+    // Elevated decks keep a shallow lip of their own; everything else grows a
+    // plinth down to the ground so it reads as a plate on a base, not a decal.
+    let minY = Infinity;
+    for (let i = 1; i < f.positions.length; i += 3) {
+      if (f.positions[i] < minY) minY = f.positions[i];
+    }
+    const elevated = minY > 2;
+    const solid = buildPlinth(f.positions, elevated ? minY - 0.45 : PLINTH_Y);
+    if (solid) {
+      const pg = track(new THREE.BufferGeometry());
+      pg.setAttribute('position', new THREE.BufferAttribute(solid, 3));
+      pg.computeVertexNormals();
+      const pm = new THREE.Mesh(pg, plinthMat);
+      pm.castShadow = true;
+      pm.receiveShadow = true;
+      g.add(pm);
+      g.add(new THREE.LineSegments(track(new THREE.EdgesGeometry(pg, 24)), inkMat));
+    }
+
+    scene.add(g);
+    byName.set(f.name, g);
+  }
+  return byName;
+}
+
+function buildGridLines(scene, bounds) {
+  const cells = tri.debugOccupiedCells(4000);
+  const pts = [];
+  for (const c of cells) {
+    // Cells below the ground plate are real (the pad puts every y=0 triangle in
+    // the cell beneath as well) but they are hidden, so they must not drag the
+    // framing down and shrink everything the viewer can actually see.
+    const y0 = Math.max(c.iy * CELL, FLOOR_Y);
+    const y1 = Math.max((c.iy + 1) * CELL, FLOOR_Y);
+    bounds.push(new THREE.Vector3(c.ix * CELL, y0, c.iz * CELL));
+    bounds.push(new THREE.Vector3((c.ix + 1) * CELL, y1, (c.iz + 1) * CELL));
+  }
+  const E = [
+    [0, 0, 0, 1, 0, 0], [1, 0, 0, 1, 0, 1], [1, 0, 1, 0, 0, 1], [0, 0, 1, 0, 0, 0],
+    [0, 1, 0, 1, 1, 0], [1, 1, 0, 1, 1, 1], [1, 1, 1, 0, 1, 1], [0, 1, 1, 0, 1, 0],
+    [0, 0, 0, 0, 1, 0], [1, 0, 0, 1, 1, 0], [1, 0, 1, 1, 1, 1], [0, 0, 1, 0, 1, 1],
+  ];
+  for (const c of cells) {
+    const x = c.ix * CELL, y = c.iy * CELL, z = c.iz * CELL;
+    for (const e of E) {
+      pts.push(x + e[0] * CELL, y + e[1] * CELL, z + e[2] * CELL);
+      pts.push(x + e[3] * CELL, y + e[4] * CELL, z + e[5] * CELL);
+    }
+  }
+  const geo = track(new THREE.BufferGeometry());
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  const mat = track(new THREE.LineBasicMaterial({
+    color: COL.popViolet, transparent: true, opacity: 0.17, fog: true,
+  }));
+  const seg = new THREE.LineSegments(geo, mat);
+  scene.add(seg);
+  return seg;
+}
+
+/**
+ * Clip a drawn ray to the half-space y >= FLOOR_Y so that probe rays fired
+ * from under the ground (the double-sided cases) do not draw a scratch across
+ * the painted plate. Returns false when the whole segment is below.
+ */
+const FLOOR_Y = -0.35;
+function clipRay(o, d, len, outA, outB) {
+  let t0 = 0, t1 = len;
+  if (Math.abs(d.y) < 1e-9) {
+    if (o.y < FLOOR_Y) return false;
+  } else {
+    const t = (FLOOR_Y - o.y) / d.y;
+    if (d.y > 0) t0 = Math.max(t0, t); else t1 = Math.min(t1, t);
+  }
+  if (t1 <= t0) return false;
+  outA.copy(o).addScaledVector(d, t0);
+  outB.copy(o).addScaledVector(d, t1);
+  return true;
+}
+
+function buildRayLines(scene, bounds) {
+  const pts = [];
+  const hitPts = [];
+  const a = new THREE.Vector3(), b = new THREE.Vector3();
+  for (const r of rayViz.concat(colRayViz)) {
+    if (clipRay(r.o, r.d, r.len, a, b)) {
+      pts.push(a.x, a.y, a.z, b.x, b.y, b.z);
+      bounds.push(a.clone(), b.clone());
+    }
+    if (r.p) hitPts.push(r.p);
+  }
+  const geo = track(new THREE.BufferGeometry());
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  const mat = track(new THREE.LineBasicMaterial({
+    color: COL.popMagenta, transparent: true, opacity: 0.75,
+  }));
+  const group = new THREE.Group();
+  group.add(new THREE.LineSegments(geo, mat));
+
+  const dotGeo = track(new THREE.SphereGeometry(0.34, 12, 9));
+  const dotMat = track(new THREE.MeshStandardMaterial({
+    color: COL.popYellow, roughness: 0.45,
+    emissive: COL.sparkMid, emissiveIntensity: 0.45,
+  }));
+  const dots = new THREE.InstancedMesh(dotGeo, dotMat, Math.max(1, hitPts.length));
+  const m = new THREE.Matrix4();
+  for (let i = 0; i < hitPts.length; i++) {
+    m.makeTranslation(hitPts[i].x, hitPts[i].y, hitPts[i].z);
+    dots.setMatrixAt(i, m);
+  }
+  dots.count = hitPts.length;
+  dots.instanceMatrix.needsUpdate = true;
+  group.add(dots);
+  scene.add(group);
+  return group;
+}
+
+function buildProbeMeshes(scene) {
+  const group = new THREE.Group();
+  const gardenGroup = new THREE.Group();
+  const otherGroup = new THREE.Group();
+  group.add(gardenGroup);
+  group.add(otherGroup);
+  const okMat = track(new THREE.MeshStandardMaterial({
+    color: COL.popLime, roughness: 0.42, transparent: true, opacity: 0.92,
+    emissive: COL.leafMid, emissiveIntensity: 0.18,
+  }));
+  const badMat = track(new THREE.MeshStandardMaterial({
+    color: COL.popRed, roughness: 0.42, transparent: true, opacity: 0.92,
+    emissive: COL.popRed, emissiveIntensity: 0.3,
+  }));
+  const sphereGeo = track(new THREE.SphereGeometry(1, 28, 18));
+  // Real geometry, not GL lines: `linewidth` is ignored on every desktop
+  // driver, so a one-pixel hairline is exactly what a reviewer cannot see.
+  const shaftGeo = track(new THREE.CylinderGeometry(0.075, 0.075, 1, 10, 1, true));
+  const arrowGeo = track(new THREE.ConeGeometry(0.24, 0.72, 12));
+  const arrowMat = track(new THREE.MeshStandardMaterial({
+    color: COL.popCyan, roughness: 0.38,
+    emissive: COL.boostMid, emissiveIntensity: 0.45, flatShading: true,
+  }));
+  const up = new THREE.Vector3(0, 1, 0);
+  const ARROW_LEN = 3.4;
+  for (const p of probeViz) {
+    const host = p.garden ? gardenGroup : otherGroup;
+    const mesh = new THREE.Mesh(sphereGeo, p.ok ? okMat : badMat);
+    mesh.position.copy(p.c);
+    mesh.scale.setScalar(p.r);
+    mesh.castShadow = true;
+    host.add(mesh);
+    for (const h of p.hits) {
+      const shaftLen = ARROW_LEN - 0.72;
+      const shaft = new THREE.Mesh(shaftGeo, arrowMat);
+      shaft.position.set(h.p.x + h.n.x * shaftLen * 0.5,
+        h.p.y + h.n.y * shaftLen * 0.5, h.p.z + h.n.z * shaftLen * 0.5);
+      shaft.quaternion.setFromUnitVectors(up, h.n);
+      shaft.scale.set(1, shaftLen, 1);
+      shaft.castShadow = true;
+      host.add(shaft);
+      const tip = new THREE.Mesh(arrowGeo, arrowMat);
+      tip.position.set(h.p.x + h.n.x * (shaftLen + 0.36),
+        h.p.y + h.n.y * (shaftLen + 0.36), h.p.z + h.n.z * (shaftLen + 0.36));
+      tip.quaternion.setFromUnitVectors(up, h.n);
+      tip.castShadow = true;
+      host.add(tip);
+    }
+  }
+  scene.add(group);
+  return { all: group, garden: gardenGroup, other: otherGroup };
+}
+
+function buildColliderMeshes(scene) {
+  const group = new THREE.Group();
+  const mats = {
+    box: track(new THREE.MeshStandardMaterial({ color: COL.roofBlue, roughness: 0.82, flatShading: true })),
+    sphere: track(new THREE.MeshStandardMaterial({ color: COL.waterShallow, roughness: 0.6 })),
+    cylinder: track(new THREE.MeshStandardMaterial({ color: COL.popViolet, roughness: 0.75 })),
+  };
+  const inkMat = track(new THREE.LineBasicMaterial({
+    color: COL.inkMid, transparent: true, opacity: 0.6,
+  }));
+  for (const c of colliders.debugList()) {
+    let geo;
+    if (c.kind === 'box') {
+      geo = track(new THREE.BoxGeometry(c.halfExtents.x * 2, c.halfExtents.y * 2, c.halfExtents.z * 2));
+    } else if (c.kind === 'sphere') {
+      geo = track(new THREE.SphereGeometry(c.radius, 26, 18));
+    } else {
+      geo = track(new THREE.CylinderGeometry(c.radius, c.radius, c.height, 24, 1));
+    }
+    const mesh = new THREE.Mesh(geo, mats[c.kind]);
+    mesh.position.copy(c.center);
+    // Rebuild the orientation from the body axes the collider itself reports —
+    // if those were wrong, the drawing would visibly disagree with the maths.
+    const a = c.axes;
+    mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(
+      new THREE.Vector3(a[0], a[1], a[2]),
+      new THREE.Vector3(a[3], a[4], a[5]),
+      new THREE.Vector3(a[6], a[7], a[8])
+    ));
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    group.add(mesh);
+    const line = new THREE.LineSegments(track(new THREE.EdgesGeometry(geo, 24)), inkMat);
+    line.position.copy(mesh.position);
+    line.quaternion.copy(mesh.quaternion);
+    group.add(line);
+  }
+  scene.add(group);
+  return group;
+}
+
+/**
+ * Place the camera down `dir` so every supplied point lands inside the
+ * left-of-panel strip.
+ *
+ * This drives the REAL camera and calls `Vector3.project`, rather than solving
+ * the frustum by hand: the asymmetric view offset that pushes the render clear
+ * of the results panel makes the closed form fiddly enough that a framing bug
+ * and a collision bug would look identical in the screenshot. Projecting is
+ * a few hundred matrix multiplies once, at load, and it cannot disagree with
+ * what the renderer will actually do.
+ *
+ * @param {number} ndcLo  left edge of the target window in NDC (-1..1)
+ * @param {number} ndcHi  right edge
+ * @param {number} yPad   vertical margin, in NDC
+ */
+function fitShot(shot, camera, points, dir, ndcLo, ndcHi, yPad) {
+  if (!points.length) return;
+  const box = new THREE.Box3();
+  for (const p of points) box.expandByPoint(p);
+  const center = box.getCenter(new THREE.Vector3());
+  const d = dir.clone().normalize();
+
+  const savedPos = camera.position.clone();
+  const savedQuat = camera.quaternion.clone();
+  const savedFov = camera.fov;
+
+  camera.fov = shot.fov;
+  applyViewOffset(camera);
+  const v = new THREE.Vector3();
+  const right = new THREE.Vector3(), upv = new THREE.Vector3();
+  const target = center.clone();
+  const wantX = (ndcLo + ndcHi) * 0.5;
+  let D = box.getSize(new THREE.Vector3()).length() * 0.5 + 2;
+
+  const pose = () => {
+    camera.position.copy(target).addScaledVector(d, D);
+    camera.lookAt(target);
+    camera.updateMatrixWorld(true);
+  };
+
+  // Aiming at the bounding-box centre is not the same as centring the picture:
+  // a subject that recedes in depth projects with its near end far larger than
+  // its far end, so one edge hits the window while the opposite corner is still
+  // empty. Grow to fit, re-centre on the *projected* extents, repeat.
+  for (let round = 0; round < 5; round++) {
+    for (let it = 0; it < 400; it++) {
+      pose();
+      let fits = true;
+      for (const p of points) {
+        v.copy(p).project(camera);
+        if (v.z >= 1 || v.x < ndcLo || v.x > ndcHi ||
+          v.y < -1 + yPad || v.y > 1 - yPad) { fits = false; break; }
+      }
+      if (fits) break;
+      D *= 1.02;
+    }
+    if (round === 4) break;
+
+    pose();
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (const p of points) {
+      v.copy(p).project(camera);
+      if (v.x < x0) x0 = v.x;
+      if (v.x > x1) x1 = v.x;
+      if (v.y < y0) y0 = v.y;
+      if (v.y > y1) y1 = v.y;
+    }
+    const dx = wantX - (x0 + x1) * 0.5;
+    const dy = -(y0 + y1) * 0.5;
+    if (Math.abs(dx) < 2e-3 && Math.abs(dy) < 2e-3) break;
+
+    // NDC spans -1..1 across the frustum, so one NDC unit is one half-extent
+    // of world space at the subject's depth. Sliding the camera and its target
+    // together keeps the viewing angle exactly as authored.
+    const halfH = Math.tan(camera.fov * Math.PI / 360) * D;
+    const halfW = halfH * camera.aspect;
+    camera.matrixWorld.extractBasis(right, upv, v);
+    target.addScaledVector(right, -dx * halfW).addScaledVector(upv, -dy * halfH);
+    // Re-tighten from a little inside, so a shift that frees space can shrink D.
+    D *= 0.9;
+  }
+
+  pose();
+  shot.pos = [camera.position.x, camera.position.y, camera.position.z];
+  shot.target = [target.x, target.y, target.z];
+
+  camera.position.copy(savedPos);
+  camera.quaternion.copy(savedQuat);
+  camera.fov = savedFov;
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld(true);
+}
+
+/**
+ * Wide diagram view: 30° azimuth, 52° elevation. High, because the range is
+ * nearly square in plan and the on-screen height of a flat plan view is its
+ * depth times sin(elevation) — at 30° two thirds of the tall render strip is
+ * empty sand, and the near fixtures hide the far ones as well.
+ */
+const VIEW_DIR = new THREE.Vector3(0.3078, 0.7880, 0.5332);
+/**
+ * Close view: 22° azimuth, 34° elevation — chosen so the garden column's
+ * on-screen bounding box comes out at roughly 1.27 tall-to-wide, which is the
+ * aspect of the render strip left over beside the results panel.
+ */
+const VIEW_DIR_CLOSE = new THREE.Vector3(0.3106, 0.5590, 0.7687);
+
+// Long lenses. A 40 m deep subject at a wide angle projects with its near end
+// magnified and its far end collapsed, so the on-screen bounding box comes out
+// wide and short no matter what the elevation is — which is exactly the wrong
+// shape for a tall render strip. Pulling back onto a near-telephoto flattens
+// the range back toward the plan geometry and roughly doubles how much of the
+// frame the subject occupies.
+const SHOTS = {
+  grid: {
+    pos: [92, 62, 88], target: [24, 5, 24], fov: 22,
+    setup(ctx) {
+      drawPanel(0);
+      ctx.gridLines.visible = true;
+      ctx.rays.visible = true;
+      ctx.probes.all.visible = false;
+      ctx.colliderGroup.visible = true;
+      for (const [name, g] of ctx.fixtureGroups) g.visible = true;
+      applyViewOffset(ctx.camera);
+      layoutPanel(ctx.camera);
+    },
+  },
+  contacts: {
+    pos: [47, 29, 79], target: [10, 2, 38], fov: 20,
+    setup(ctx) {
+      drawPanel(1);
+      ctx.gridLines.visible = false;
+      ctx.rays.visible = false;
+      ctx.probes.all.visible = true;
+      ctx.probes.garden.visible = true;
+      // The plaza and thin-wall probes live 30 m away; showing them here would
+      // only put unexplained green dots on the horizon.
+      ctx.probes.other.visible = false;
+      ctx.colliderGroup.visible = false;
+      for (const [name, g] of ctx.fixtureGroups) g.visible = GARDEN.has(name);
+      applyViewOffset(ctx.camera);
+      layoutPanel(ctx.camera);
+    },
+  },
+};
+
+previewPage({
+  title: 'trimesh',
+  prefix: 'coll_',
+  background: HEX.skyHaze,
+  cameraPos: [96, 65, 91],
+  cameraTarget: [25, 4, 24],
+  fov: 42,
+  far: 2400,
+  shots: SHOTS,
+  async init(ctx) {
+    domReport();
+
+    // Warm aerial perspective — distance goes cream, never grey.
+    ctx.scene.fog = new THREE.Fog(
+      new THREE.Color(HEX.skyHaze).convertSRGBToLinear(), 360, 1500);
+
+    const plate = new THREE.Mesh(
+      track(new THREE.PlaneGeometry(700, 700)),
+      track(new THREE.MeshStandardMaterial({ map: groundTexture(), roughness: 1.0 }))
+    );
+    plate.rotation.x = -Math.PI / 2;
+    plate.position.set(24, -0.5, 24);
+    plate.receiveShadow = true;
+    ctx.scene.add(plate);
+
+    ctx.fixtureGroups = buildFixtureMeshes(ctx.scene);
+    const rayBounds = [];
+    ctx.gridLines = buildGridLines(ctx.scene, rayBounds);
+    ctx.rays = buildRayLines(ctx.scene, rayBounds);
+    ctx.probes = buildProbeMeshes(ctx.scene);
+    ctx.colliderGroup = buildColliderMeshes(ctx.scene);
+
+    // --- work out both framings from the geometry that is actually shown ---
+    const wide = rayBounds.slice();
+    const garden = [];
+    for (const f of fixtures) {
+      if (!tri.hasGroup(f.groupId)) continue;
+      const p = f.positions;
+      for (let i = 0; i < p.length; i += 3) {
+        const v = new THREE.Vector3(p[i], p[i + 1], p[i + 2]);
+        wide.push(v);
+        if (GARDEN.has(f.name)) garden.push(v);
+      }
+    }
+    for (const c of colliders.debugList()) {
+      const r = Math.max(c.radius, c.halfExtents.length(), c.height * 0.5);
+      wide.push(
+        new THREE.Vector3(c.center.x - r, c.center.y - r, c.center.z - r),
+        new THREE.Vector3(c.center.x + r, c.center.y + r, c.center.z + r));
+    }
+    for (const p of probeViz) {
+      garden.push(
+        new THREE.Vector3(p.c.x - p.r, p.c.y - p.r, p.c.z - p.r),
+        new THREE.Vector3(p.c.x + p.r, p.c.y + p.r, p.c.z + p.r));
+      for (const h of p.hits) {
+        garden.push(new THREE.Vector3(
+          h.p.x + h.n.x * 3.6, h.p.y + h.n.y * 3.6, h.p.z + h.n.z * 3.6));
+      }
+    }
+    // Probes outside the garden plots (thin wall, plaza floor, closed box) are
+    // drawn but must not drag the close-up framing halfway across the map.
+    const gx = garden.filter((v) => v.x > -6 && v.x < 16 && v.z > 24 && v.z < 78);
+    // The render strip runs from ndc 0.12 (the panel's right edge) to 1.0.
+    // Inset a little so nothing kisses either boundary.
+    fitShot(SHOTS.grid, ctx.camera, wide, VIEW_DIR, 0.17, 0.965, 0.035);
+    fitShot(SHOTS.contacts, ctx.camera, gx, VIEW_DIR_CLOSE, 0.17, 0.965, 0.05);
+
+    // The results panel rides the camera, so the camera must be in the graph.
+    panelMesh = new THREE.Mesh(
+      track(new THREE.PlaneGeometry(1, 1)),
+      track(new THREE.MeshBasicMaterial({
+        map: panelTex, transparent: true, depthTest: false, depthWrite: false,
+        toneMapped: false, fog: false,
+      }))
+    );
+    panelMesh.renderOrder = 999;
+    panelMesh.frustumCulled = false;
+    ctx.camera.add(panelMesh);
+    ctx.scene.add(ctx.camera);
+
+    if (ctx.sun) {
+      // Key from high up-right-behind: the camera sees +X faces warm-lit and
+      // +Z faces in cool indigo shadow — the warm/cool hue split the art
+      // direction asks for — and cast shadows fall back toward the viewer.
+      // High and well to the +X side: the tall boundary wall then throws only
+      // a narrow band of shadow across the plaza instead of blanketing it.
+      ctx.sun.position.set(24 + 80, 150, 34 + 80);
+      ctx.sun.target.position.set(22, 0, 34);
+      ctx.scene.add(ctx.sun.target);
+      ctx.sun.intensity = 3.3;
+      ctx.sun.shadow.camera.left = -80;
+      ctx.sun.shadow.camera.right = 80;
+      ctx.sun.shadow.camera.top = 80;
+      ctx.sun.shadow.camera.bottom = -80;
+      ctx.sun.shadow.camera.far = 360;
+      ctx.sun.shadow.camera.updateProjectionMatrix();
+    }
+    if (ctx.hemi) {
+      // Lift the shadows into cool indigo rather than letting them crush black.
+      ctx.hemi.intensity = 1.7;
+      ctx.hemi.color = new THREE.Color(HEX.skyBounce).convertSRGBToLinear();
+      ctx.hemi.groundColor = new THREE.Color(HEX.shadowTint).convertSRGBToLinear();
+    }
+
+    drawPanel(0);
+    layoutPanel(ctx.camera);
+  },
+  update(dt, ctx) {
+    layoutPanel(ctx.camera);
+  },
+});
+
+window.__TRIMESH_DEBUG__ = { tri, colliders, results, perfMs, perfHits };
+</script>
+</body>
+</html>

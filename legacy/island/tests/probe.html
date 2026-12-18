@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>probe</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+// Smoke test for the whole verification pipeline: three.js loads from the
+// vendored copy, WebGL2 renders in headless Chrome, and the capture harness
+// gets a real PNG onto disk.
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { COL, HEX } from '../src/art/palette.js';
+import { fbm2, makeRng } from '../src/core/rng.js';
+
+previewPage({
+  title: 'probe',
+  prefix: 'probe_',
+  cameraPos: [9, 6, 12],
+  cameraTarget: [0, 1.4, 0],
+  grid: true,
+  shots: {
+    hero: { pos: [9, 6, 12], target: [0, 1.4, 0], fov: 45, warmup: 8 },
+  },
+  async init(ctx) {
+    const info = ctx.renderer.getContext();
+    const isWebGL2 = typeof WebGL2RenderingContext !== 'undefined' &&
+      info instanceof WebGL2RenderingContext;
+    const dbg = info.getExtension('WEBGL_debug_renderer_info');
+    window.__PROBE__ = {
+      webgl2: isWebGL2,
+      renderer: dbg ? info.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : 'unknown',
+      maxTex: info.getParameter(info.MAX_TEXTURE_SIZE),
+      floatBlend: !!info.getExtension('EXT_float_blend'),
+      aniso: !!info.getExtension('EXT_texture_filter_anisotropic'),
+    };
+    console.log('probe', JSON.stringify(window.__PROBE__));
+    if (!isWebGL2) console.error('probe: WebGL2 unavailable');
+
+    // A shaded object, a canvas texture and a shader — the three things every
+    // module depends on.
+    const rng = makeRng('probe');
+    const cvs = document.createElement('canvas');
+    cvs.width = cvs.height = 128;
+    const g2 = cvs.getContext('2d');
+    g2.fillStyle = HEX.wallCream;
+    g2.fillRect(0, 0, 128, 128);
+    for (let i = 0; i < 400; i++) {
+      const x = rng.range(0, 128), y = rng.range(0, 128);
+      g2.fillStyle = fbm2(x * 0.05, y * 0.05) > 0.5 ? HEX.roofTerracotta : HEX.leafMid;
+      g2.fillRect(x, y, 3, 3);
+    }
+    const tex = new THREE.CanvasTexture(cvs);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+
+    const ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(40, 40),
+      new THREE.MeshStandardMaterial({ map: tex, roughness: 0.9 })
+    );
+    tex.repeat.set(8, 8);
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    ctx.scene.add(ground);
+
+    const shaderMat = new THREE.ShaderMaterial({
+      uniforms: { uTime: { value: 0 }, uA: { value: COL.popMagenta }, uB: { value: COL.popCyan } },
+      vertexShader: `varying vec3 vN; void main(){ vN = normalMatrix * normal;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+      fragmentShader: `uniform float uTime; uniform vec3 uA; uniform vec3 uB; varying vec3 vN;
+        void main(){ float f = smoothstep(-0.2, 0.8, normalize(vN).y + sin(uTime)*0.1);
+        gl_FragColor = vec4(mix(uA, uB, f), 1.0); }`,
+    });
+    const torus = new THREE.Mesh(new THREE.TorusKnotGeometry(1.6, 0.5, 160, 24), shaderMat);
+    torus.position.set(0, 2.6, 0);
+    torus.castShadow = true;
+    ctx.scene.add(torus);
+    ctx.shaderMat = shaderMat;
+    ctx.torus = torus;
+  },
+  update(dt, ctx) {
+    ctx.shaderMat.uniforms.uTime.value = ctx.elapsed;
+    ctx.torus.rotation.y = ctx.elapsed * 0.6;
+  },
+});
+</script>
+</body>
+</html>

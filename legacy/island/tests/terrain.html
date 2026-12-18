@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>terrain — painterly island</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Test bench for src/world/terrain.js.
+ *
+ * Everything except the TerrainSystem is throwaway scaffolding: a painted sky
+ * dome so the haze has something to blend into, and a flat sea so the coast
+ * shots are not looking at a hole. The sky and water systems own the real
+ * versions of both.
+ *
+ * Shots:
+ *   valley      — the farm terraces under a low sun
+ *   cliffs      — the south coast sea cliffs, seen from the water
+ *   beach       — grass giving way to sand at the bay, close and low
+ *   overview    — high oblique of the whole island, to judge band composition
+ *   transitions — grazing angle across a grass / rock / sand junction
+ */
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { postReport } from '../src/dev/capture.js';
+import { COL, HEX, TIME_OF_DAY, SURFACE } from '../src/art/palette.js';
+import { Heightfield, ISLAND } from '../src/world/heightfield.js';
+import { TerrainSystem } from '../src/world/terrain.js';
+import { updateToonUniforms, TOON_GLOBALS, createWaterToonMaterial } from '../src/art/toon.js';
+
+const PRESET = TIME_OF_DAY.goldenAfternoon;
+
+/** Mutable copy so individual shots can drop the sun toward the horizon. */
+const live = {
+  name: PRESET.name,
+  sunDirection: PRESET.sunDirection.clone(),
+  sunColor: PRESET.sunColor.clone(),
+  sunIntensity: PRESET.sunIntensity,
+  hazeColor: PRESET.hazeColor.clone(),
+  hazeDensity: PRESET.hazeDensity,
+  ambientSky: PRESET.ambientSky.clone(),
+  ambientGround: PRESET.ambientGround.clone(),
+  ambientIntensity: PRESET.ambientIntensity,
+  shadowTint: PRESET.shadowTint.clone(),
+};
+
+function setSun(preset, dir) {
+  live.sunDirection.copy(dir).normalize();
+  live.sunColor.copy(preset.sunColor);
+  live.sunIntensity = preset.sunIntensity;
+  live.hazeColor.copy(preset.hazeColor);
+  live.hazeDensity = preset.hazeDensity;
+  live.ambientSky.copy(preset.ambientSky);
+  live.ambientGround.copy(preset.ambientGround);
+  live.ambientIntensity = preset.ambientIntensity;
+  live.shadowTint.copy(preset.shadowTint);
+  if (skyMat) {
+    skyMat.uniforms.uTop.value.copy(preset.skyTop);
+    skyMat.uniforms.uMid.value.copy(preset.skyMid);
+    skyMat.uniforms.uHorizon.value.copy(preset.skyHorizon);
+    skyMat.uniforms.uHaze.value.copy(preset.hazeColor);
+  }
+}
+
+let skyMat = null;
+let terrain = null;
+let hf = null;
+
+// ---------------------------------------------------------------------------
+// Scaffolding
+// ---------------------------------------------------------------------------
+
+function makeSky() {
+  const geo = new THREE.SphereGeometry(6000, 48, 28);
+  skyMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+    uniforms: {
+      uTop: { value: PRESET.skyTop.clone() },
+      uMid: { value: PRESET.skyMid.clone() },
+      uHorizon: { value: PRESET.skyHorizon.clone() },
+      uHaze: { value: PRESET.hazeColor.clone() },
+      uSunDir: TOON_GLOBALS.sunDir,
+      uSunColor: TOON_GLOBALS.sunColor,
+    },
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize( ( modelMatrix * vec4( position, 1.0 ) ).xyz );
+        gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+      }`,
+    fragmentShader: `
+      varying vec3 vDir;
+      uniform vec3 uTop, uMid, uHorizon, uHaze, uSunColor, uSunDir;
+      void main() {
+        float h = clamp( vDir.y, -1.0, 1.0 );
+        vec3 c = mix( uHorizon, uMid, smoothstep( -0.02, 0.30, h ) );
+        c = mix( c, uTop, smoothstep( 0.22, 0.92, h ) );
+        float sun = pow( clamp( dot( normalize( vDir ), normalize( uSunDir ) ), 0.0, 1.0 ), 5.0 );
+        c = mix( c, uHaze * 1.30, ( 1.0 - smoothstep( -0.12, 0.26, h ) ) * 0.88 );
+        c += uSunColor * sun * 0.75;
+        gl_FragColor = vec4( c, 1.0 );
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+  });
+  const m = new THREE.Mesh(geo, skyMat);
+  m.frustumCulled = false;
+  m.renderOrder = -100;
+  return m;
+}
+
+function makeSea() {
+  // Wider than the camera's far plane. At 9 km the overview shot could see the
+  // plane's own edge, and a straight seam across the horizon is not something
+  // the terrain should be judged against.
+  const geo = new THREE.PlaneGeometry(26000, 26000, 120, 120);
+  geo.rotateX(-Math.PI / 2);
+  const mat = createWaterToonMaterial({
+    color: COL.waterDeep,
+    waterShallow: COL.waterMid,
+    waterMid: COL.waterDeep,
+    waterDeep: COL.waterDeep.clone().multiplyScalar(0.55),
+    waterScale: 0.012,
+    waterSpeed: 0.35,
+    waterChop: 0.06,
+    rimStrength: 0.1,
+    specular: 0.5,
+    hazeAmount: 0.5,
+    receiveHaze: true,
+  });
+  const m = new THREE.Mesh(geo, mat);
+  m.position.y = -0.12;
+  m.renderOrder = -1;
+  return m;
+}
+
+/** Aim the shadow-casting light down the sun vector, boxed around a point. */
+function poseSun(ctx, focus, extent) {
+  const s = ctx.sun;
+  if (!s) return;
+  s.position.copy(live.sunDirection).multiplyScalar(extent * 2.2).add(focus);
+  s.target.position.copy(focus);
+  s.target.updateMatrixWorld();
+  s.color.copy(live.sunColor);
+  s.intensity = live.sunIntensity;
+  const cam = s.shadow.camera;
+  cam.left = -extent; cam.right = extent;
+  cam.top = extent; cam.bottom = -extent;
+  cam.near = 1; cam.far = extent * 5.5;
+  cam.updateProjectionMatrix();
+  s.shadow.bias = -0.0006;
+  // Terrain is a huge, gently sloped receiver — it needs a generous normal
+  // bias or every hillside acnes at grazing sun angles.
+  s.shadow.normalBias = 0.65;
+  s.shadow.mapSize.set(2048, 2048);
+  s.updateMatrixWorld();
+}
+
+const _focus = new THREE.Vector3();
+const _eye = new THREE.Vector3();
+
+/**
+ * A framing. `camAbove` / `tgtAbove` snap that point to the real ground plus an
+ * offset, which is the only reliable way to place a low camera on a procedural
+ * island — hand-guessed heights put the eye inside a hill.
+ */
+function shot(pos, target, fov, opts = {}) {
+  return {
+    pos, target, fov,
+    setup(ctx) {
+      setSun(opts.preset || PRESET, opts.sunDir
+        ? new THREE.Vector3(...opts.sunDir)
+        : (opts.preset || PRESET).sunDirection);
+
+      _eye.set(...pos);
+      if (opts.camAbove !== undefined) {
+        _eye.y = Math.max(hf.height(_eye.x, _eye.z), 0) + opts.camAbove;
+      }
+      _focus.set(...target);
+      if (opts.tgtAbove !== undefined) {
+        _focus.y = Math.max(hf.height(_focus.x, _focus.z), 0) + opts.tgtAbove;
+      }
+      ctx.camera.position.copy(_eye);
+      ctx.camera.lookAt(_focus);
+      ctx.controls.target.copy(_focus);
+
+      // Box the shadow map on the ground the camera is actually looking at,
+      // not on the far target, or the foreground falls outside the cascade.
+      _focus.lerp(_eye, 0.35);
+      poseSun(ctx, _focus, opts.extent || 240);
+      ctx.camera.updateMatrixWorld(true);
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Height probe — `?probe=1` posts a coarse survey so camera framings can be
+// chosen against the real island instead of guessed.
+// ---------------------------------------------------------------------------
+
+const SURF_NAME = { 0: 'asphalt', 1: 'dirt', 2: 'grass', 3: 'sand', 4: 'wood', 5: 'metal', 6: 'water', 7: 'stone', 8: 'rumble' };
+
+function probe() {
+  const rows = [];
+  const R = 25;
+  for (let k = 0; k < R; k++) {
+    const z = -900 + (k / (R - 1)) * 1800;
+    const cells = [];
+    for (let i = 0; i < R; i++) {
+      const x = -900 + (i / (R - 1)) * 1800;
+      cells.push(Math.round(hf.height(x, z)));
+    }
+    rows.push(`z=${Math.round(z)}: ${cells.join(',')}`);
+  }
+  // Steepest ground, and places where three surface types meet — the two
+  // things the 'cliffs' and 'transitions' framings need to be aimed at.
+  const steepest = [];
+  const junctions = [];
+  const coastal = [];
+  for (let z = -880; z <= 880; z += 10) {
+    for (let x = -880; x <= 880; x += 10) {
+      const y = hf.height(x, z);
+      if (y < 1 || y > 200) continue;
+      const sl = hf.slope(x, z);
+      if (sl > 0.72) steepest.push({ x, z, y: +y.toFixed(1), sl: +sl.toFixed(2) });
+      // Coastal bluffs: steep, low, and with open water within 70 m.
+      if (y > 6 && y < 90 && sl > 0.48) {
+        let sea = false;
+        for (let a = 0; a < 8 && !sea; a++) {
+          const ang = (a / 8) * Math.PI * 2;
+          if (hf.height(x + Math.cos(ang) * 70, z + Math.sin(ang) * 70) < -1) sea = true;
+        }
+        if (sea) coastal.push({ x, z, y: +y.toFixed(1), sl: +sl.toFixed(2) });
+      }
+      const seen = new Set();
+      for (let a = 0; a < 8; a++) {
+        const ang = (a / 8) * Math.PI * 2;
+        seen.add(hf.surfaceAt(x + Math.cos(ang) * 26, z + Math.sin(ang) * 26));
+      }
+      if (seen.has(SURFACE.GRASS) && seen.has(SURFACE.SAND) && seen.has(SURFACE.STONE)) {
+        junctions.push({ x, z, y: +y.toFixed(1) });
+      }
+    }
+  }
+  steepest.sort((a, b) => b.sl * b.y - a.sl * a.y);
+  const pts = [];
+  const named = {
+    valleyLow: [70, -180], valleyMid: [-40, 60], valleyHigh: [-230, 380],
+    bayShoreA: [60, -390], bayShoreB: [-40, -420], bayShoreC: [160, -400],
+    southCliff: [-352, 618], southCliff2: [-200, 700], southCoast: [100, 740],
+    quarry: [648, -66], quarryRim: [560, 90], ridge: [566, -100],
+    peak: [400, 380], peakN: [400, 200], town: [-560, -60],
+    westCliff: [-760, 0], eastCoast: [790, 0],
+  };
+  for (const [name, p] of Object.entries(named)) {
+    pts.push(`${name} (${p[0]},${p[1]}) y=${hf.height(p[0], p[1]).toFixed(1)} ` +
+      `slope=${hf.slope(p[0], p[1]).toFixed(2)} surf=${SURF_NAME[hf.surfaceAt(p[0], p[1])]}`);
+  }
+  postReport({
+    name: 'terrprobe',
+    minHeight: hf.minHeight, maxHeight: hf.maxHeight,
+    grid: rows, points: pts,
+    coastal: coastal.sort((a,b)=>b.y*b.sl-a.y*a.sl).slice(0,30).map((p)=>`${p.x},${p.z} y=${p.y} sl=${p.sl}`),
+    steepest: steepest.slice(0, 40).map((p) => `${p.x},${p.z} y=${p.y} sl=${p.sl}`),
+    junctionCount: junctions.length,
+    junctions: junctions.filter((_, i) => i % Math.max(1, (junctions.length / 40) | 0) === 0)
+      .slice(0, 40).map((p) => `${p.x},${p.z} y=${p.y}`),
+  });
+}
+
+// ---------------------------------------------------------------------------
+
+previewPage({
+  title: 'terrain',
+  prefix: 'terr_',
+  background: HEX.skyMid,
+  cameraPos: [-120, 74, 240],
+  cameraTarget: [90, 18, -160],
+  fov: 52,
+  near: 0.5,
+  far: 9000,
+
+  shots: {
+    // Down the farm valley from the western hill, low raking sun across the
+    // paddy terraces, the east ridge and the volcano closing the distance.
+    valley: shot([-320, 0, 252], [110, 12, -250], 46,
+      { camAbove: 26, sunDir: [-0.64, 0.21, -0.74], extent: 380 }),
+
+    // The south-east sea cliffs: ~45 m of near-vertical rock, seen from just
+    // off the water with the coast receding away to the north-west.
+    cliffs: shot([770, 9, 545], [520, 42, 655], 44,
+      { sunDir: [0.30, 0.34, 0.90], extent: 240 }),
+
+    // The bay shore: grass running down into wet sand.
+    beach: shot([196, 0, -306], [70, 0.4, -424], 42,
+      { camAbove: 7.5, extent: 150 }),
+
+    // High oblique from the north-west: bay, valley, ridge, peak.
+    overview: shot([-560, 500, -1010], [300, 30, 230], 42,
+      { extent: 900 }),
+
+    // Grazing angle across the full sequence grass -> rock -> sand -> water.
+    // Aimed at a surveyed junction on the bay's west shore (the probe pass
+    // lists 907 of them; this one has all three surfaces inside 26 m) and shot
+    // from 58 m with a long lens, so the blend fills the frame instead of
+    // being a detail on a distant hillside.
+    transitions: shot([-78, 0, -420], [-132, 1.4, -452], 34,
+      { camAbove: 2.6, sunDir: [-0.55, 0.22, -0.81], extent: 110 }),
+  },
+
+  async init(ctx) {
+    ctx.scene.add(makeSky());
+    ctx.scene.add(makeSea());
+
+    const t0 = performance.now();
+    hf = new Heightfield({ seed: 'sunset-runners', size: 1800, resolution: 513 });
+    const hfMs = performance.now() - t0;
+
+    const t1 = performance.now();
+    terrain = new TerrainSystem({
+      heightfield: hf,
+      scene: ctx.scene,
+      quality: 'high',
+      camera: ctx.camera,
+      collision: null,
+    });
+    const terrMs = performance.now() - t1;
+    console.log(`terrain: heightfield ${hfMs.toFixed(0)} ms, system ${terrMs.toFixed(0)} ms ` +
+      `(splat bake ${terrain.bakeMs.toFixed(0)} ms)`);
+
+    ctx.hemi && (ctx.hemi.intensity = 0.0);   // toon.js owns ambient, not three
+    if (ctx.sun) ctx.sun.intensity = live.sunIntensity;
+
+    if (new URLSearchParams(location.search).get('probe') === '1') probe();
+  },
+
+  update(dt, ctx) {
+    updateToonUniforms(live, ctx.elapsed, ctx.camera);
+    ctx.camera.updateMatrixWorld(true);
+    if (terrain) terrain.update(dt, { camera: ctx.camera });
+  },
+});
+</script>
+</body>
+</html>

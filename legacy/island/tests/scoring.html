@@ -1,0 +1,1725 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>scoring — combo economy tests</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>
+  html, body { margin: 0; padding: 0; background: #efe0c4; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<script type="module">
+/**
+ * Unit tests + diagnostic plots for src/gameplay/scoring.js.
+ *
+ * Nothing here reads the implementation's own numbers back as "expected": the
+ * timeline is a script of synthetic bus events, the expectations are derived
+ * from the published tuning constants and from conservation laws that must hold
+ * for any correct implementation (awarded == banked + atRisk + lost; the sum of
+ * the category totals is exactly the banked score; banked never falls).
+ *
+ *   shot 'combo'     — score/banked/at-risk over time, the multiplier and combo
+ *                      traces beneath it, an event ribbon, the isolated
+ *                      combo-decay probe and the crash ledger.
+ *   shot 'breakdown' — the per-category bar chart, the drift angle-payoff curve
+ *                      with its intended peak band, the 10 000-event exactness
+ *                      ledger, the awards earned, and every assertion.
+ */
+
+import * as THREE from 'three';
+import { CAPTURE, runCaptureSequence, captureBanner } from '../src/dev/capture.js';
+import { HEX } from '../src/art/palette.js';
+import { makeRng, clamp01 } from '../src/core/rng.js';
+import { EventBus } from '../src/core/events.js';
+import {
+  ScoreSystem, SCORE_CATEGORIES, SCORE_TUNING, AWARDS,
+  driftAngleFactor, speedFactor,
+} from '../src/gameplay/scoring.js';
+
+// ===========================================================================
+// canvas
+// ===========================================================================
+
+const canvas = document.createElement('canvas');
+document.body.appendChild(canvas);
+const g = canvas.getContext('2d', { alpha: false });
+
+let W = 1600, H = 900, DPR = 1;
+
+function resize() {
+  if (CAPTURE.enabled) { W = CAPTURE.width; H = CAPTURE.height; DPR = 1; }
+  else {
+    W = window.innerWidth; H = window.innerHeight;
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+  }
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  g.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+const FONT_UI = '"Avenir Next", "Helvetica Neue", Helvetica, Arial, sans-serif';
+const FONT_DISP = '"Avenir Next Condensed", "Avenir Next", "Helvetica Neue", sans-serif';
+const FONT_MONO = 'Menlo, "SF Mono", ui-monospace, monospace';
+
+const INK = HEX.inkDark;
+const INK_SOFT = HEX.inkMid;
+const PAPER = HEX.paper;
+const PAPER_2 = HEX.paperShade;
+const BANKED = HEX.waterDeep;      // cool, settled, safe
+const BANKED_HI = HEX.waterMid;
+const RISK = HEX.popMagenta;       // hot, alive, losable
+const RISK_HI = HEX.sunsetRose;
+const MULT = HEX.popCyan;
+const COMBOC = HEX.popOrange;
+const GOOD = HEX.grassMid;
+const BAD = HEX.popRed;
+const GOLD = HEX.popYellow;
+const VIOLET = HEX.popViolet;
+
+const CAT_COLOR = {
+  drift: HEX.popMagenta,
+  air: HEX.popCyan,
+  trick: HEX.popViolet,
+  nearMiss: HEX.popOrange,
+  wallRide: HEX.roofTerracotta,
+  takedown: HEX.popRed,
+  smash: HEX.popLime,
+  speedTrap: HEX.popYellow,
+  cleanLap: HEX.waterMid,
+  award: HEX.sunsetMagenta,
+};
+const CAT_LABEL = {
+  drift: 'DRIFT', air: 'AIR TIME', trick: 'TRICKS', nearMiss: 'NEAR MISS',
+  wallRide: 'WALL RIDE', takedown: 'TAKEDOWN', smash: 'PROP SMASH',
+  speedTrap: 'SPEED TRAP', cleanLap: 'CLEAN LAP', award: 'AWARDS',
+};
+
+// ===========================================================================
+// assertion plumbing
+// ===========================================================================
+
+const results = [];
+let passCount = 0, failCount = 0;
+
+function chk(label, pass, detail) {
+  const ok = !!pass;
+  if (ok) passCount++; else failCount++;
+  results.push({ n: results.length + 1, label, pass: ok, detail: detail || '' });
+  return ok;
+}
+
+const fmt = (n) => Math.round(n).toLocaleString('en-US');
+const f2 = (n) => (Number.isFinite(n) ? n.toFixed(2) : '--');
+const f3 = (n) => (Number.isFinite(n) ? n.toFixed(3) : '--');
+
+/** A Settings-shaped store that never touches the player's real settings. */
+function makeStore() {
+  const data = Object.create(null);
+  return {
+    data,
+    get(k, fallback) { return k in data ? data[k] : (fallback === undefined ? null : fallback); },
+    set(k, v) { data[k] = v; return v; },
+  };
+}
+
+function makeCar(over) {
+  return Object.assign({
+    isPlayer: true, speed: 0, drifting: false, driftAngle: 0,
+    position: new THREE.Vector3(0, 1, 0),
+    quaternion: new THREE.Quaternion(),
+  }, over || {});
+}
+
+const DT = 1 / 120;
+const DEG = Math.PI / 180;
+const AXIS_Z = new THREE.Vector3(0, 0, 1);
+
+// ===========================================================================
+// 1. THE TIMELINE — a scripted drive, plotted
+// ===========================================================================
+
+const DURATION = 33.6;
+
+/** Slide segments: [start, end, angle°]. The gaps are short enough to chain. */
+const DRIFTS = [
+  [1.0, 3.4, 40], [3.9, 5.6, -38], [6.1, 7.4, 44], [7.9, 9.0, -41],
+  [21.0, 24.0, 42],
+];
+const AIR_T0 = 15.0, AIR_T1 = 17.4, AIR_DIST = 40, AIR_PEAK = 18;
+
+function speedAt(t) {
+  if (t < 0.6) return 0;
+  if (t < AIR_T0) return 32;
+  if (t < 17.5) return 40;
+  if (t < 26.0) return 32;
+  if (t < 27.6) return 0;      // rolls to a halt — the pot banks cleanly
+  if (t < 31.0) return 62;
+  return 0;                    // final stop — the last pot banks
+}
+
+function driftAt(t) {
+  for (let i = 0; i < DRIFTS.length; i++) {
+    if (t >= DRIFTS[i][0] && t < DRIFTS[i][1]) return DRIFTS[i][2];
+  }
+  return null;
+}
+
+const timeline = runTimeline();
+
+function runTimeline() {
+  const bus = new EventBus('score-timeline');
+  const store = makeStore();
+  const car = makeCar();
+  const sys = new ScoreSystem({
+    bus, settings: store, subject: car, detect: false, persist: false,
+  });
+
+  const P = new THREE.Vector3(0, 1, 0);
+  const smash = (kind, score) => () => bus.emit('prop:destroyed', {
+    prop: null, kind, point: car.position, impulse: 9000, mass: 60,
+    score, source: car,
+  });
+  const nearMiss = () => () => bus.emit('nearmiss', {
+    vehicle: car, other: null, distance: 0.7, speed: car.speed, point: car.position,
+  });
+
+  const EVENTS = [
+    { t: 10.2, label: 'SMASH x6', kind: 'smash', fn: smash('lantern', 30) },
+    { t: 10.5, label: '', kind: 'smash', fn: smash('lantern', 30) },
+    { t: 10.8, label: '', kind: 'smash', fn: smash('lantern', 30) },
+    { t: 11.1, label: '', kind: 'smash', fn: smash('lantern', 30) },
+    { t: 11.4, label: '', kind: 'smash', fn: smash('fruitCart', 150) },
+    { t: 11.7, label: '', kind: 'smash', fn: smash('marketStall', 200) },
+    { t: 12.6, label: 'NEAR MISS x4', kind: 'near', fn: nearMiss() },
+    { t: 13.0, label: '', kind: 'near', fn: nearMiss() },
+    { t: 13.4, label: '', kind: 'near', fn: nearMiss() },
+    { t: 13.8, label: '', kind: 'near', fn: nearMiss() },
+    {
+      t: AIR_T0, label: 'LAUNCH', kind: 'air',
+      fn: () => bus.emit('car:airborne', { vehicle: car, speed: car.speed }),
+    },
+    {
+      t: AIR_T1, label: 'CLEAN LANDING', kind: 'air',
+      fn: () => bus.emit('car:landed', {
+        vehicle: car, airTime: AIR_T1 - AIR_T0, speed: car.speed,
+        point: car.position, hard: false,
+      }),
+    },
+    { t: 18.2, label: 'TAKEDOWN x3', kind: 'td', fn: () => bus.emit('takedown', { attacker: car, victim: null, point: car.position }) },
+    { t: 18.7, label: '', kind: 'td', fn: () => bus.emit('takedown', { attacker: car, victim: null, point: car.position }) },
+    { t: 19.2, label: '', kind: 'td', fn: () => bus.emit('takedown', { attacker: car, victim: null, point: car.position }) },
+    {
+      t: 20.0, label: 'CRASH', kind: 'crash',
+      fn: () => bus.emit('car:impact', {
+        vehicle: car, other: null, speed: 34, severity: 0.9,
+        point: car.position, normal: new THREE.Vector3(0, 0, 1),
+      }),
+    },
+    { t: 24.5, label: 'SMASH x3', kind: 'smash', fn: smash('crate', 40) },
+    { t: 24.8, label: '', kind: 'smash', fn: smash('barrel', 60) },
+    { t: 25.1, label: '', kind: 'smash', fn: smash('vendingMachine', 220) },
+    { t: 28.2, label: 'SPEED TRAP', kind: 'trap', fn: () => bus.emit('speedtrap', { vehicle: car, speed: 88, name: 'HARBOUR MILE' }) },
+    { t: 28.6, label: 'NEAR MISS @ 62', kind: 'near', fn: nearMiss() },
+    { t: 29.2, label: 'DIRTY LAP', kind: 'lap', fn: () => bus.emit('lap', { vehicle: car, lap: 1, laps: 3, time: 92.4, best: 92.4 }) },
+    { t: 30.4, label: 'CLEAN LAP', kind: 'lap', fn: () => bus.emit('lap', { vehicle: car, lap: 2, laps: 3, time: 88.1, best: 88.1 }) },
+  ];
+
+  // --- observation ---------------------------------------------------------
+  const samples = [];
+  const scoreEvents = [];
+  const comboEnds = [];
+  let eventSum = 0n;
+  let minAmount = Infinity;
+  let nonInteger = 0;
+  let bankedFell = 0;
+  let minScore = Infinity, minBanked = Infinity, minRisk = Infinity;
+  let peakScore = 0;
+  let lastBanked = 0;
+  let driftChainMax = 0;
+  let multOffStep = 0;
+  let boostTotal = 0;
+
+  bus.on('score', (e) => {
+    eventSum += BigInt(e.amount);
+    if (!Number.isInteger(e.amount)) nonInteger++;
+    if (e.amount < minAmount) minAmount = e.amount;
+    if (e.category === 'drift' && e.chain > driftChainMax) driftChainMax = e.chain;
+    scoreEvents.push({
+      t: sys.elapsed, kind: e.kind, category: e.category, amount: e.amount,
+      name: e.name, id: e.id, combo: e.combo, multiplier: e.multiplier, chain: e.chain,
+      duration: e.duration,
+    });
+  });
+  bus.on('combo:end', (e) => comboEnds.push({
+    t: sys.elapsed, clean: e.clean, amount: e.amount, banked: e.banked,
+    combo: e.combo, multiplier: e.multiplier,
+  }));
+  bus.on('boost:charge', (e) => { boostTotal += e.amount; });
+
+  let driftOn = false;
+  let ei = 0;
+  const steps = Math.round(DURATION / DT);
+  for (let i = 0; i <= steps; i++) {
+    const t = i * DT;
+
+    // pose the car
+    car.speed = speedAt(t);
+    if (t >= AIR_T0 && t < 17.5) {
+      const u = Math.min(t - AIR_T0, AIR_T1 - AIR_T0);
+      const h = 1 - Math.pow(u / ((AIR_T1 - AIR_T0) * 0.5) - 1, 2);
+      car.position.set(u * AIR_DIST, 1 + AIR_PEAK * h, 0);
+      car.quaternion.setFromAxisAngle(AXIS_Z, (u / (AIR_T1 - AIR_T0)) * Math.PI * 2);
+    }
+
+    const ang = driftAt(t);
+    if (ang !== null) {
+      car.drifting = true;
+      car.driftAngle = ang * DEG;
+      bus.emit('car:drift', { vehicle: car, angle: car.driftAngle, speed: car.speed, active: true });
+      driftOn = true;
+    } else if (driftOn) {
+      car.drifting = false;
+      car.driftAngle = 0;
+      bus.emit('car:drift', { vehicle: car, angle: 0, speed: car.speed, active: false });
+      driftOn = false;
+    }
+
+    while (ei < EVENTS.length && EVENTS[ei].t <= t) { EVENTS[ei].fn(); ei++; }
+
+    sys.update(DT, null);
+
+    const sc = sys.score, bk = sys.banked, rk = sys.atRisk;
+    if (sc < minScore) minScore = sc;
+    if (bk < minBanked) minBanked = bk;
+    if (rk < minRisk) minRisk = rk;
+    if (sc > peakScore) peakScore = sc;
+    if (bk < lastBanked) bankedFell++;
+    lastBanked = bk;
+    const m = sys.multiplier;
+    if (Math.abs(m * 4 - Math.round(m * 4)) > 1e-12) multOffStep++;
+    if ((i & 1) === 0) {
+      samples.push({
+        t, score: sc, banked: bk, risk: rk,
+        combo: sys.combo, mult: m, frac: sys.comboFraction,
+      });
+    }
+  }
+  sys.endRun();
+
+  const bd = sys.breakdown();
+  return {
+    sys, bd, samples, scoreEvents, comboEnds, events: EVENTS, store,
+    eventSum, minAmount, nonInteger, bankedFell,
+    minScore, minBanked, minRisk, peakScore, driftChainMax, multOffStep,
+    boostTotal,
+  };
+}
+
+// ===========================================================================
+// 2. ISOLATED PROBES
+// ===========================================================================
+
+/** Fire one scoring event, then idle: when exactly does the pot bank? */
+function decayProbe() {
+  const bus = new EventBus('probe-decay');
+  const car = makeCar({ speed: 40 });
+  const sys = new ScoreSystem({ bus, settings: makeStore(), subject: car, detect: false, persist: false });
+  bus.emit('prop:destroyed', { kind: 'crate', score: 100, point: car.position, impulse: 1, mass: 1, source: car });
+  const pot = sys.atRisk;
+  const combo0 = sys.combo;
+  // The published window for a 1-event chain. Derived from the tuning table,
+  // not read back out of the system.
+  const expected = Math.max(SCORE_TUNING.comboDecayMin,
+    SCORE_TUNING.comboDecay - 1 * SCORE_TUNING.comboDecayPerEvent);
+  const trace = [];
+  let bankedAt = -1;
+  let comboHeld = true;
+  const steps = Math.round((expected + 1.2) / DT);
+  for (let i = 1; i <= steps; i++) {
+    sys.update(DT, null);
+    const t = i * DT;
+    if (bankedAt < 0) {
+      if (sys.banked > 0) bankedAt = t;
+      else if (sys.combo !== 1) comboHeld = false;
+    }
+    if ((i & 1) === 0) trace.push({ t, frac: sys.comboFraction, risk: sys.atRisk, banked: sys.banked });
+  }
+  // A shorter fuse once the chain is long: the pressure has to escalate.
+  const window10 = Math.max(SCORE_TUNING.comboDecayMin,
+    SCORE_TUNING.comboDecay - 10 * SCORE_TUNING.comboDecayPerEvent);
+  return { sys, pot, combo0, expected, bankedAt, comboHeld, trace, window10 };
+}
+
+/** Bank one pot cleanly, then lose the next one to a wall. */
+function crashProbe() {
+  const bus = new EventBus('probe-crash');
+  const car = makeCar({ speed: 40 });
+  const sys = new ScoreSystem({ bus, settings: makeStore(), subject: car, detect: false, persist: false });
+  const smash = (score) => bus.emit('prop:destroyed', {
+    kind: 'crate', score, point: car.position, impulse: 1, mass: 1, source: car,
+  });
+
+  smash(100); smash(100); smash(100);
+  const potA = sys.atRisk;
+  for (let i = 0; i < Math.round(6 / DT); i++) sys.update(DT, null);   // let it bank
+  const bankedA = sys.banked;
+  const riskAfterBank = sys.atRisk;
+  const comboAfterBank = sys.combo;
+
+  smash(250); smash(250); smash(250); smash(250);
+  const potB = sys.atRisk;
+  const scoreBeforeCrash = sys.score;
+  bus.emit('car:impact', {
+    vehicle: car, other: null, speed: 40, severity: 0.95,
+    point: car.position, normal: new THREE.Vector3(1, 0, 0),
+  });
+  const bankedAfterCrash = sys.banked;
+  const riskAfterCrash = sys.atRisk;
+  const lost = sys.lost;
+
+  // A light tap must NOT cost the pot — the rule has to be a real threshold.
+  smash(300);
+  const potC = sys.atRisk;
+  bus.emit('car:impact', {
+    vehicle: car, other: null, speed: 6, severity: 0.05,
+    point: car.position, normal: new THREE.Vector3(1, 0, 0),
+  });
+  const potAfterTap = sys.atRisk;
+
+  return {
+    sys, potA, bankedA, riskAfterBank, comboAfterBank,
+    potB, scoreBeforeCrash, bankedAfterCrash, riskAfterCrash, lost,
+    potC, potAfterTap,
+  };
+}
+
+/** 10 000 mixed events. Every point must be accounted for, exactly. */
+function bulkProbe(seed) {
+  const bus = new EventBus('probe-bulk');
+  const car = makeCar({ speed: 44 });
+  const sys = new ScoreSystem({ bus, settings: makeStore(), subject: car, detect: false, persist: false });
+  const rng = makeRng(seed);
+  let sum = 0n;
+  let count = 0;
+  let nonInteger = 0;
+  let negative = 0;
+  bus.on('score', (e) => {
+    sum += BigInt(e.amount);
+    count++;
+    if (!Number.isInteger(e.amount)) nonInteger++;
+    if (e.amount < 0) negative++;
+  });
+
+  const N = 10000;
+  for (let i = 0; i < N; i++) {
+    const roll = rng.next();
+    if (roll < 0.55) {
+      bus.emit('prop:destroyed', {
+        kind: 'crate', score: rng.int(30, 400), point: car.position,
+        impulse: 8000, mass: 40, source: car,
+      });
+    } else if (roll < 0.76) {
+      bus.emit('nearmiss', {
+        vehicle: car, other: null, distance: rng.range(0.2, 1.5),
+        speed: rng.range(20, 90), point: car.position,
+      });
+    } else if (roll < 0.88) {
+      bus.emit('takedown', { attacker: car, victim: null, point: car.position });
+    } else if (roll < 0.955) {
+      bus.emit('speedtrap', { vehicle: car, speed: rng.range(40, 92) });
+    } else {
+      bus.emit('car:impact', {
+        vehicle: car, other: null, speed: 40, severity: 0.9,
+        point: car.position, normal: new THREE.Vector3(1, 0, 0),
+      });
+    }
+    sys.update(DT, null);
+  }
+  sys.endRun();
+  const bd = sys.breakdown();
+  let catSum = 0;
+  let catNegative = 0;
+  for (const k of SCORE_CATEGORIES) {
+    catSum += bd.categories[k];
+    if (bd.categories[k] < 0 || bd.pending[k] < 0) catNegative++;
+  }
+  return { sys, bd, sum, count, nonInteger, negative, catSum, catNegative, N };
+}
+
+/** One combo, twelve lanterns: the festival banner must fire exactly once. */
+function awardOnceProbe() {
+  const bus = new EventBus('probe-award');
+  const car = makeCar({ speed: 40 });
+  const sys = new ScoreSystem({ bus, settings: makeStore(), subject: car, detect: false, persist: false });
+  for (let i = 0; i < 12; i++) {
+    bus.emit('prop:destroyed', {
+      kind: 'lantern', score: 30, point: car.position, impulse: 1, mass: 1, source: car,
+    });
+    for (let s = 0; s < 12; s++) sys.update(DT, null);   // 0.1 s between smashes
+  }
+  const ids = sys.awards.map((a) => a.id);
+  const festivals = ids.filter((id) => id === 'lanternFestival').length;
+  const blossoms = ids.filter((id) => id === 'blossomStorm').length;
+  return { sys, ids, festivals, blossoms };
+}
+
+/** Air payoff must respond to BOTH hangtime and distance. */
+function airProbe(airTime, dist, clean, rollTurns) {
+  const bus = new EventBus('probe-air');
+  const car = makeCar({ speed: 40 });
+  const sys = new ScoreSystem({ bus, settings: makeStore(), subject: car, detect: false, persist: false });
+  bus.emit('car:airborne', { vehicle: car, speed: 40 });
+  const steps = Math.max(1, Math.round(airTime / DT));
+  for (let i = 1; i <= steps; i++) {
+    const u = i / steps;
+    car.position.set(u * dist, 1 + 14 * (1 - Math.pow(2 * u - 1, 2)), 0);
+    car.quaternion.setFromAxisAngle(AXIS_Z, u * Math.PI * 2 * rollTurns);
+    sys.update(DT, null);
+  }
+  bus.emit('car:landed', {
+    vehicle: car, airTime, speed: 40, point: car.position, hard: !clean,
+  });
+  const bd = sys.breakdown();
+  return {
+    air: bd.pending.air, trick: bd.pending.trick,
+    total: bd.pending.air + bd.pending.trick,
+  };
+}
+
+/** Personal bests must survive being written and read back through Settings. */
+function persistProbe() {
+  const store = makeStore();
+  const bus = new EventBus('probe-persist');
+  const car = makeCar({ speed: 40 });
+  const a = new ScoreSystem({ bus, settings: store, subject: car, detect: false, persist: false });
+  for (let i = 0; i < 5; i++) {
+    bus.emit('prop:destroyed', { kind: 'crate', score: 400, point: car.position, impulse: 1, mass: 1, source: car });
+    for (let s = 0; s < 12; s++) a.update(DT, null);
+  }
+  bus.emit('speedtrap', { vehicle: car, speed: 90 });
+  a.endRun();
+  const wrote = typeof store.data.scoreBests === 'string';
+  const bus2 = new EventBus('probe-persist-2');
+  const b = new ScoreSystem({ bus: bus2, settings: store, subject: makeCar(), detect: false, persist: false });
+  return {
+    wrote,
+    written: a.bests,
+    reloaded: b.bests,
+    match: wrote
+      && b.bests.score === a.bests.score
+      && b.bests.combo === a.bests.combo
+      && Math.abs(b.bests.speedTrapKmh - a.bests.speedTrapKmh) < 1e-9,
+  };
+}
+
+/** Boost charge must accrue from scoring and clear when the vehicle takes it. */
+function boostProbe() {
+  const bus = new EventBus('probe-boost');
+  const car = makeCar({ speed: 40 });
+  const sys = new ScoreSystem({ bus, settings: makeStore(), subject: car, detect: false, persist: false });
+  let emitted = 0;
+  bus.on('boost:charge', (e) => { emitted += e.amount; });
+  bus.emit('takedown', { attacker: car, victim: null, point: car.position });
+  for (let i = 0; i < 30; i++) sys.update(DT, null);
+  const charge = sys.takeBoostCharge();
+  const after = sys.takeBoostCharge();
+  return { charge, after, emitted };
+}
+
+const decay = decayProbe();
+const crash = crashProbe();
+const bulkA = bulkProbe('score-bulk');
+const bulkB = bulkProbe('score-bulk');
+const awardOnce = awardOnceProbe();
+const persist = persistProbe();
+const boost = boostProbe();
+
+const airShort = airProbe(1.0, 30, true, 0);
+const airLong = airProbe(2.4, 30, true, 0);
+const airFar = airProbe(2.4, 90, true, 0);
+const airHard = airProbe(2.4, 90, false, 0);
+const airTrick = airProbe(2.4, 90, true, 1);
+
+// --- the drift curve, sampled -----------------------------------------------
+const CURVE_MAX = 130;
+const curve = [];
+let curvePeak = 0, curvePeakDeg = 0;
+for (let d = 0; d <= CURVE_MAX; d += 0.25) {
+  const v = driftAngleFactor(d);
+  curve.push({ d, v });
+  if (v > curvePeak) { curvePeak = v; curvePeakDeg = d; }
+}
+let curveMonotoneToPeak = true;
+for (let i = 1; i < curve.length; i++) {
+  if (curve[i].d > curvePeakDeg) break;
+  if (curve[i].v < curve[i - 1].v - 1e-12) curveMonotoneToPeak = false;
+}
+let curveNegative = 0;
+for (const c of curve) if (c.v < 0) curveNegative++;
+const v90 = driftAngleFactor(90);
+const v120 = driftAngleFactor(120);
+const v20 = driftAngleFactor(20);
+const v5 = driftAngleFactor(5);
+
+// ===========================================================================
+// 3. ASSERTIONS
+// ===========================================================================
+
+// --- combo decay -------------------------------------------------------------
+chk('combo decay: pot banks at the published window (±2 steps)',
+  decay.bankedAt > 0 && Math.abs(decay.bankedAt - decay.expected) <= 2 * DT + 1e-9,
+  `banked at ${f3(decay.bankedAt)}s, expected ${f3(decay.expected)}s`);
+chk('combo decay: chain is held at 1 for the whole window',
+  decay.comboHeld && decay.combo0 === 1,
+  `combo ${decay.combo0} held=${decay.comboHeld}`);
+chk('combo decay: banks the exact pot, nothing left at risk',
+  decay.sys.banked === decay.pot && decay.sys.atRisk === 0 && decay.sys.combo === 0,
+  `banked ${fmt(decay.sys.banked)} == pot ${fmt(decay.pot)}`);
+chk('combo decay: the fuse gets shorter as the chain grows',
+  decay.window10 < decay.expected - 1e-9,
+  `1 event ${f3(decay.expected)}s → 10 events ${f3(decay.window10)}s`);
+chk('combo decay: comboFraction falls monotonically 1 → 0',
+  (() => {
+    let ok = decay.trace.length > 0 && decay.trace[0].frac > 0.9;
+    for (let i = 1; i < decay.trace.length; i++) {
+      if (decay.trace[i].frac > decay.trace[i - 1].frac + 1e-9) ok = false;
+    }
+    return ok && decay.trace[decay.trace.length - 1].frac === 0;
+  })(), `${decay.trace.length} samples`);
+
+// --- crash vs bank -----------------------------------------------------------
+chk('clean end: the whole pot moves to banked',
+  crash.bankedA === crash.potA && crash.riskAfterBank === 0 && crash.comboAfterBank === 0,
+  `pot ${fmt(crash.potA)} → banked ${fmt(crash.bankedA)}`);
+chk('crash: the at-risk pot is lost',
+  crash.riskAfterCrash === 0 && crash.lost === crash.potB,
+  `lost ${fmt(crash.lost)} of ${fmt(crash.potB)}`);
+chk('crash: banked points are untouched',
+  crash.bankedAfterCrash === crash.bankedA,
+  `banked ${fmt(crash.bankedAfterCrash)} == ${fmt(crash.bankedA)} before`);
+chk('crash: score drops by exactly the pot, never below banked',
+  crash.scoreBeforeCrash - crash.sys.score === crash.potB
+  && crash.sys.score === crash.bankedA,
+  `${fmt(crash.scoreBeforeCrash)} − ${fmt(crash.potB)} = ${fmt(crash.sys.score)}`);
+chk('a light tap does not cost the pot',
+  crash.potAfterTap === crash.potC && crash.potC > 0,
+  `pot ${fmt(crash.potC)} survived severity 0.05`);
+
+// --- drift curve --------------------------------------------------------------
+chk('drift payoff peaks between 35° and 45°',
+  curvePeakDeg >= 35 && curvePeakDeg <= 45,
+  `peak at ${f2(curvePeakDeg)}°`);
+chk('drift payoff collapses past 60° (a spin is never optimal)',
+  v90 < curvePeak * 0.12 && v120 < curvePeak * 0.06,
+  `f(90°)=${f3(v90)}, f(120°)=${f3(v120)} vs peak ${f3(curvePeak)}`);
+chk('drift payoff is zero below the 7° cornering threshold',
+  v5 === 0 && driftAngleFactor(0) === 0 && v20 > 0 && v20 < curvePeak,
+  `f(5°)=${f3(v5)}, f(20°)=${f3(v20)}`);
+chk('drift payoff rises monotonically to its peak and is never negative',
+  curveMonotoneToPeak && curveNegative === 0,
+  `${curve.length} samples`);
+chk('drift payoff scales with speed',
+  speedFactor(4) === 0 && speedFactor(20) > 0 && speedFactor(40) > speedFactor(20),
+  `f(20)=${f3(speedFactor(20))}, f(40)=${f3(speedFactor(40))}`);
+chk('drift chains survive a transition without losing the run',
+  timeline.driftChainMax >= 3,
+  `longest linked run: ${timeline.driftChainMax} links`);
+
+// --- air ----------------------------------------------------------------------
+chk('air scores more for hangtime',
+  airLong.air > airShort.air,
+  `${fmt(airShort.air)} (1.0 s) → ${fmt(airLong.air)} (2.4 s)`);
+chk('air scores more for distance',
+  airFar.air > airLong.air,
+  `${fmt(airLong.air)} (30 m) → ${fmt(airFar.air)} (90 m)`);
+chk('a clean landing pays more than a hard one',
+  airFar.air > airHard.air,
+  `clean ${fmt(airFar.air)} vs hard ${fmt(airHard.air)}`);
+chk('a rotation while airborne scores as a trick',
+  airTrick.trick > 0 && airFar.trick === 0,
+  `360° roll = ${fmt(airTrick.trick)} trick pts`);
+
+// --- non-negativity -----------------------------------------------------------
+chk('no score can go negative across the whole timeline',
+  timeline.minScore >= 0 && timeline.minBanked >= 0 && timeline.minRisk >= 0,
+  `min score ${fmt(timeline.minScore)}, min banked ${fmt(timeline.minBanked)}`);
+chk('banked never falls, on any frame',
+  timeline.bankedFell === 0,
+  `${timeline.samples.length} frames checked`);
+chk('every awarded amount is a positive integer',
+  timeline.minAmount > 0 && timeline.nonInteger === 0
+  && bulkA.nonInteger === 0 && bulkA.negative === 0,
+  `smallest award ${fmt(timeline.minAmount)} pts`);
+chk('no category total is ever negative',
+  bulkA.catNegative === 0,
+  `${SCORE_CATEGORIES.length} categories`);
+
+// --- exactness ----------------------------------------------------------------
+chk('10k events: every point emitted is a point in the ledger',
+  bulkA.sum === BigInt(bulkA.sys.awarded),
+  `Σ events ${bulkA.sum.toString()} == awarded ${fmt(bulkA.sys.awarded)}`);
+chk('10k events: awarded == banked + atRisk + lost',
+  bulkA.sys.awarded === bulkA.sys.banked + bulkA.sys.atRisk + bulkA.sys.lost,
+  `${fmt(bulkA.sys.awarded)} = ${fmt(bulkA.sys.banked)} + ${fmt(bulkA.sys.atRisk)} + ${fmt(bulkA.sys.lost)}`);
+chk('10k events: the category totals sum to the banked score',
+  bulkA.catSum === bulkA.sys.banked && bulkA.bd.consistent,
+  `Σ categories ${fmt(bulkA.catSum)} == banked ${fmt(bulkA.sys.banked)}`);
+chk('10k events: every total is a safe integer (no float drift)',
+  Number.isSafeInteger(bulkA.sys.awarded) && Number.isSafeInteger(bulkA.sys.banked)
+  && Number.isSafeInteger(bulkA.sys.lost) && Number.isSafeInteger(bulkA.catSum),
+  `${fmt(bulkA.count)} score events, ${fmt(bulkA.sys.awarded)} pts`);
+chk('10k events: the same seed produces the identical total',
+  bulkA.sys.awarded === bulkB.sys.awarded && bulkA.sum === bulkB.sum
+  && bulkA.sys.banked === bulkB.sys.banked,
+  `run A ${fmt(bulkA.sys.awarded)} == run B ${fmt(bulkB.sys.awarded)}`);
+chk('the multiplier only ever lands on an exact 0.25 step, capped at 10',
+  timeline.multOffStep === 0 && timeline.bd.peakMultiplier <= SCORE_TUNING.multMax,
+  `peak x${f2(timeline.bd.peakMultiplier)}`);
+chk('timeline: the same conservation law holds after a real drive',
+  timeline.bd.consistent
+  && BigInt(timeline.sys.awarded) === timeline.eventSum,
+  `awarded ${fmt(timeline.sys.awarded)}, lost ${fmt(timeline.sys.lost)}`);
+
+// --- presentation / economy ----------------------------------------------------
+chk('breakdown() reports every category plus the bests',
+  SCORE_CATEGORIES.every((k) => typeof timeline.bd.categories[k] === 'number'
+    && typeof timeline.bd.counts[k] === 'number')
+  && typeof timeline.bd.bests.score === 'number',
+  `${SCORE_CATEGORIES.length} categories`);
+chk('named awards fire at most once per combo',
+  awardOnce.festivals === 1 && awardOnce.blossoms === 1,
+  `12 lanterns → ${awardOnce.festivals}x LANTERN FESTIVAL`);
+chk('the drive earns a spread of named awards',
+  timeline.bd.awards.length >= 8,
+  timeline.bd.awards.map((a) => a.name).slice(0, 4).join(', ') + '…');
+chk('boost charge accrues from scoring and clears when taken',
+  boost.charge > 0 && boost.after === 0 && boost.emitted > 0,
+  `${f3(boost.charge)} bar, ${f3(boost.emitted)} emitted`);
+chk('personal bests round-trip through the settings store',
+  persist.match,
+  `score ${fmt(persist.reloaded.score)}, trap ${Math.round(persist.reloaded.speedTrapKmh)} km/h`);
+
+// ===========================================================================
+// 4. DRAWING
+// ===========================================================================
+
+let noise = null;
+
+function makeNoise() {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 256;
+  const x = c.getContext('2d');
+  const img = x.createImageData(256, 256);
+  const rng = makeRng('paper');
+  for (let i = 0; i < img.data.length; i += 4) {
+    const v = 128 + (rng.next() - 0.5) * 46;
+    img.data[i] = v; img.data[i + 1] = v; img.data[i + 2] = v;
+    img.data[i + 3] = 16;
+  }
+  x.putImageData(img, 0, 0);
+  return c;
+}
+
+/** Warm paper ground with a cool corner falloff — never a flat fill. */
+function background() {
+  const grd = g.createLinearGradient(0, 0, W * 0.6, H);
+  grd.addColorStop(0, HEX.paper);
+  grd.addColorStop(0.55, '#f7ead2');
+  grd.addColorStop(1, HEX.paperShade);
+  g.fillStyle = grd;
+  g.fillRect(0, 0, W, H);
+
+  // canvas weave: two crossed sets of faint uneven lines
+  g.save();
+  g.globalAlpha = 0.05;
+  g.strokeStyle = HEX.inkMid;
+  g.lineWidth = 1;
+  const rng = makeRng('weave');
+  for (let x = 0; x < W; x += 4) {
+    g.globalAlpha = 0.02 + rng.next() * 0.03;
+    g.beginPath(); g.moveTo(x + 0.5, 0); g.lineTo(x + 0.5, H); g.stroke();
+  }
+  for (let y = 0; y < H; y += 4) {
+    g.globalAlpha = 0.015 + rng.next() * 0.025;
+    g.beginPath(); g.moveTo(0, y + 0.5); g.lineTo(W, y + 0.5); g.stroke();
+  }
+  g.restore();
+
+  if (!noise) noise = makeNoise();
+  g.save();
+  g.globalAlpha = 0.5;
+  for (let y = 0; y < H; y += 256) for (let x = 0; x < W; x += 256) g.drawImage(noise, x, y);
+  g.restore();
+
+  // cool vignette in the corners — shadows are indigo, never grey
+  const v = g.createRadialGradient(W * 0.5, H * 0.45, H * 0.3, W * 0.5, H * 0.5, H * 0.95);
+  v.addColorStop(0, 'rgba(75,74,134,0)');
+  v.addColorStop(1, 'rgba(75,74,134,0.22)');
+  g.fillStyle = v;
+  g.fillRect(0, 0, W, H);
+}
+
+function roundRect(x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+/** A paper card: warm fill, cool drop shadow, hand-inked hairline. */
+function panel(x, y, w, h, title, accent) {
+  g.save();
+  g.shadowColor = 'rgba(58,53,82,0.28)';
+  g.shadowBlur = 16;
+  g.shadowOffsetY = 5;
+  g.fillStyle = 'rgba(253,246,230,0.9)';
+  roundRect(x, y, w, h, 6);
+  g.fill();
+  g.restore();
+
+  g.save();
+  g.strokeStyle = 'rgba(77,68,104,0.35)';
+  g.lineWidth = 1;
+  roundRect(x + 0.5, y + 0.5, w - 1, h - 1, 6);
+  g.stroke();
+  g.restore();
+
+  if (title) {
+    g.save();
+    g.fillStyle = accent || INK_SOFT;
+    g.fillRect(x + 14, y + 15, 3, 11);
+    g.fillStyle = INK;
+    g.font = '600 12px ' + FONT_UI;
+    g.textBaseline = 'middle';
+    g.letterSpacing = '1.4px';
+    g.fillText(title.toUpperCase(), x + 25, y + 21);
+    g.letterSpacing = '0px';
+    g.restore();
+  }
+}
+
+function niceStep(range, targetTicks) {
+  const raw = range / Math.max(1, targetTicks);
+  const mag = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1e-9))));
+  const n = raw / mag;
+  const step = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10;
+  return step * mag;
+}
+
+function header(sub) {
+  g.save();
+  g.fillStyle = INK;
+  g.font = '700 27px ' + FONT_DISP;
+  g.letterSpacing = '2.6px';
+  g.fillText('SUNSET RUNNERS · SCORING', 56, 40);
+  g.letterSpacing = '0px';
+  g.font = '400 12.5px ' + FONT_UI;
+  g.fillStyle = INK_SOFT;
+  g.fillText(sub, 58, 60);
+
+  // verdict stamp
+  const ok = failCount === 0;
+  const label = ok ? `${passCount} / ${results.length} PASS` : `${failCount} FAILED`;
+  g.font = '700 15px ' + FONT_DISP;
+  const tw = g.measureText(label).width;
+  const bx = W - 56 - tw - 34, by = 20, bw = tw + 34, bh = 32;
+  g.save();
+  g.translate(bx + bw / 2, by + bh / 2);
+  g.rotate(-0.022);
+  g.strokeStyle = ok ? GOOD : BAD;
+  g.lineWidth = 2.2;
+  g.globalAlpha = 0.85;
+  roundRect(-bw / 2, -bh / 2, bw, bh, 4);
+  g.stroke();
+  g.globalAlpha = 0.1;
+  g.fillStyle = ok ? GOOD : BAD;
+  g.fill();
+  g.globalAlpha = 1;
+  g.fillStyle = ok ? HEX.grassDeep : BAD;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.letterSpacing = '2px';
+  g.fillText(label, 1, 1);
+  g.restore();
+  g.restore();
+}
+
+function keyval(x, y, k, v, color, big) {
+  g.save();
+  g.font = '500 10.5px ' + FONT_UI;
+  g.fillStyle = INK_SOFT;
+  g.textBaseline = 'alphabetic';
+  g.letterSpacing = '0.9px';
+  g.fillText(k.toUpperCase(), x, y);
+  g.letterSpacing = '0px';
+  g.font = big ? '700 20px ' + FONT_DISP : '600 14px ' + FONT_MONO;
+  g.fillStyle = color || INK;
+  g.fillText(v, x, y + (big ? 22 : 18));
+  g.restore();
+}
+
+// --- panel A: the drive -------------------------------------------------------
+
+function drawCombo() {
+  header('synthetic event timeline → banked vs at-risk, multiplier and chain length');
+
+  const CX = 56, CW = 1064;
+  drawScoreChart(CX, 84, CW, 356);
+  drawMultChart(CX, 458, CW, 132);
+  drawRibbon(CX, 602, CW, 92);
+  drawDecayPanel(CX, 710, 504, 172);
+  drawCrashPanel(CX + 528, 710, 536, 172);
+  drawSidebar(1152, 84, 392, 798);
+}
+
+function drawScoreChart(x, y, w, h) {
+  panel(x, y, w, h, 'score — banked vs at risk', RISK);
+  const px = x + 62, py = y + 40, pw = w - 96, ph = h - 76;
+  const maxV = timeline.peakScore * 1.08;
+  const step = niceStep(maxV, 5);
+  const top = Math.ceil(maxV / step) * step;
+  const sx = (t) => px + (t / DURATION) * pw;
+  const sy = (v) => py + ph - (v / top) * ph;
+
+  // grid
+  g.save();
+  g.strokeStyle = 'rgba(77,68,104,0.14)';
+  g.lineWidth = 1;
+  g.font = '500 10px ' + FONT_MONO;
+  g.fillStyle = INK_SOFT;
+  g.textAlign = 'right';
+  g.textBaseline = 'middle';
+  for (let v = 0; v <= top + 1e-6; v += step) {
+    const yy = Math.round(sy(v)) + 0.5;
+    g.beginPath(); g.moveTo(px, yy); g.lineTo(px + pw, yy); g.stroke();
+    g.fillText(v >= 1000 ? (v / 1000) + 'k' : String(v), px - 8, yy);
+  }
+  g.textAlign = 'center';
+  g.textBaseline = 'top';
+  for (let t = 0; t <= DURATION; t += 4) {
+    const xx = Math.round(sx(t)) + 0.5;
+    g.strokeStyle = 'rgba(77,68,104,0.09)';
+    g.beginPath(); g.moveTo(xx, py); g.lineTo(xx, py + ph); g.stroke();
+    g.fillText(t + 's', xx, py + ph + 7);
+  }
+  g.restore();
+
+  const S = timeline.samples;
+
+  // at-risk band (stacked on banked): hot, and it is the thing that vanishes
+  g.save();
+  g.beginPath();
+  g.moveTo(sx(S[0].t), sy(S[0].banked));
+  for (const s of S) g.lineTo(sx(s.t), sy(s.banked));
+  for (let i = S.length - 1; i >= 0; i--) g.lineTo(sx(S[i].t), sy(S[i].score));
+  g.closePath();
+  const rg = g.createLinearGradient(0, py, 0, py + ph);
+  rg.addColorStop(0, 'rgba(255,79,154,0.55)');
+  rg.addColorStop(1, 'rgba(255,157,132,0.30)');
+  g.fillStyle = rg;
+  g.fill();
+  g.restore();
+
+  // banked area: cool, solid, and it only ever climbs
+  g.save();
+  g.beginPath();
+  g.moveTo(sx(S[0].t), sy(0));
+  for (const s of S) g.lineTo(sx(s.t), sy(s.banked));
+  g.lineTo(sx(S[S.length - 1].t), sy(0));
+  g.closePath();
+  const bg = g.createLinearGradient(0, py, 0, py + ph);
+  bg.addColorStop(0, 'rgba(47,158,196,0.75)');
+  bg.addColorStop(1, 'rgba(28,95,143,0.45)');
+  g.fillStyle = bg;
+  g.fill();
+  g.restore();
+
+  // outlines — nothing gets a hard raw edge
+  g.save();
+  g.lineJoin = 'round';
+  g.strokeStyle = RISK;
+  g.lineWidth = 2;
+  g.beginPath();
+  for (let i = 0; i < S.length; i++) {
+    const xx = sx(S[i].t), yy = sy(S[i].score);
+    if (i === 0) g.moveTo(xx, yy); else g.lineTo(xx, yy);
+  }
+  g.stroke();
+  g.strokeStyle = HEX.waterDeep;
+  g.lineWidth = 2.2;
+  g.beginPath();
+  for (let i = 0; i < S.length; i++) {
+    const xx = sx(S[i].t), yy = sy(S[i].banked);
+    if (i === 0) g.moveTo(xx, yy); else g.lineTo(xx, yy);
+  }
+  g.stroke();
+  g.restore();
+
+  // the crash: the whole point of the chart
+  const crashT = 20.0;
+  g.save();
+  g.strokeStyle = BAD;
+  g.lineWidth = 1.6;
+  g.setLineDash([5, 4]);
+  g.beginPath();
+  g.moveTo(Math.round(sx(crashT)) + 0.5, py - 4);
+  g.lineTo(Math.round(sx(crashT)) + 0.5, py + ph);
+  g.stroke();
+  g.setLineDash([]);
+  const lost = timeline.comboEnds.find((c) => !c.clean);
+  if (lost) {
+    const lbl = `CRASH  −${fmt(lost.amount)}`;
+    g.font = '700 12px ' + FONT_DISP;
+    const tw = g.measureText(lbl).width;
+    g.fillStyle = BAD;
+    roundRect(sx(crashT) - tw / 2 - 8, py - 22, tw + 16, 18, 3);
+    g.fill();
+    g.fillStyle = HEX.paper;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.letterSpacing = '1px';
+    g.fillText(lbl, sx(crashT) + 0.5, py - 12.5);
+  }
+  g.restore();
+
+  // clean banks
+  g.save();
+  for (const c of timeline.comboEnds) {
+    if (!c.clean || c.amount <= 0) continue;
+    const xx = Math.round(sx(c.t)) + 0.5;
+    g.strokeStyle = 'rgba(63,224,232,0.75)';
+    g.lineWidth = 1.3;
+    g.setLineDash([3, 3]);
+    g.beginPath(); g.moveTo(xx, py); g.lineTo(xx, py + ph); g.stroke();
+    g.setLineDash([]);
+    g.fillStyle = HEX.waterDeep;
+    g.beginPath(); g.arc(xx, sy(c.banked), 3.4, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = HEX.paper; g.lineWidth = 1.4; g.stroke();
+    g.font = '600 10px ' + FONT_MONO;
+    g.textAlign = 'center';
+    g.fillStyle = HEX.waterDeep;
+    g.fillText('bank +' + fmt(c.amount), xx, sy(c.banked) - 9);
+  }
+  g.restore();
+
+  // legend
+  g.save();
+  g.textAlign = 'left';
+  g.textBaseline = 'middle';
+  g.font = '600 11px ' + FONT_UI;
+  let lx = px + 6;
+  const legend = [
+    ['AT RISK', RISK], ['BANKED', HEX.waterDeep],
+  ];
+  for (const [t, c] of legend) {
+    g.fillStyle = c;
+    roundRect(lx, py + 5, 18, 8, 2); g.fill();
+    g.fillStyle = INK;
+    g.fillText(t, lx + 24, py + 9.5);
+    lx += 34 + g.measureText(t).width;
+  }
+  g.font = '600 11px ' + FONT_MONO;
+  g.fillStyle = INK_SOFT;
+  g.textAlign = 'right';
+  g.fillText(`final ${fmt(timeline.sys.score)} pts   ·   lost to crashes ${fmt(timeline.sys.lost)}`,
+    px + pw, py + 9.5);
+  g.restore();
+}
+
+function drawMultChart(x, y, w, h) {
+  panel(x, y, w, h, 'multiplier & chain length', MULT);
+  const px = x + 62, py = y + 34, pw = w - 96, ph = h - 56;
+  const top = 11;
+  const sx = (t) => px + (t / DURATION) * pw;
+  const sy = (v) => py + ph - (v / top) * ph;
+  const maxCombo = Math.max(1, ...timeline.samples.map((s) => s.combo));
+
+  g.save();
+  g.strokeStyle = 'rgba(77,68,104,0.13)';
+  g.font = '500 9.5px ' + FONT_MONO;
+  g.fillStyle = INK_SOFT;
+  g.textAlign = 'right';
+  g.textBaseline = 'middle';
+  for (let v = 0; v <= 10; v += 5) {
+    const yy = Math.round(sy(v)) + 0.5;
+    g.beginPath(); g.moveTo(px, yy); g.lineTo(px + pw, yy); g.stroke();
+    g.fillText('x' + v, px - 8, yy);
+  }
+  g.restore();
+
+  // combo count, scaled onto the same axis, as a soft area behind
+  g.save();
+  g.beginPath();
+  g.moveTo(sx(0), sy(0));
+  for (const s of timeline.samples) g.lineTo(sx(s.t), sy((s.combo / maxCombo) * 10));
+  g.lineTo(sx(DURATION), sy(0));
+  g.closePath();
+  g.fillStyle = 'rgba(255,138,61,0.22)';
+  g.fill();
+  g.strokeStyle = COMBOC;
+  g.lineWidth = 1.4;
+  g.beginPath();
+  for (let i = 0; i < timeline.samples.length; i++) {
+    const s = timeline.samples[i];
+    const xx = sx(s.t), yy = sy((s.combo / maxCombo) * 10);
+    if (i === 0) g.moveTo(xx, yy); else g.lineTo(xx, yy);
+  }
+  g.stroke();
+  g.restore();
+
+  // multiplier
+  g.save();
+  g.strokeStyle = MULT;
+  g.lineWidth = 2.4;
+  g.lineJoin = 'round';
+  g.beginPath();
+  for (let i = 0; i < timeline.samples.length; i++) {
+    const s = timeline.samples[i];
+    const xx = sx(s.t), yy = sy(s.mult);
+    if (i === 0) g.moveTo(xx, yy); else g.lineTo(xx, yy);
+  }
+  g.stroke();
+  g.restore();
+
+  g.save();
+  g.font = '600 10.5px ' + FONT_UI;
+  g.textBaseline = 'middle';
+  g.fillStyle = MULT;
+  g.fillText('MULTIPLIER  (peak x' + f2(timeline.bd.peakMultiplier) + ')', px + 6, py + 8);
+  g.fillStyle = HEX.roofRust;
+  g.textAlign = 'right';
+  g.fillText('CHAIN LENGTH  (peak ' + maxCombo + ' events, scaled)', px + pw, py + 8);
+  g.restore();
+}
+
+const RIBBON_COLOR = {
+  smash: HEX.popLime, near: HEX.popOrange, air: HEX.popCyan,
+  td: HEX.popRed, crash: BAD, trap: HEX.popYellow, lap: HEX.waterMid,
+};
+
+function drawRibbon(x, y, w, h) {
+  panel(x, y, w, h, 'event script', HEX.popViolet);
+  const px = x + 62, pw = w - 96;
+  const base = y + 62;
+  const sx = (t) => px + (t / DURATION) * pw;
+
+  // drift segments as a bar
+  g.save();
+  for (const [a, b] of DRIFTS) {
+    const x0 = sx(a), x1 = sx(b);
+    const grd = g.createLinearGradient(x0, 0, x1, 0);
+    grd.addColorStop(0, 'rgba(255,79,154,0.85)');
+    grd.addColorStop(1, 'rgba(139,92,246,0.85)');
+    g.fillStyle = grd;
+    roundRect(x0, base - 8, Math.max(2, x1 - x0), 9, 2);
+    g.fill();
+  }
+  g.fillStyle = 'rgba(63,224,232,0.85)';
+  roundRect(sx(AIR_T0), base - 8, sx(AIR_T1) - sx(AIR_T0), 9, 2);
+  g.fill();
+  g.font = '600 9.5px ' + FONT_UI;
+  g.fillStyle = INK_SOFT;
+  g.textBaseline = 'middle';
+  g.fillText('DRIFT / AIR', px - 56, base - 3.5);
+  g.restore();
+
+  // discrete markers
+  g.save();
+  let flip = 0;
+  for (const ev of timeline.events) {
+    const xx = Math.round(sx(ev.t)) + 0.5;
+    const c = RIBBON_COLOR[ev.kind] || INK_SOFT;
+    g.strokeStyle = c;
+    g.lineWidth = ev.label ? 1.8 : 1;
+    g.globalAlpha = ev.label ? 0.95 : 0.5;
+    g.beginPath();
+    g.moveTo(xx, base + 4);
+    g.lineTo(xx, base + (ev.label ? 12 : 8));
+    g.stroke();
+    g.globalAlpha = 1;
+    if (!ev.label) continue;
+    const yy = base + 14 + (flip % 2) * 13;
+    flip++;
+    g.font = '700 9.5px ' + FONT_DISP;
+    g.fillStyle = c;
+    g.beginPath(); g.arc(xx, base + 12, 2.2, 0, Math.PI * 2); g.fill();
+    g.fillStyle = INK;
+    g.textAlign = 'left';
+    g.textBaseline = 'top';
+    g.letterSpacing = '0.6px';
+    g.fillText(ev.label, xx + 4, yy);
+    g.letterSpacing = '0px';
+  }
+  g.restore();
+}
+
+function drawDecayPanel(x, y, w, h) {
+  panel(x, y, w, h, 'combo decay probe — one event, then silence', GOLD);
+  const px = x + 16, py = y + 40, pw = w - 130, ph = h - 62;
+  const T = decay.trace;
+  const tmax = T.length ? T[T.length - 1].t : 1;
+  const sx = (t) => px + (t / tmax) * pw;
+  const sy = (v) => py + ph - v * ph;
+
+  g.save();
+  g.fillStyle = 'rgba(255,210,63,0.16)';
+  g.fillRect(px, py, sx(decay.expected) - px, ph);
+  g.strokeStyle = 'rgba(77,68,104,0.16)';
+  g.beginPath(); g.moveTo(px, py + ph + 0.5); g.lineTo(px + pw, py + ph + 0.5); g.stroke();
+  g.strokeStyle = HEX.roofTerracotta;
+  g.lineWidth = 2.2;
+  g.beginPath();
+  for (let i = 0; i < T.length; i++) {
+    const xx = sx(T[i].t), yy = sy(T[i].frac);
+    if (i === 0) g.moveTo(xx, yy); else g.lineTo(xx, yy);
+  }
+  g.stroke();
+
+  const bx = Math.round(sx(decay.bankedAt)) + 0.5;
+  g.strokeStyle = GOOD;
+  g.lineWidth = 1.6;
+  g.setLineDash([4, 3]);
+  g.beginPath(); g.moveTo(bx, py); g.lineTo(bx, py + ph); g.stroke();
+  g.setLineDash([]);
+  g.font = '600 9.5px ' + FONT_MONO;
+  g.fillStyle = HEX.grassDeep;
+  g.textAlign = 'center';
+  g.fillText('BANK', bx, py - 4);
+  g.textAlign = 'left';
+  g.fillStyle = INK_SOFT;
+  g.fillText('fuse remaining', px + 4, py + 10);
+  g.textAlign = 'center';
+  g.fillText('0', px, py + ph + 12);
+  g.fillText(f2(tmax) + 's', px + pw, py + ph + 12);
+  g.restore();
+
+  keyval(x + w - 104, y + 52, 'expected', f3(decay.expected) + ' s', INK);
+  keyval(x + w - 104, y + 96, 'observed', f3(decay.bankedAt) + ' s',
+    Math.abs(decay.bankedAt - decay.expected) <= 2 * DT + 1e-9 ? HEX.grassDeep : BAD);
+  keyval(x + w - 104, y + 140, 'error', ((decay.bankedAt - decay.expected) * 1000).toFixed(1) + ' ms', INK_SOFT);
+}
+
+function drawCrashPanel(x, y, w, h) {
+  panel(x, y, w, h, 'banked vs at-risk ledger', BAD);
+  const rows = [
+    ['pot A built', fmt(crash.potA), INK],
+    ['→ banked cleanly', fmt(crash.bankedA), HEX.grassDeep],
+    ['pot B built', fmt(crash.potB), RISK],
+    ['→ lost to the wall', '−' + fmt(crash.lost), BAD],
+    ['banked after crash', fmt(crash.bankedAfterCrash), HEX.grassDeep],
+    ['light tap: pot kept', fmt(crash.potAfterTap), HEX.grassDeep],
+  ];
+  const colW = w / 2 - 20;
+  g.save();
+  g.textBaseline = 'middle';
+  for (let i = 0; i < rows.length; i++) {
+    const col = i % 2, row = (i / 2) | 0;
+    const rx = x + 18 + col * (colW + 18);
+    const ry = y + 52 + row * 38;
+    g.fillStyle = 'rgba(239,224,196,0.55)';
+    roundRect(rx, ry - 14, colW, 30, 4);
+    g.fill();
+    g.font = '500 10.5px ' + FONT_UI;
+    g.fillStyle = INK_SOFT;
+    g.textAlign = 'left';
+    g.letterSpacing = '0.7px';
+    g.fillText(rows[i][0].toUpperCase(), rx + 10, ry + 1);
+    g.letterSpacing = '0px';
+    g.font = '700 15px ' + FONT_DISP;
+    g.fillStyle = rows[i][2];
+    g.textAlign = 'right';
+    g.fillText(rows[i][1], rx + colW - 10, ry + 1);
+  }
+  g.restore();
+}
+
+function drawSidebar(x, y, w, h) {
+  panel(x, y, w, h, 'session', HEX.waterMid);
+  const bd = timeline.bd;
+  let yy = y + 52;
+
+  keyval(x + 20, yy, 'final score', fmt(bd.total), INK, true);
+  keyval(x + 210, yy, 'peak multiplier', 'x' + f2(bd.peakMultiplier), MULT, true);
+  yy += 58;
+  keyval(x + 20, yy, 'banked', fmt(bd.banked), HEX.waterDeep);
+  keyval(x + 140, yy, 'lost', fmt(bd.lost), BAD);
+  keyval(x + 250, yy, 'longest chain', String(bd.longestCombo), COMBOC);
+  yy += 46;
+  keyval(x + 20, yy, 'biggest pot', fmt(bd.biggestPot), RISK);
+  keyval(x + 140, yy, 'awards', String(bd.awards.length), HEX.sunsetMagenta);
+  keyval(x + 250, yy, 'boost earned', f2(timeline.boostTotal) + ' bars', HEX.boostMid);
+  yy += 52;
+
+  // conservation ledger — the invariant, spelled out
+  g.save();
+  g.fillStyle = 'rgba(239,224,196,0.6)';
+  roundRect(x + 16, yy, w - 32, 66, 5); g.fill();
+  g.font = '500 10px ' + FONT_UI;
+  g.fillStyle = INK_SOFT;
+  g.letterSpacing = '1px';
+  g.fillText('CONSERVATION', x + 28, yy + 18);
+  g.letterSpacing = '0px';
+  g.font = '600 12.5px ' + FONT_MONO;
+  g.fillStyle = bd.consistent ? HEX.grassDeep : BAD;
+  g.fillText(`${fmt(bd.awarded)} = ${fmt(bd.banked)} + ${fmt(bd.atRisk)} + ${fmt(bd.lost)}`,
+    x + 28, yy + 40);
+  g.font = '500 10px ' + FONT_MONO;
+  g.fillStyle = INK_SOFT;
+  g.fillText('awarded  =  banked + at risk + lost', x + 28, yy + 56);
+  g.restore();
+  yy += 82;
+
+  // recent score events — proof the HUD gets something with personality
+  g.save();
+  g.font = '500 10px ' + FONT_UI;
+  g.fillStyle = INK_SOFT;
+  g.letterSpacing = '1px';
+  g.fillText('SCORE EVENTS ON THE BUS', x + 20, yy);
+  g.letterSpacing = '0px';
+  yy += 12;
+  const list = timeline.scoreEvents.slice(0, 26);
+  for (const e of list) {
+    if (yy > y + h - 16) break;
+    const c = CAT_COLOR[e.category] || INK_SOFT;
+    g.fillStyle = c;
+    g.fillRect(x + 20, yy + 3, 3, 9);
+    g.font = '600 10.5px ' + FONT_MONO;
+    g.fillStyle = INK_SOFT;
+    g.textAlign = 'left';
+    g.fillText(f2(e.t) + 's', x + 30, yy + 11);
+    g.fillStyle = INK;
+    g.font = '700 10.5px ' + FONT_DISP;
+    g.letterSpacing = '0.5px';
+    g.fillText((e.name || e.kind).slice(0, 26), x + 76, yy + 11);
+    g.letterSpacing = '0px';
+    g.textAlign = 'right';
+    g.font = '600 10.5px ' + FONT_MONO;
+    g.fillStyle = c;
+    g.fillText('+' + fmt(e.amount), x + w - 20, yy + 11);
+    g.textAlign = 'left';
+    yy += 14;
+  }
+  g.restore();
+}
+
+// --- panel B: the breakdown ----------------------------------------------------
+
+function drawBreakdown() {
+  header('per-category totals, the drift payoff curve, exactness over 10 000 events');
+  drawCategoryBars(56, 84, 734, 470);
+  drawDriftCurve(822, 84, 722, 316);
+  drawExactness(822, 414, 352, 140);
+  drawAwards(1192, 414, 352, 140);
+  drawAssertions(56, 570, 1488, 314);
+}
+
+function drawCategoryBars(x, y, w, h) {
+  panel(x, y, w, h, 'breakdown() — banked points by category', HEX.popLime);
+  const bd = timeline.bd;
+  const px = x + 132, pw = w - 232;
+  let maxV = 1;
+  for (const k of SCORE_CATEGORIES) maxV = Math.max(maxV, bd.categories[k] + bd.pending[k]);
+  const step = niceStep(maxV, 4);
+  const top = Math.ceil(maxV / step) * step;
+
+  const rowH = (h - 84) / SCORE_CATEGORIES.length;
+  g.save();
+  g.strokeStyle = 'rgba(77,68,104,0.13)';
+  g.font = '500 9.5px ' + FONT_MONO;
+  g.fillStyle = INK_SOFT;
+  g.textAlign = 'center';
+  for (let v = 0; v <= top + 1e-6; v += step) {
+    const xx = Math.round(px + (v / top) * pw) + 0.5;
+    g.beginPath(); g.moveTo(xx, y + 40); g.lineTo(xx, y + h - 34); g.stroke();
+    g.fillText(v >= 1000 ? (v / 1000) + 'k' : String(v), xx, y + h - 22);
+  }
+  g.restore();
+
+  for (let i = 0; i < SCORE_CATEGORIES.length; i++) {
+    const k = SCORE_CATEGORIES[i];
+    const v = bd.categories[k];
+    const yy = y + 46 + i * rowH;
+    const bh = Math.min(rowH - 9, 20);
+    const bw = Math.max(v > 0 ? 3 : 0, (v / top) * pw);
+
+    g.save();
+    g.font = '600 11px ' + FONT_UI;
+    g.fillStyle = v > 0 ? INK : 'rgba(77,68,104,0.45)';
+    g.textAlign = 'right';
+    g.textBaseline = 'middle';
+    g.letterSpacing = '0.8px';
+    g.fillText(CAT_LABEL[k], px - 12, yy + bh / 2);
+    g.letterSpacing = '0px';
+
+    // rail
+    g.fillStyle = 'rgba(239,224,196,0.7)';
+    roundRect(px, yy, pw, bh, 3); g.fill();
+
+    if (bw > 0) {
+      const c = CAT_COLOR[k];
+      const grd = g.createLinearGradient(px, yy, px + bw, yy + bh);
+      grd.addColorStop(0, c);
+      grd.addColorStop(1, shade(c, -0.22));
+      g.fillStyle = grd;
+      roundRect(px, yy, bw, bh, 3); g.fill();
+      g.strokeStyle = 'rgba(42,36,64,0.28)';
+      g.lineWidth = 1;
+      roundRect(px + 0.5, yy + 0.5, bw - 1, bh - 1, 3); g.stroke();
+    }
+
+    g.font = '700 12.5px ' + FONT_DISP;
+    g.fillStyle = v > 0 ? INK : 'rgba(77,68,104,0.4)';
+    g.textAlign = 'left';
+    g.fillText(fmt(v), px + bw + 9, yy + bh / 2);
+    g.font = '500 9.5px ' + FONT_MONO;
+    g.fillStyle = INK_SOFT;
+    g.fillText('×' + bd.counts[k], px + bw + 9 + g.measureText(fmt(v)).width + 26, yy + bh / 2 + 0.5);
+    g.restore();
+  }
+
+  g.save();
+  g.font = '600 11px ' + FONT_MONO;
+  g.fillStyle = bd.categorySum === bd.banked ? HEX.grassDeep : BAD;
+  g.textAlign = 'left';
+  g.fillText(`Σ categories ${fmt(bd.categorySum)}  =  banked ${fmt(bd.banked)}`, x + 20, y + h - 22);
+  g.restore();
+}
+
+function shade(hex, amt) {
+  const c = new THREE.Color(hex);
+  const hsl = { h: 0, s: 0, l: 0 };
+  c.getHSL(hsl);
+  // Darkening shifts the hue cool and the lightness down — the painted look.
+  c.setHSL(hsl.h + (amt < 0 ? -0.03 : 0.02), Math.min(1, hsl.s * 1.05),
+    clamp01(hsl.l + amt));
+  return '#' + c.getHexString();
+}
+
+function drawDriftCurve(x, y, w, h) {
+  panel(x, y, w, h, 'drift payoff × slip angle — peaks at 35–45°, dies past 60°', RISK);
+  const px = x + 56, py = y + 44, pw = w - 88, ph = h - 84;
+  const sx = (d) => px + (d / CURVE_MAX) * pw;
+  const sy = (v) => py + ph - v * ph;
+
+  // the intended peak band
+  g.save();
+  const bandG = g.createLinearGradient(sx(35), 0, sx(45), 0);
+  bandG.addColorStop(0, 'rgba(255,210,63,0.10)');
+  bandG.addColorStop(0.5, 'rgba(255,210,63,0.30)');
+  bandG.addColorStop(1, 'rgba(255,210,63,0.10)');
+  g.fillStyle = bandG;
+  g.fillRect(sx(35), py, sx(45) - sx(35), ph);
+  g.strokeStyle = 'rgba(240,192,90,0.8)';
+  g.lineWidth = 1;
+  g.setLineDash([3, 3]);
+  g.beginPath(); g.moveTo(sx(35) + 0.5, py); g.lineTo(sx(35) + 0.5, py + ph); g.stroke();
+  g.beginPath(); g.moveTo(sx(45) + 0.5, py); g.lineTo(sx(45) + 0.5, py + ph); g.stroke();
+  g.setLineDash([]);
+  g.restore();
+
+  // "spin zone" — has to be visibly worthless
+  g.save();
+  g.fillStyle = 'rgba(239,63,82,0.07)';
+  g.fillRect(sx(90), py, sx(CURVE_MAX) - sx(90), ph);
+  g.font = '600 10px ' + FONT_UI;
+  g.fillStyle = 'rgba(239,63,82,0.75)';
+  g.textAlign = 'center';
+  g.letterSpacing = '1px';
+  g.fillText('SPIN ZONE', (sx(90) + sx(CURVE_MAX)) / 2, py + 16);
+  g.letterSpacing = '0px';
+  g.restore();
+
+  // grid
+  g.save();
+  g.strokeStyle = 'rgba(77,68,104,0.13)';
+  g.font = '500 9.5px ' + FONT_MONO;
+  g.fillStyle = INK_SOFT;
+  g.textAlign = 'right';
+  g.textBaseline = 'middle';
+  for (let v = 0; v <= 1.001; v += 0.25) {
+    const yy = Math.round(sy(v)) + 0.5;
+    g.beginPath(); g.moveTo(px, yy); g.lineTo(px + pw, yy); g.stroke();
+    g.fillText(v.toFixed(2), px - 8, yy);
+  }
+  g.textAlign = 'center';
+  g.textBaseline = 'top';
+  for (let d = 0; d <= CURVE_MAX; d += 15) {
+    const xx = Math.round(sx(d)) + 0.5;
+    g.beginPath(); g.moveTo(xx, py + ph); g.lineTo(xx, py + ph + 4); g.stroke();
+    g.fillText(d + '°', xx, py + ph + 8);
+  }
+  g.restore();
+
+  // curve + fill
+  g.save();
+  g.beginPath();
+  g.moveTo(sx(0), sy(0));
+  for (const c of curve) g.lineTo(sx(c.d), sy(c.v));
+  g.lineTo(sx(CURVE_MAX), sy(0));
+  g.closePath();
+  const cg = g.createLinearGradient(0, py, 0, py + ph);
+  cg.addColorStop(0, 'rgba(255,79,154,0.42)');
+  cg.addColorStop(1, 'rgba(139,92,246,0.12)');
+  g.fillStyle = cg;
+  g.fill();
+  g.strokeStyle = RISK;
+  g.lineWidth = 2.6;
+  g.lineJoin = 'round';
+  g.beginPath();
+  for (let i = 0; i < curve.length; i++) {
+    const xx = sx(curve[i].d), yy = sy(curve[i].v);
+    if (i === 0) g.moveTo(xx, yy); else g.lineTo(xx, yy);
+  }
+  g.stroke();
+  g.restore();
+
+  // peak marker
+  g.save();
+  const pxk = sx(curvePeakDeg), pyk = sy(curvePeak);
+  g.strokeStyle = HEX.inkDark;
+  g.lineWidth = 1.3;
+  g.setLineDash([2, 3]);
+  g.beginPath(); g.moveTo(pxk, pyk); g.lineTo(pxk, py + ph); g.stroke();
+  g.setLineDash([]);
+  g.fillStyle = GOLD;
+  g.beginPath(); g.arc(pxk, pyk, 5, 0, Math.PI * 2); g.fill();
+  g.strokeStyle = INK; g.lineWidth = 1.6; g.stroke();
+  g.font = '700 12px ' + FONT_DISP;
+  g.fillStyle = INK;
+  g.textAlign = 'center';
+  g.letterSpacing = '0.8px';
+  g.fillText('PEAK ' + f2(curvePeakDeg) + '°', pxk, pyk - 12);
+  g.letterSpacing = '0px';
+  g.restore();
+
+  // callouts at the interesting angles
+  g.save();
+  g.font = '600 9.5px ' + FONT_MONO;
+  g.textAlign = 'center';
+  for (const d of [20, 60, 90, 120]) {
+    const v = driftAngleFactor(d);
+    const xx = sx(d), yy = sy(v);
+    g.fillStyle = HEX.waterDeep;
+    g.beginPath(); g.arc(xx, yy, 3, 0, Math.PI * 2); g.fill();
+    g.fillStyle = INK_SOFT;
+    g.fillText(f2(v), xx, yy - 8);
+  }
+  g.restore();
+
+  g.save();
+  g.font = '500 10px ' + FONT_UI;
+  g.fillStyle = INK_SOFT;
+  g.textAlign = 'left';
+  g.fillText('payoff × 1.0', px + 4, py + 12);
+  g.textAlign = 'right';
+  g.fillText('slip angle', px + pw, py + ph + 22);
+  g.restore();
+}
+
+function drawExactness(x, y, w, h) {
+  panel(x, y, w, h, '10 000 events — exactness', HEX.waterMid);
+  const ok = bulkA.sum === BigInt(bulkA.sys.awarded);
+  const rows = [
+    ['score events', fmt(bulkA.count)],
+    ['Σ event amounts (BigInt)', bulkA.sum.toString()],
+    ['ledger total', fmt(bulkA.sys.awarded)],
+    ['banked + risk + lost', fmt(bulkA.sys.banked + bulkA.sys.atRisk + bulkA.sys.lost)],
+    ['Σ categories = banked', fmt(bulkA.catSum) + ' / ' + fmt(bulkA.sys.banked)],
+    ['re-run, same seed', fmt(bulkB.sys.awarded)],
+  ];
+  g.save();
+  g.textBaseline = 'middle';
+  for (let i = 0; i < rows.length; i++) {
+    const yy = y + 46 + i * 16;
+    g.font = '500 10px ' + FONT_UI;
+    g.fillStyle = INK_SOFT;
+    g.textAlign = 'left';
+    g.fillText(rows[i][0], x + 18, yy);
+    g.font = '600 11px ' + FONT_MONO;
+    g.fillStyle = ok ? INK : BAD;
+    g.textAlign = 'right';
+    g.fillText(rows[i][1], x + w - 18, yy);
+  }
+  g.restore();
+}
+
+function drawAwards(x, y, w, h) {
+  panel(x, y, w, h, 'named awards earned', HEX.sunsetMagenta);
+  const list = timeline.bd.awards;
+  g.save();
+  let cx = x + 16, cy = y + 40;
+  g.textBaseline = 'middle';
+  for (const a of list) {
+    g.font = '700 10px ' + FONT_DISP;
+    g.letterSpacing = '1px';
+    const tw = g.measureText(a.name).width + 18;
+    if (cx + tw > x + w - 14) { cx = x + 16; cy += 24; }
+    if (cy > y + h - 14) break;
+    const tier = Math.min(5, Math.max(1, a.tier));
+    const col = [HEX.leafMid, HEX.popCyan, HEX.popViolet, HEX.popMagenta, HEX.popYellow][tier - 1];
+    g.save();
+    g.translate(cx + tw / 2, cy);
+    g.rotate((((a.at * 97) % 7) - 3) * 0.004);
+    g.globalAlpha = 0.14;
+    g.fillStyle = col;
+    roundRect(-tw / 2, -9, tw, 18, 3); g.fill();
+    g.globalAlpha = 0.9;
+    g.strokeStyle = col;
+    g.lineWidth = 1.3;
+    roundRect(-tw / 2 + 0.5, -8.5, tw - 1, 17, 3); g.stroke();
+    g.globalAlpha = 1;
+    g.fillStyle = shade(col, -0.28);
+    g.textAlign = 'center';
+    g.fillText(a.name, 0, 0.5);
+    g.restore();
+    g.letterSpacing = '0px';
+    cx += tw + 7;
+  }
+  g.restore();
+}
+
+function drawAssertions(x, y, w, h) {
+  panel(x, y, w, h, `assertions — ${passCount} passed, ${failCount} failed`,
+    failCount ? BAD : GOOD);
+  const cols = 3;
+  const colW = (w - 40) / cols;
+  const perCol = Math.ceil(results.length / cols);
+  g.save();
+  g.textBaseline = 'middle';
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    const col = Math.floor(i / perCol);
+    const row = i % perCol;
+    const rx = x + 20 + col * colW;
+    const ry = y + 46 + row * 26;
+    if (ry > y + h - 8) continue;
+
+    g.fillStyle = r.pass ? 'rgba(87,160,74,0.16)' : 'rgba(239,63,82,0.2)';
+    roundRect(rx, ry - 10, 15, 15, 3); g.fill();
+    g.strokeStyle = r.pass ? GOOD : BAD;
+    g.lineWidth = 1.2;
+    roundRect(rx + 0.5, ry - 9.5, 14, 14, 3); g.stroke();
+    if (r.pass) {
+      g.beginPath();
+      g.moveTo(rx + 3.6, ry - 2.4); g.lineTo(rx + 6.4, ry + 1.2); g.lineTo(rx + 11.6, ry - 6);
+      g.strokeStyle = HEX.grassDeep; g.lineWidth = 1.9; g.lineCap = 'round';
+      g.stroke();
+    } else {
+      g.beginPath();
+      g.moveTo(rx + 4, ry - 6); g.lineTo(rx + 11, ry + 1);
+      g.moveTo(rx + 11, ry - 6); g.lineTo(rx + 4, ry + 1);
+      g.strokeStyle = BAD; g.lineWidth = 1.9; g.lineCap = 'round';
+      g.stroke();
+    }
+
+    g.font = '600 11px ' + FONT_UI;
+    g.fillStyle = r.pass ? INK : BAD;
+    g.textAlign = 'left';
+    let label = r.label;
+    while (g.measureText(label).width > colW - 34 && label.length > 8) {
+      label = label.slice(0, -2);
+    }
+    g.fillText(label, rx + 22, ry - 3.5);
+    g.font = '500 9.5px ' + FONT_MONO;
+    g.fillStyle = 'rgba(77,68,104,0.8)';
+    let d = r.detail;
+    while (g.measureText(d).width > colW - 36 && d.length > 6) d = d.slice(0, -2);
+    g.fillText(d, rx + 22, ry + 8);
+  }
+  g.restore();
+}
+
+// ===========================================================================
+// 5. result + capture
+// ===========================================================================
+
+window.__TEST_RESULT__ = {
+  name: 'scoring',
+  pass: failCount === 0,
+  passed: passCount,
+  failed: failCount,
+  total: results.length,
+  failures: results.filter((r) => !r.pass).map((r) => `${r.label} — ${r.detail}`),
+  timeline: {
+    score: timeline.sys.score,
+    banked: timeline.sys.banked,
+    lost: timeline.sys.lost,
+    awarded: timeline.sys.awarded,
+    peakMultiplier: timeline.bd.peakMultiplier,
+    longestCombo: timeline.bd.longestCombo,
+    awards: timeline.bd.awards.map((a) => a.name),
+    categories: timeline.bd.categories,
+  },
+  bulk: {
+    events: bulkA.count,
+    awarded: bulkA.sys.awarded,
+    eventSum: bulkA.sum.toString(),
+    banked: bulkA.sys.banked,
+    lost: bulkA.sys.lost,
+  },
+  drift: { peakDeg: curvePeakDeg, peak: curvePeak, at90: v90, at120: v120 },
+};
+
+if (failCount) {
+  console.warn('[scoring] failing assertions:\n' +
+    window.__TEST_RESULT__.failures.join('\n'));
+}
+
+let view = 'combo';
+
+function render() {
+  g.setTransform(DPR, 0, 0, DPR, 0, 0);
+  background();
+  if (view === 'combo') drawCombo(); else drawBreakdown();
+}
+
+if (!CAPTURE.enabled) {
+  const pre = document.createElement('pre');
+  pre.style.cssText =
+    'position:fixed;left:8px;bottom:8px;z-index:20;margin:0;padding:6px 10px;' +
+    'font:11px ' + FONT_MONO + ';color:#fdf6e6;background:#2a2440cc;border-radius:4px;' +
+    'pointer-events:none';
+  pre.textContent = `scoring: ${passCount}/${results.length} pass` +
+    (failCount ? `\n${window.__TEST_RESULT__.failures.join('\n')}` : '') +
+    '\n[1] timeline   [2] breakdown   (or click)';
+  document.body.appendChild(pre);
+  const swap = () => { view = view === 'combo' ? 'breakdown' : 'combo'; render(); };
+  canvas.addEventListener('pointerdown', swap);
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Digit1') { view = 'combo'; render(); }
+    if (e.code === 'Digit2') { view = 'breakdown'; render(); }
+  });
+  window.addEventListener('resize', render);
+  render();
+} else {
+  const banner = captureBanner('capturing scoring diagnostic…');
+  runCaptureSequence({
+    canvas,
+    prefix: 'score_',
+    shots: {
+      combo: { warmup: 2, setup() { view = 'combo'; } },
+      breakdown: { warmup: 2, setup() { view = 'breakdown'; } },
+    },
+    setup: async (name, shot) => { if (shot.setup) shot.setup(); },
+    step: () => {},
+    render,
+  }).then((r) => {
+    banner.textContent = `done: scoring — ${passCount}/${results.length} pass, ${r.errorCount} error(s)`;
+  });
+}
+
+window.__SCORING__ = { timeline, decay, crash, bulkA, results };
+</script>
+</body>
+</html>

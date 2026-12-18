@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>H01 cliffside root-cause probe (agent h01)</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>html,body{margin:0;background:#1a1730;color:#fdf6e6;font:12px/1.4 ui-monospace,Menlo,monospace}#log{padding:10px;white-space:pre-wrap}</style>
+</head>
+<body>
+<canvas id="cv" width="600" height="160"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+/**
+ * READ-ONLY diagnostic probe for the H01 "Cliffside Reach" edge-gap defect.
+ * Touches nothing; only reads the built world's internals.
+ */
+import * as THREE from 'three';
+import { World, makeHit } from '../src/world/world.js';
+import { HEX, SURFACE } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'h01';
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+
+const hit = makeHit();
+const SURF_NAME = Object.fromEntries(Object.entries(SURFACE).map(([k, v]) => [v, k]));
+const r2 = (v) => (v === null || v === undefined || !isFinite(v)) ? v : +(+v).toFixed(2);
+const r3 = (v) => (v === null || v === undefined || !isFinite(v)) ? v : +(+v).toFixed(3);
+
+function layerOf(h) {
+  const o = h.object;
+  if (!o) return 'heightfield';
+  if (typeof o.name === 'string' && o.name.startsWith('road:')) return o.name;
+  const cn = (o.constructor && o.constructor.name) || 'unknown';
+  if (cn === 'TerrainSystem') return 'terrainCell';
+  if (typeof o.name === 'string' && o.name) return cn + ':' + o.name;
+  return cn;
+}
+
+/** shortest planar distance from (x,z) to an edge's baked centreline */
+function distToEdge(be, x, z) {
+  let best = Infinity, bs = 0;
+  for (let i = 0; i < be.n - 1; i++) {
+    const ax = be.px[i], az = be.pz[i], bx = be.px[i + 1], bz = be.pz[i + 1];
+    const dx = bx - ax, dz = bz - az;
+    const L2 = dx * dx + dz * dz || 1e-9;
+    let t = ((x - ax) * dx + (z - az) * dz) / L2;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const px = ax + dx * t, pz = az + dz * t;
+    const d = Math.hypot(x - px, z - pz);
+    if (d < best) { best = d; bs = (i + t) * be.ds; }
+  }
+  return { d: best, s: bs };
+}
+
+async function run() {
+  say('building world…');
+  const gl = document.createElement('canvas');
+  let renderer = null;
+  try { renderer = new THREE.WebGLRenderer({ canvas: gl, powerPreference: 'low-power' }); } catch {}
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+  Settings.set('quality', 'medium');
+  const world = new World({ scene, renderer, camera, seed: 'sunset-runners', quality: 'medium' });
+  await world.build(() => {});
+  say('built. missing: ' + (world.missing.join(', ') || 'none'));
+
+  const net = world.network, roads = world.roads, hf = world.heightfield;
+  const R = {
+    name: 'h01probe_' + LABEL,
+    settle: {
+      passes: roads.stats.settlePasses, residual: roads.stats.residual,
+      widenedEdges: roads.stats.widenedEdges || 0, carvedEdges: roads.stats.carvedEdges,
+    },
+    hfGrid: { n: hf.n, cell: r3(hf.cell), half: hf.half },
+    edges: {}, gapRank: [], tightEdges: [], widened: [],
+    focus: {}, errors,
+  };
+
+  // ---------------------------------------------------------------- per-edge
+  const FR = {};
+  for (const be of net.edges) {
+    const g = be.geo;
+    let maxExtra = 0, maxExtraAt = 0;
+    if (be._extra) for (let i = 0; i < be._extra.length; i++) {
+      if (be._extra[i] > maxExtra) { maxExtra = be._extra[i]; maxExtraAt = i * be.ds; }
+    }
+    const rec = {
+      id: be.id, name: be.name, kind: be.kind, width: be.width,
+      hw: r2(g.hw), shelf: r2(g.shelf), shoulder: r2(g.shoulder), apron: r2(g.apron),
+      carvePad: r2(g.carvePad), carveBlend: r2(g.carveBlend),
+      tight: !!g.tight, elevated: !!g.elevated, widened: g._widened || 0,
+      residual: r3(g._residual), maxExtra: r2(maxExtra), maxExtraAt: r2(maxExtraAt),
+      length: r2(be.length), ds: r3(be.ds), n: be.n,
+      trimA: r2(be.trimA), trimB: r2(be.trimB),
+      corridorHalf: r2(g.shelf + g.shoulder + g.carvePad),
+      maxGap: 0, maxGapAt: null, maxGapSide: 0,
+      gapOver25: 0, gapOver100: 0, gapSamples: 0,
+      maxCut: 0, maxFill: 0,
+    };
+    // dense edge-gap sweep, exactly _scanSeams' formula but every 0.5 m
+    if (!g.elevated) {
+      const s0 = be.trimA, s1 = be.length - be.trimB;
+      for (let s = s0; s <= s1; s += 0.5) {
+        roads._frame(be, s, FR);
+        const cy = roads._carveY(be, FR);
+        const nat = hf._landform(FR.x, FR.z);
+        if (nat - cy > rec.maxCut) rec.maxCut = nat - cy;
+        if (cy - nat > rec.maxFill) rec.maxFill = cy - nat;
+        for (const sgn of [-1, 1]) {
+          const shelfY = roads._shelfY(be, FR, sgn);
+          const terr = hf.height(FR.x + FR.rx * sgn * g.shelf, FR.z + FR.rz * sgn * g.shelf);
+          const lip = terr - shelfY;
+          rec.gapSamples++;
+          if (lip > 0.25) rec.gapOver25++;
+          if (lip > 1.0) rec.gapOver100++;
+          if (lip > rec.maxGap) {
+            rec.maxGap = lip; rec.maxGapSide = sgn;
+            rec.maxGapAt = { s: r2(s), x: r2(FR.x), z: r2(FR.z), y: r2(FR.y) };
+          }
+        }
+      }
+    }
+    rec.maxGap = r3(rec.maxGap); rec.maxCut = r2(rec.maxCut); rec.maxFill = r2(rec.maxFill);
+    R.edges[be.id] = rec;
+    if (g.tight) R.tightEdges.push(be.id);
+    if (g._widened) R.widened.push(be.id + 'x' + g._widened);
+  }
+  R.gapRank = Object.values(R.edges)
+    .filter((e) => !e.elevated)
+    .sort((a, b) => b.maxGap - a.maxGap).slice(0, 20)
+    .map((e) => [e.id, e.name, e.maxGap, e.maxGapSide, e.gapOver25, e.gapOver100,
+      e.residual, e.widened, e.tight ? 'TIGHT' : '', e.maxExtra, e.maxCut]);
+
+  // ------------------------------------------------------- focused transects
+  const FOCUS = [
+    { id: 'H01', ss: [169.65, 100, 130, 150, 190, 210, 240, 270] },
+    { id: 'H04', ss: null },
+    { id: 'T01', ss: null },
+  ];
+  for (const F of FOCUS) {
+    const be = net.edgeById.get(F.id);
+    if (!be) continue;
+    const g = be.geo;
+    const rec = R.edges[F.id];
+    const stations = F.ss ? F.ss.slice() : [];
+    if (rec.maxGapAt) stations.unshift(rec.maxGapAt.s);
+    const fo = { id: F.id, ctrl: be.ctrl || null, from: be.a && be.a.id, to: be.b && be.b.id,
+      guardrail: be.guardrail, transects: [], profile: [] };
+
+    // longitudinal profile: road y, natural landform y, carve target, gap both sides
+    const s1 = be.length - be.trimB;
+    for (let s = be.trimA; s <= s1; s += 5) {
+      roads._frame(be, s, FR);
+      const o = {
+        s: r2(s), x: r2(FR.x), z: r2(FR.z), y: r2(FR.y),
+        nat: r2(hf._landform(FR.x, FR.z)),
+        carveY: r2(roads._carveY(be, FR)),
+        extra: r2(be._extra ? be._extra[Math.min(be.n - 1, Math.round(s / be.ds))] : 0),
+        gapL: r2(hf.height(FR.x - FR.rx * g.shelf, FR.z - FR.rz * g.shelf) - roads._shelfY(be, FR, -1)),
+        gapR: r2(hf.height(FR.x + FR.rx * g.shelf, FR.z + FR.rz * g.shelf) - roads._shelfY(be, FR, 1)),
+      };
+      fo.profile.push(o);
+    }
+
+    for (const s of stations) {
+      if (s === null || s === undefined) continue;
+      roads._frame(be, Math.min(Math.max(s, 0), be.length - 1e-4), FR);
+      const T = {
+        s: r2(s), x: r2(FR.x), z: r2(FR.z), y: r2(FR.y),
+        tangent: [r3(FR.tx), r3(FR.tz)], right: [r3(FR.rx), r3(FR.rz)],
+        bank: r3(FR.bank), grade: r3(FR.grade), curv: r3(FR.curv),
+        carveY: r2(roads._carveY(be, FR)),
+        row: [],
+      };
+      // lateral transect: u from -46 .. +46
+      for (let u = -46; u <= 46.001; u += 1) {
+        const px = FR.x + FR.rx * u, pz = FR.z + FR.rz * u;
+        const baked = hf.height(px, pz);
+        const nat = hf._landform(px, pz);
+        const road = Math.abs(u) <= g.hw ? roads._surfaceY(be, FR, u) : null;
+        // nearest grid node carve state
+        const gi = Math.round((px + hf.half) / hf.cell), gk = Math.round((pz + hf.half) / hf.cell);
+        const idx = gk * hf.n + gi;
+        const cw = hf._cw[idx], csw = hf._csw[idx], csy = hf._csy[idx];
+        T.row.push({
+          u: r2(u), h: r2(baked), nat: r2(nat), road: road === null ? null : r2(road),
+          base: r2(hf._base[idx]), node: r2(hf._h[idx]),
+          w: r3(cw), tgt: csw > 1e-6 ? r2(csy / csw) : null, nCarve: r2(csw),
+        });
+      }
+      // which OTHER edges reach this point
+      T.neighbours = [];
+      for (const oe of net.edges) {
+        if (oe.id === be.id) continue;
+        const dd = distToEdge(oe, FR.x, FR.z);
+        if (dd.d > 120) continue;
+        const og = oe.geo;
+        const reach = og.elevated ? 0 : (og.shelf + og.shoulder + og.carvePad) +
+          Math.max(0.5, og.carveBlend);
+        T.neighbours.push({ id: oe.id, name: oe.name, d: r2(dd.d), s: r2(dd.s),
+          elevated: !!og.elevated, corridorHalf: r2(og.shelf + og.shoulder + og.carvePad),
+          reachMax: r2(reach), overlaps: dd.d < reach });
+      }
+      T.neighbours.sort((a, b) => a.d - b.d);
+      T.neighbours = T.neighbours.slice(0, 8);
+
+      // what a wheel actually hits across the carriageway here
+      T.rays = [];
+      for (let u = -g.hw - 4; u <= g.hw + 4.001; u += 1) {
+        const px = FR.x + FR.rx * u, pz = FR.z + FR.rz * u;
+        const ok = world.raycastDown(px, FR.y + 1.2, pz, 14, hit);
+        T.rays.push({ u: r2(u), hit: ok, y: ok ? r2(hit.point.y) : null,
+          surf: ok ? SURF_NAME[hit.surface] : null, layer: ok ? layerOf(hit) : null });
+      }
+      fo.transects.push(T);
+    }
+    R.focus[F.id] = fo;
+  }
+
+  // --------------------------------------- the c_w1 junction spike (-669,-143)
+  {
+    const J = { note: 'wheel-track spike near node c_w1', pts: [] };
+    const be = net.edgeById.get('H01');
+    const g = be.geo;
+    for (let s = 0; s <= 30; s += 0.5) {
+      roads._frame(be, s, FR);
+      const row = { s: r2(s), x: r2(FR.x), z: r2(FR.z), y: r2(FR.y), hits: [] };
+      for (const lat of [-0.35, 0, 0.35]) {
+        const u = lat * be.width;
+        const px = FR.x + FR.rx * u, pz = FR.z + FR.rz * u;
+        const ok = world.raycastDown(px, FR.y + 1.2, pz, 14, hit);
+        row.hits.push({ u: r2(u), y: ok ? r2(hit.point.y) : null,
+          layer: ok ? layerOf(hit) : null, surf: ok ? SURF_NAME[hit.surface] : null,
+          road: r2(roads._surfaceY(be, FR, u)), terr: r2(hf.height(px, pz)) });
+      }
+      J.pts.push(row);
+    }
+    R.junction_c_w1 = J;
+    const nd = net.nodes.get('c_w1');
+    R.node_c_w1 = nd ? { degree: nd.degree, edges: nd.edges.map((l) => l.edge.id) } : null;
+  }
+
+  say('settle ' + JSON.stringify(R.settle));
+  say('gapRank ' + JSON.stringify(R.gapRank.slice(0, 8)));
+  say('tight ' + JSON.stringify(R.tightEdges));
+  say('widened ' + JSON.stringify(R.widened));
+
+  const cv = document.getElementById('cv');
+  const g2 = cv.getContext('2d');
+  g2.fillStyle = HEX.inkDark; g2.fillRect(0, 0, cv.width, cv.height);
+  g2.fillStyle = HEX.popYellow; g2.font = '18px monospace';
+  g2.fillText('h01probe ' + LABEL, 12, 40);
+  g2.fillText('H01 maxGap ' + R.edges.H01.maxGap + ' m', 12, 70);
+  window.__TEST_RESULT__ = R;
+  await postCanvas(cv, 'h01probe_' + LABEL);
+  await postReport(R);
+  window.__CAPTURE_DONE__ = true;
+  say('DONE');
+}
+
+run().catch(async (err) => {
+  say('FATAL ' + (err && err.stack || err));
+  await postReport({ name: 'h01probe_' + LABEL, fatal: String(err && err.stack || err) });
+  window.__CAPTURE_DONE__ = true;
+});
+</script>
+</body>
+</html>

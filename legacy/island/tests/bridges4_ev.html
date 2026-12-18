@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>bridge auditor pass 4</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>html,body{margin:0;background:#1a1730;color:#fdf6e6;font:12px/1.45 ui-monospace,Menlo,monospace}#log{padding:12px;white-space:pre-wrap}</style>
+</head>
+<body>
+<canvas id="cv" width="600" height="200"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+import * as THREE from 'three';
+import { World, makeHit } from '../src/world/world.js';
+import { SURFACE } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+
+const LABEL = new URLSearchParams(location.search).get('label') || 'ev4';
+const logEl = document.getElementById('log');
+const say = (s) => { logEl.textContent += '\n' + s; console.log(s); };
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+const SURF_NAME = Object.fromEntries(Object.entries(SURFACE).map(([k, v]) => [v, k]));
+const hit = makeHit();
+const r2 = (v) => +(+v).toFixed(2);
+
+async function run() {
+  const gl = document.createElement('canvas');
+  let renderer = null;
+  try { renderer = new THREE.WebGLRenderer({ canvas: gl, powerPreference: 'low-power' }); } catch {}
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+  Settings.set('quality', 'medium');
+  const world = new World({ scene, renderer, camera, seed: 'sunset-runners', quality: 'medium' });
+  await world.build(() => {});
+  const net = world.network, roads = world.roads, hf = world.heightfield;
+  const rep = { name: 'bridges4_' + LABEL, pass: 0, fail: 0, failures: [], errors, out: {} };
+
+  // what is under a deck / beside it?
+  const scan = (id, lats) => {
+    const e = net.edgeById.get(id);
+    const rows = [];
+    for (let s = 10; s < e.length - 10; s += 5) {
+      const f = roads._frame(e, s, {});
+      const deck = roads._surfaceY(e, f, 0);
+      const row = { s: r2(s), deck: r2(deck), hits: [] };
+      for (const u of lats) {
+        const x = f.x + f.rx * u, z = f.z + f.rz * u;
+        // start just under the deck soffit so we never hit the deck itself
+        const top = deck - 1.6;
+        let o = 'MISS', y = null, sf = '';
+        if (world.raycastDown(x, top, z, 40, hit, 0.02)) { o = (hit.object && hit.object.name) || 'hf/collider'; y = r2(hit.point.y); sf = SURF_NAME[hit.surface] || hit.surface; }
+        row.hits.push([u, y, o, sf, r2(hf.height(x, z))]);
+      }
+      rows.push(row);
+    }
+    return rows;
+  };
+  rep.out.underK06 = scan('K06', [0, -10, 10, -22, 22]);
+  rep.out.underK08 = scan('K08', [0, -10, 10]);
+  rep.out.underH05 = scan('H05', [0, -20, 20]);
+
+  // R07 profile near c_be (tallest boundary point at that abutment)
+  const prof = {};
+  for (const id of ['R07', 'H06', 'H05', 'B01']) {
+    const e = net.edgeById.get(id);
+    const rows = [];
+    for (let s = Math.max(0, e.length - 40); s <= e.length; s += 2) {
+      const f = roads._frame(e, s, {});
+      rows.push([r2(e.length - s), r2(roads._surfaceY(e, f, 0)), r2(f.grade), r2(hf.height(f.x, f.z))]);
+    }
+    prof[id] = { length: r2(e.length), a: e.a.id, b: e.b.id, kind: e.kind,
+      maxGrade: e.maxGrade, hardGrade: e.hardGrade, maxGradeActual: r2(e.maxGradeActual), lastRows: rows };
+  }
+  rep.out.tailProfiles = prof;
+
+  // grade break in degrees at each abutment, against every neighbour
+  const brk = {};
+  for (const id of ['H05', 'B01', 'R01', 'K06', 'K08']) {
+    const e = net.edgeById.get(id);
+    const o = {};
+    for (const [tag, node] of [['A', e.a], ['B', e.b]]) {
+      const gb = tag === 'A' ? (e.py[1] - e.py[0]) / e.ds : -(e.py[e.n - 1] - e.py[e.n - 2]) / e.ds;
+      const list = [];
+      for (const l of node.edges) {
+        if (l.edge === e) continue;
+        const go = l.atStart ? (l.edge.py[1] - l.edge.py[0]) / l.edge.ds
+          : -(l.edge.py[l.edge.n - 1] - l.edge.py[l.edge.n - 2]) / l.edge.ds;
+        // driving IN along the neighbour then OUT along the bridge:
+        const breakPts = gb - (-go);
+        list.push({ via: l.edge.id, inGrade: r2(-go), outGrade: r2(gb),
+          breakPct: r2(breakPts * 100), breakDeg: r2((Math.atan(gb) - Math.atan(-go)) * 57.2958) });
+      }
+      o[tag] = { node: node.id, bridgeOutGrade: r2(gb), neighbours: list };
+    }
+    brk[id] = o;
+  }
+  rep.out.gradeBreaks = brk;
+
+  window.__TEST_RESULT__ = rep;
+  const cv = document.getElementById('cv');
+  const g2 = cv.getContext('2d');
+  g2.fillStyle = '#1a1730'; g2.fillRect(0, 0, 600, 200);
+  g2.fillStyle = '#fdf6e6'; g2.font = '16px ui-monospace,monospace';
+  g2.fillText('bridge audit pass4 ' + LABEL, 16, 40);
+  await postCanvas(cv, `bridges4_report_${LABEL}`);
+  await postReport(rep);
+  window.__CAPTURE_DONE__ = true;
+  say('DONE');
+}
+run().catch((err) => {
+  say('FATAL ' + (err && err.stack || err));
+  window.__TEST_RESULT__ = { name: 'bridges4_' + LABEL, pass: 0, fail: 1, failures: ['threw ' + err], errors: [String(err)] };
+  postReport(window.__TEST_RESULT__).then(() => { window.__CAPTURE_DONE__ = true; });
+});
+</script>
+</body>
+</html>

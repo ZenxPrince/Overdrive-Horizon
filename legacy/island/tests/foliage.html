@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>foliage — forest, grass and blossom</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Test bench for src/art/foliage.js.
+ *
+ * Everything here except the FoliageSystem is throwaway scaffolding: a real
+ * Heightfield (so placement is judged against the actual island), a two-ring
+ * terrain mesh, a stub road network with the same `nearest()` contract the real
+ * one will have, a gradient sky and a flat sea. The point is to see the foliage
+ * in a plausible world, and in particular to catch a tree standing in a road.
+ *
+ * Shots:
+ *   forest  pine ridge at golden hour — groves, clearings, contour tree lines
+ *   cherry  a sakura grove with petals in the air
+ *   grass   low camera in tall grass with the gust front crossing
+ *   bamboo  a bamboo stand in the valley
+ *   canopy  under a broadleaf, looking up at the sky through the alpha edge
+ */
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { COL, HEX, TIME_OF_DAY, SURFACE } from '../src/art/palette.js';
+import { Heightfield, ISLAND } from '../src/world/heightfield.js';
+import { FoliageSystem } from '../src/art/foliage.js';
+import { createToonMaterial, updateToonUniforms, TOON_GLOBALS } from '../src/art/toon.js';
+import { Tex } from '../src/core/assets.js';
+import { makeRng, clamp, clamp01, smoothstep } from '../src/core/rng.js';
+
+const PRESET = TIME_OF_DAY.goldenAfternoon;
+const live = {
+  name: PRESET.name,
+  sunDirection: PRESET.sunDirection.clone(),
+  sunColor: PRESET.sunColor.clone(),
+  sunIntensity: PRESET.sunIntensity,
+  hazeColor: PRESET.hazeColor.clone(),
+  hazeDensity: PRESET.hazeDensity,
+  ambientSky: PRESET.ambientSky.clone(),
+  ambientGround: PRESET.ambientGround.clone(),
+  ambientIntensity: PRESET.ambientIntensity,
+  shadowTint: PRESET.shadowTint.clone(),
+};
+
+let hf = null;
+let foliage = null;
+let fine = null;          // high-resolution terrain patch that follows the shot
+let activeShot = 'forest';
+const focus = new THREE.Vector3();
+const carPos = new THREE.Vector3();
+
+// ---------------------------------------------------------------------------
+// Stub road network — same shape as RoadNetwork.nearest() in CONTRACTS.md
+// ---------------------------------------------------------------------------
+
+const ROAD_LINES = [
+  // ridge road, east
+  { w: 12, pts: [[500, -430], [548, -300], [575, -160], [590, -20], [566, 120], [520, 250], [470, 360]] },
+  // valley road, SW to NE
+  { w: 11, pts: [[-250, 400], [-140, 250], [-40, 90], [60, -80], [140, -250], [190, -420]] },
+  // coast road, west and north
+  { w: 12, pts: [[-660, 300], [-700, 90], [-660, -140], [-560, -330], [-380, -470], [-160, -540], [90, -560]] },
+  // town connector
+  { w: 9, pts: [[-560, -60], [-420, -40], [-280, 20], [-150, 90], [-30, 150]] },
+];
+
+const _segs = [];
+for (const line of ROAD_LINES) {
+  for (let i = 0; i < line.pts.length - 1; i++) {
+    const a = line.pts[i], b = line.pts[i + 1];
+    _segs.push({ ax: a[0], az: a[1], bx: b[0], bz: b[1], w: line.w });
+  }
+}
+
+const network = {
+  nearest(x, z, out) {
+    const o = out || {};
+    let best = Infinity, bw = 12, bx = 0, bz = 0;
+    for (let i = 0; i < _segs.length; i++) {
+      const s = _segs[i];
+      const ex = s.bx - s.ax, ez = s.bz - s.az;
+      const l2 = ex * ex + ez * ez;
+      let t = l2 > 1e-9 ? ((x - s.ax) * ex + (z - s.az) * ez) / l2 : 0;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const px = s.ax + ex * t, pz = s.az + ez * t;
+      const d = Math.hypot(x - px, z - pz);
+      if (d < best) { best = d; bw = s.w; bx = px; bz = pz; }
+    }
+    o.edgeId = 0; o.t = 0; o.lateral = best; o.width = bw;
+    o.onRoad = best < bw * 0.5;
+    if (!o.point) o.point = new THREE.Vector3();
+    o.point.set(bx, 0, bz);
+    if (!o.tangent) o.tangent = new THREE.Vector3(1, 0, 0);
+    return o;
+  },
+};
+
+/** A flat painted ribbon so a tree standing in the road is impossible to miss. */
+function buildRoadRibbon(scene) {
+  const pos = [], idx = [], uv = [];
+  let v = 0;
+  for (const line of ROAD_LINES) {
+    const pts = line.pts;
+    const dense = [];
+    // Catmull-ish resample so corners are not mitred spikes.
+    for (let i = 0; i < pts.length - 1; i++) {
+      const steps = 14;
+      for (let s = 0; s < steps; s++) {
+        const t = s / steps;
+        const a = pts[i], b = pts[i + 1];
+        dense.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+      }
+    }
+    dense.push(pts[pts.length - 1]);
+    const start = v;
+    for (let i = 0; i < dense.length; i++) {
+      const p = dense[i];
+      const q = dense[Math.min(i + 1, dense.length - 1)];
+      const r = dense[Math.max(i - 1, 0)];
+      let dx = q[0] - r[0], dz = q[1] - r[1];
+      const l = Math.hypot(dx, dz) || 1;
+      dx /= l; dz /= l;
+      const nx = -dz, nz = dx;
+      const hw = line.w * 0.5;
+      const y0 = hf.height(p[0] - nx * hw, p[1] - nz * hw);
+      const y1 = hf.height(p[0] + nx * hw, p[1] + nz * hw);
+      pos.push(p[0] - nx * hw, Math.max(y0, y1) + 0.12, p[1] - nz * hw);
+      pos.push(p[0] + nx * hw, Math.max(y0, y1) + 0.12, p[1] + nz * hw);
+      uv.push(0, i * 0.35, 1, i * 0.35);
+      v += 2;
+    }
+    for (let i = 0; i < dense.length - 1; i++) {
+      const a = start + i * 2;
+      idx.push(a, a + 1, a + 3, a, a + 3, a + 2);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  const tex = Tex.get('asphalt');
+  tex.repeat.set(1, 1);
+  const m = new THREE.Mesh(g, createToonMaterial({
+    color: COL.asphalt, map: tex, steps: 3, roughness: 0.85, rimStrength: 0.25,
+  }));
+  m.receiveShadow = true;
+  m.name = 'roadStub';
+  scene.add(m);
+  return m;
+}
+
+// ---------------------------------------------------------------------------
+// Terrain scaffolding
+// ---------------------------------------------------------------------------
+
+function surfaceColour(x, z, h, slope, target) {
+  const s = hf.surfaceAt(x, z);
+  if (s === SURFACE.SAND) target.copy(COL.sand);
+  else if (s === SURFACE.STONE) target.copy(COL.rock).lerp(COL.rockDeep, clamp01(slope));
+  else if (s === SURFACE.DIRT) target.copy(COL.earth);
+  else {
+    // Grass gets an altitude ramp plus a slow warm/cool drift: flat green is
+    // the fastest way to make the island look like a toy. The dry-grass lerp is
+    // kept small — pushed further it turns every distant hillside sand-tan and
+    // the foliage loses the green field it is supposed to be sitting in.
+    const t = clamp01(h / 170);
+    target.copy(COL.grassLit).lerp(COL.grassDeep, t * 0.62);
+    target.lerp(COL.grassDry, clamp01(smoothstep(0.30, 0.68, slope)) * 0.16);
+    const drift = clamp01(0.5 + (Math.sin(x * 0.004) * Math.cos(z * 0.0031)) * 0.9);
+    target.lerp(COL.grassMid, drift * 0.45);
+  }
+  return target;
+}
+
+function buildTerrainGrid(size, res, name, bias) {
+  const g = new THREE.PlaneGeometry(size, size, res, res);
+  g.rotateX(-Math.PI / 2);
+  g.setAttribute('color', new THREE.Float32BufferAttribute(
+    new Float32Array(g.attributes.position.count * 3), 3));
+  const tex = Tex.get('grassPainted');
+  const mat = createToonMaterial({
+    color: new THREE.Color(1, 1, 1), map: tex, vertexColors: true,
+    steps: 3, roughness: 0.92, rimStrength: 0.3, hatch: true, hatchAmount: 0.5,
+    // Tree shadows land on this by the hundred. At the stock 0.14 each one is a
+    // near-black indigo hole and a grove reads as a bomb crater; lifting the
+    // floor keeps them as cool violet washes you can still see grass through.
+    shadowDepth: 0.34, shadeDark: 0.66, shadeSat: 1.28, shadeTint: 0.34,
+  });
+  const mesh = new THREE.Mesh(g, mat);
+  mesh.name = name;
+  mesh.userData.bias = bias || 0;
+  mesh.receiveShadow = true;
+  mesh.castShadow = false;
+  return mesh;
+}
+
+const _col = new THREE.Color();
+function refreshTerrain(mesh, cx, cz, size) {
+  const p = mesh.geometry.attributes.position;
+  const c = mesh.geometry.attributes.color;
+  const uvA = mesh.geometry.attributes.uv;
+  const n = p.count;
+  for (let i = 0; i < n; i++) {
+    const x = p.getX(i) + cx;
+    const z = p.getZ(i) + cz;
+    const h = hf.height(x, z);
+    p.setY(i, h + (mesh.userData.bias || 0));
+    const slope = hf.slope(x, z);
+    surfaceColour(x, z, h, slope, _col);
+    c.setXYZ(i, _col.r, _col.g, _col.b);
+    uvA.setXY(i, x / 6, z / 6);
+  }
+  p.needsUpdate = true;
+  c.needsUpdate = true;
+  uvA.needsUpdate = true;
+  mesh.geometry.computeVertexNormals();
+  mesh.geometry.computeBoundingSphere();
+  mesh.position.set(cx, 0, cz);
+}
+
+function buildSky(scene) {
+  const geo = new THREE.SphereGeometry(2400, 32, 20);
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: {
+      uTop: { value: PRESET.skyTop.clone() },
+      uMid: { value: PRESET.skyMid.clone() },
+      uHor: { value: PRESET.skyHorizon.clone() },
+      uSun: { value: PRESET.sunDirection.clone() },
+      uSunCol: { value: PRESET.sunColor.clone() },
+    },
+    vertexShader: `varying vec3 vD; void main(){ vD = normalize(position);
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+    fragmentShader: `varying vec3 vD;
+      uniform vec3 uTop, uMid, uHor, uSun, uSunCol;
+      void main(){
+        float y = clamp(vD.y * 0.5 + 0.5, 0.0, 1.0);
+        vec3 c = mix(uHor, uMid, smoothstep(0.500, 0.560, y));
+        c = mix(c, uTop, smoothstep(0.560, 0.86, y));
+        float s = max(dot(normalize(vD), normalize(uSun)), 0.0);
+        c += uSunCol * pow(s, 60.0) * 2.4 + uSunCol * pow(s, 7.0) * 0.22;
+        gl_FragColor = vec4(c, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+  });
+  const m = new THREE.Mesh(geo, mat);
+  m.frustumCulled = false;
+  m.renderOrder = -100;
+  scene.add(m);
+  return m;
+}
+
+function buildSea(scene) {
+  const g = new THREE.PlaneGeometry(4000, 4000, 1, 1);
+  g.rotateX(-Math.PI / 2);
+  const m = new THREE.Mesh(g, createToonMaterial({
+    color: COL.waterMid, steps: 3, roughness: 0.1, specular: 1.4,
+    rimStrength: 0.3,
+  }));
+  m.position.y = -0.15;
+  m.name = 'sea';
+  scene.add(m);
+  return m;
+}
+
+function poseSun(ctx, centre, extent) {
+  const s = ctx.sun;
+  if (!s) return;
+  s.position.copy(live.sunDirection).multiplyScalar(340).add(centre);
+  s.target.position.copy(centre);
+  s.target.updateMatrixWorld();
+  s.color.copy(live.sunColor);
+  s.intensity = live.sunIntensity;
+  const cam = s.shadow.camera;
+  cam.left = -extent; cam.right = extent;
+  cam.top = extent; cam.bottom = -extent;
+  cam.near = 1; cam.far = 900;
+  cam.updateProjectionMatrix();
+  s.shadow.bias = -0.0005;
+  s.shadow.normalBias = 0.07;
+  s.shadow.mapSize.set(2048, 2048);
+}
+
+/** Point the camera and pull the fine terrain patch under it. */
+function frame(ctx, px, py, pz, tx, ty, tz, fov) {
+  ctx.camera.position.set(px, py, pz);
+  ctx.camera.lookAt(tx, ty, tz);
+  ctx.camera.fov = fov;
+  ctx.camera.updateProjectionMatrix();
+  ctx.controls.target.set(tx, ty, tz);
+  focus.set(tx, ty, tz);
+  refreshTerrain(fine, (px + tx) * 0.5, (pz + tz) * 0.5, 420);
+  poseSun(ctx, focus, 110);
+}
+
+// ---------------------------------------------------------------------------
+
+const scratch = {};
+const scratch2 = {};
+
+/**
+ * A camera position on the ring of radius `dist` around (gx,gz) that has no
+ * trunk of `species` within `clear` metres. Without this the shot is a lottery
+ * and the losing ticket is a trunk filling half the frame at the near plane —
+ * which is not a foliage screenshot, it is a bark screenshot.
+ */
+function clearStand(species, gx, gz, dist, clear) {
+  let bx = gx + dist, bz = gz, best = -1;
+  for (let i = 0; i < 48; i++) {
+    const a = (i / 48) * Math.PI * 2;
+    const x = gx + Math.cos(a) * dist;
+    const z = gz + Math.sin(a) * dist;
+    const t = foliage.findNearest(species, x, z, scratch2);
+    const d = t ? Math.hypot(t.x - x, t.z - z) : 1e6;
+    // Prefer down-sun so the near canopy is backlit, but never at the cost of
+    // standing inside a trunk.
+    const facing = -(Math.cos(a) * live.sunDirection.x + Math.sin(a) * live.sunDirection.z);
+    const score = Math.min(d, clear * 1.6) * 10 + facing * 6;
+    if (d >= clear * 0.55 && score > best) { best = score; bx = x; bz = z; }
+  }
+  return { x: bx, z: bz };
+}
+
+const shots = {
+  forest: {
+    pos: [0, 40, 0], target: [0, 0, -1], at: 8,
+    setup(ctx) {
+      activeShot = 'forest';
+      // Stand INSIDE the densest pine grove rather than admiring the ridge from
+      // a kilometre away: at that range the trees are 20 px tall and the shot
+      // is a photograph of terrain. Camera low, sun raking from the left, and
+      // the grove's own clearings supply the mid-ground.
+      const g = foliage.findGrove('pine', 70, scratch) || { x: 560, z: 40 };
+      const gy = hf.height(g.x, g.z);
+      // Approach from down-sun so the near trunks are rim-lit and the far
+      // hillside reads as a warm silhouette behind them.
+      const px = g.x + 46, pz = g.z + 58;
+      const py = hf.height(px, pz) + 3.2;
+      frame(ctx, px, py, pz, g.x - 30, gy + 13, g.z - 46, 52);
+    },
+  },
+  cherry: {
+    pos: [0, 10, 0], target: [0, 0, -1], at: 14,
+    setup(ctx) {
+      activeShot = 'cherry';
+      const g = foliage.findGrove('cherry', 55, scratch) || { x: -400, z: 40 };
+      const gy = hf.height(g.x, g.z);
+      // Stand outside the grove and look across it. A cherry is a wide low
+      // umbrella: the shot has to see the TOPS of several canopies stacked back
+      // into depth, which needs the eye a little above the branch fork.
+      const s = clearStand('cherry', g.x, g.z, 38, 9);
+      frame(ctx, s.x, hf.height(s.x, s.z) + 5.2, s.z, g.x, gy + 5.8, g.z, 46);
+    },
+  },
+  grass: {
+    pos: [0, 2, 0], target: [0, 0, -1], at: 21.5,
+    setup(ctx) {
+      activeShot = 'grass';
+      // A big open grass shoulder near the valley road, so the gust has a clear
+      // run at the camera and the road gives the eye a horizon anchor.
+      let bx = -60, bz = 120, best = -1;
+      const rng = makeRng('grassShot');
+      for (let i = 0; i < 4000; i++) {
+        const x = rng.range(-620, 380), z = rng.range(-420, 520);
+        const h = hf.height(x, z);
+        if (h < 6 || h > 90) continue;
+        if (hf.surfaceAt(x, z) !== SURFACE.GRASS) continue;
+        if (hf.slope(x, z) > 0.12) continue;
+        const r = network.nearest(x, z, {});
+        if (r.lateral < 20 || r.lateral > 90) continue;
+        const score = 60 - hf.slope(x, z) * 200 + h * 0.05;
+        if (score > best) { best = score; bx = x; bz = z; }
+      }
+      const gy = hf.height(bx, bz);
+      frame(ctx, bx, gy + 1.22, bz, bx + 30, gy + 4.6, bz - 24, 54);
+      carPos.set(bx + 7, gy, bz - 9);
+    },
+  },
+  bamboo: {
+    pos: [0, 10, 0], target: [0, 0, -1], at: 11,
+    setup(ctx) {
+      activeShot = 'bamboo';
+      const g = foliage.findGrove('bamboo', 45, scratch) || { x: -40, z: 40 };
+      const gy = hf.height(g.x, g.z);
+      const px = g.x - 26, pz = g.z + 21;
+      frame(ctx, px, hf.height(px, pz) + 3.1, pz, g.x + 4, gy + 8.5, g.z - 4, 44);
+    },
+  },
+  canopy: {
+    pos: [0, 3, 0], target: [0, 10, 0], at: 5,
+    setup(ctx) {
+      activeShot = 'canopy';
+      const t = foliage.findNearest('oak', -120, 120, scratch) ||
+        { x: 0, y: 0, z: 0, height: 13 };
+      // Stand just off the trunk and look up through the leaf mass at the sun.
+      const px = t.x + 3.4, pz = t.z + 2.6;
+      frame(ctx, px, t.y + 1.5, pz, t.x - 1.5, t.y + t.height * 0.95, t.z - 2.2, 66);
+      poseSun(ctx, new THREE.Vector3(t.x, t.y, t.z), 40);
+    },
+  },
+};
+
+previewPage({
+  title: 'Foliage',
+  prefix: 'fol_',
+  shots,
+  near: 0.3,
+  far: 3200,
+  fov: 50,
+  background: HEX.skyMid,
+  grid: false,
+
+  async init(ctx) {
+    ctx.scene.background = null;
+    buildSky(ctx.scene);
+    buildSea(ctx.scene);
+
+    hf = new Heightfield({ seed: 'sunset-runners', size: ISLAND.size, resolution: 513 });
+    for (const line of ROAD_LINES) {
+      const centre = line.pts.map((p) => new THREE.Vector3(p[0], hf.height(p[0], p[1]), p[1]));
+      if (hf.carveRoad) hf.carveRoad(centre, line.w, 12);
+    }
+    if (hf.finalize) hf.finalize();
+
+    // The coarse ring sits a little low so the fine patch always wins where
+    // they overlap; a 7 m grid cannot agree with a 1.5 m one on a ridge.
+    const coarse = buildTerrainGrid(ISLAND.size, 320, 'terrainCoarse', -0.9);
+    refreshTerrain(coarse, 0, 0, ISLAND.size);
+    ctx.scene.add(coarse);
+
+    fine = buildTerrainGrid(420, 260, 'terrainFine', 0);
+    fine.renderOrder = 1;
+    ctx.scene.add(fine);
+    refreshTerrain(fine, 0, 0, 420);
+
+    buildRoadRibbon(ctx.scene);
+
+    // A slightly stronger wind than the default so the gust front is legible
+    // in a still frame; direction is the shared global one.
+    TOON_GLOBALS.wind.value.z = 1.25;
+
+    foliage = new FoliageSystem({
+      scene: ctx.scene,
+      heightfield: hf,
+      network,
+      rng: makeRng('foliage'),
+      quality: 'high',
+      collision: null,
+      camera: ctx.camera,
+    });
+    window.__FOLIAGE__ = foliage;
+
+    updateToonUniforms(live, 0, ctx.camera);
+    poseSun(ctx, new THREE.Vector3(), 110);
+  },
+
+  update(dt, ctx) {
+    updateToonUniforms(live, ctx.elapsed, ctx.camera);
+    if (!foliage) return;
+
+    if (activeShot === 'grass') {
+      // A car has just swept past: prove disturb() flattens a real trail.
+      carPos.x += dt * 26;
+      carPos.z -= dt * 19;
+      if (carPos.distanceToSquared(ctx.camera.position) > 90 * 90) {
+        carPos.set(focus.x - 26, focus.y, focus.z + 20);
+      }
+      foliage.disturb(carPos, 4.2, 1.0);
+    }
+
+    foliage.update(dt, null);
+  },
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,1165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>map-logic auditor</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>
+  html,body{margin:0;background:#1a1730;color:#fdf6e6;font:13px/1.5 ui-monospace,Menlo,monospace}
+  #cv{display:block;margin:0 auto}
+  #log{padding:12px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<canvas id="cv" width="1600" height="1000"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+/**
+ * MAP-LOGIC AUDITOR.
+ *
+ * seams.html asks "is the surface smooth?". This asks the question one level
+ * up: "does the map make sense as a place you drive?" It builds the same
+ * composed world and then walks the WHOLE road graph checking that every
+ * structure leads somewhere, fits a car, and is actually joined to its
+ * neighbours.
+ *
+ *   1. TUNNEL CLEARANCE  — march each bore at 2 m, raycast up across the
+ *      carriageway at u = -hw, -hw/2, 0, +hw/2, +hw. < 4.0 m = lowCeiling
+ *      (a bunny hop clips it), < 2.2 m = blocking (the car cannot pass).
+ *   2. PORTAL CONTINUITY — at every tunnel/bridge end, sample the drivable
+ *      surface 6 m outside and 6 m inside and measure the fold
+ *      |y_out - 2·y_node + y_in| plus the surface-normal break.
+ *   3. DEAD ENDS         — degree-0 (orphan) and degree-1 nodes, and whether
+ *      the terminus is authored ('end') or a structure that simply stops.
+ *   4. CONNECTION ANGLES — the turn a driver makes through every pair of edges
+ *      at every node; nonsensical hairpins on fast roads, and near-collinear
+ *      pairs that meet at different heights (a road that only LOOKS connected).
+ *   5. ENDPOINT ELEVATION MISMATCH — edges sharing a node whose baked endpoint
+ *      heights disagree by > 0.20 m.
+ *   6. FLOATING GEOMETRY — elevated decks with nothing underneath and no pier,
+ *      open undersides, and junction plates hanging in the air.
+ *   7. REACHABILITY      — flood fill from the player's spawn node; anything
+ *      the flood does not reach cannot be driven to. Plus: every named route
+ *      in ROAD_ROUTES must resolve to a connected edge chain.
+ *   8. TOPOLOGY SANITY   — duplicate node pairs, and roads that CROSS in plan
+ *      at nearly the same height with no junction between them.
+ *
+ * WHY THIS FILE DOES NOT ALWAYS USE world.raycast DIRECTLY
+ * -------------------------------------------------------
+ * Heightfield.raycast (heightfield.js:1408 `_refineLeaf`) reports an immediate
+ * hit whenever the ray ORIGIN is at or below the terrain surface — it fills the
+ * hit at t = segment start with point.y = height(x,z). That is exactly the
+ * situation everywhere inside a tunnel bore, because carveRoad skips elevated
+ * edges (roads.js:354) so the hill is still solid above the deck. A naive
+ * world.raycast up from a tunnel deck therefore returns distance 0, and a
+ * world.raycastDown returns the HILLTOP as "the ground". So every probe here
+ * first asks the heightfield whether the origin is buried; if it is, the probe
+ * falls back to the world's solid layers (world.tri + world.colliders) which is
+ * where the tunnel shell and the road deck actually live. The number of buried
+ * probes is reported — it is itself a finding.
+ *
+ *   python3 tools/shot.py tests/logic.html --expect logic_report_v1 \
+ *       --report logic_ --label v1 --timeout 600
+ */
+import * as THREE from 'three';
+import { World, makeHit } from '../src/world/world.js';
+import { HEX, SURFACE } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+import { ROAD_GRAPH, ROAD_ROUTES } from '../src/world/roadgraph.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'v1';
+
+// --- thresholds (all documented in the brief) ------------------------------
+const TUNNEL_DS      = 2.0;    // bore march step, metres
+const CEIL_LOW       = 4.0;    // car 1.5 m + bunny hop 2.2 m + margin
+const CEIL_BLOCK     = 2.2;    // below this a car physically cannot pass
+const PORTAL_OUT     = 6.0;    // metres outside the portal
+const PORTAL_IN      = 6.0;    // metres inside the portal
+const PORTAL_STEP    = 0.15;   // metres of fold across the join
+const PORTAL_NORMAL  = 12.0;   // degrees of normal break across the join
+const ELEV_MISMATCH  = 0.20;   // metres between two edges' endpoint heights
+const DECK_DS        = 4.0;    // elevated-deck sampling step
+const DECK_DROP      = 1.5;    // metres of air below a deck before we care
+const TURN_SHARP     = 100.0;  // degrees; sharper than this is a hairpin
+const SPEED_FAST     = 40 / 3.6; // 40 km/h in m/s (edge speeds are m/s)
+const ANTI_PARALLEL  = 15.0;   // degrees; a pair this straight reads as through
+const CROSS_DY       = 2.5;    // metres; two roads closer than this in y cross
+const MAX_INCIDENTS  = 600;
+
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+const errors = [];
+const routeErrors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+const origErr = console.error;
+console.error = (...a) => {
+  const msg = a.map(String).join(' ');
+  // roadgraph reports an unresolvable ROUTE through console.error. That is a
+  // FINDING for this harness, not a harness failure, so it is routed to its
+  // own bucket and surfaced under checks.routes instead of failing the run.
+  if (/^roadgraph: route/.test(msg)) routeErrors.push(msg);
+  else errors.push(msg);
+  origErr.apply(console, a);
+};
+
+// --- module-scope scratch (no per-probe allocation) ------------------------
+const hit   = makeHit();
+const hitA  = makeHit();
+const hitB  = makeHit();
+const _o3   = new THREE.Vector3();
+const UP    = new THREE.Vector3(0, 1, 0);
+const DOWN  = new THREE.Vector3(0, -1, 0);
+const _d3   = new THREE.Vector3();
+const sA = {}, sB = {}, sC = {};
+const nIn = new THREE.Vector3(), nOut = new THREE.Vector3();
+
+let WORLD = null, NET = null, HF = null;
+let buriedProbes = 0;
+
+function copyHit(dst, src) {
+  dst.hit = src.hit; dst.point.copy(src.point); dst.normal.copy(src.normal);
+  dst.distance = src.distance; dst.surface = src.surface; dst.object = src.object;
+  return dst;
+}
+
+/** Nearest SOLID surface (triangle soup + analytic colliders), no heightfield. */
+function castSolid(origin, dir, maxDist, out) {
+  out.hit = false; out.distance = Infinity;
+  let found = false;
+  if (WORLD.tri && WORLD.tri.raycast) {
+    hitA.hit = false;
+    if (WORLD.tri.raycast(origin, dir, maxDist, hitA) && hitA.hit) {
+      copyHit(out, hitA); found = true;
+    }
+  }
+  if (WORLD.colliders && WORLD.colliders.raycast) {
+    hitB.hit = false;
+    if (WORLD.colliders.raycast(origin, dir, maxDist, hitB) && hitB.hit &&
+        hitB.distance < out.distance) {
+      copyHit(out, hitB); found = true;
+    }
+  }
+  out.hit = found;
+  return found;
+}
+
+/** True when a point is inside the solid hill (so heightfield rays are junk). */
+function buried(x, y, z) {
+  return !!(HF && HF.height(x, z) > y + 0.02);
+}
+
+/**
+ * Cast through the world from (x,y,z) along `dir`, using world.raycast unless
+ * the origin is buried in the terrain, in which case only the solid layers can
+ * answer honestly. See the header note.
+ */
+function probe(x, y, z, dir, maxDist, out) {
+  _o3.set(x, y, z);
+  if (buried(x, y, z)) { buriedProbes++; return castSolid(_o3, dir, maxDist, out); }
+  return WORLD.raycast(_o3, dir, maxDist, out);
+}
+
+const SURF_NAME = Object.fromEntries(Object.entries(SURFACE).map(([k, v]) => [v, k]));
+const DEG = 180 / Math.PI;
+const angBetween = (ax, az, bx, bz) => {
+  const d = Math.max(-1, Math.min(1, ax * bx + az * bz));
+  return Math.acos(d) * DEG;
+};
+
+async function run() {
+  say('building the composed world…');
+  const gl = document.createElement('canvas');
+  let renderer = null;
+  try { renderer = new THREE.WebGLRenderer({ canvas: gl, powerPreference: 'low-power' }); } catch { /* headless */ }
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+  Settings.set('quality', 'medium');
+  const world = new World({ scene, renderer, camera, seed: 'sunset-runners', quality: 'medium' });
+  await world.build(() => {});
+  WORLD = world; NET = world.network; HF = world.heightfield;
+  say(`built (missing: ${world.missing.join(', ') || 'none'})`);
+
+  const incidents = [];
+  const result = {
+    name: 'logic_' + LABEL, label: LABEL,
+    pass: 0, fail: 0, failures: [],
+    graph: null, checks: {}, incidents, incidentsTruncated: 0, errors,
+  };
+  const assert = (ok, label, detail = '') => {
+    if (ok) { result.pass++; say(`PASS  ${label} ${detail}`); }
+    else { result.fail++; result.failures.push(`${label} ${detail}`); say(`FAIL  ${label} ${detail}`); }
+  };
+  const record = (kind, x, z, edge, detail) => {
+    if (incidents.length >= MAX_INCIDENTS) { result.incidentsTruncated++; return; }
+    incidents.push({ kind, x: +x.toFixed(1), z: +z.toFixed(1), edge, detail });
+  };
+
+  if (!NET || !NET.graph) { assert(false, 'road network present'); return finish(result); }
+
+  const edges = NET.edges;
+  const nodes = NET.nodes;
+  result.graph = {
+    nodes: nodes.size, edges: edges.length,
+    tunnels: edges.filter((e) => e.tunnel).map((e) => e.id),
+    bridges: edges.filter((e) => e.bridge).map((e) => e.id),
+    lengthKm: +(edges.reduce((a, e) => a + (e.length || 0), 0) / 1000).toFixed(3),
+    buildMissing: world.missing.slice(),
+  };
+  say(`graph: ${nodes.size} nodes, ${edges.length} edges, ` +
+      `${result.graph.lengthKm} km, tunnels ${result.graph.tunnels.join('/')}, ` +
+      `bridges ${result.graph.bridges.join('/')}`);
+
+  // =========================================================== 1. TUNNELS ===
+  say('\n— 1. tunnel clearance —');
+  const tun = { edges: [], lowCeiling: 0, blocking: 0, noRoof: 0,
+    exposedCrown: 0, boreAboveGround: 0, minOverall: Infinity, samples: 0 };
+  for (const e of edges) {
+    if (!e.tunnel) continue;
+    const hw = (e.geo && e.geo.hw) || e.width * 0.5;
+    const R = hw + 1.0, WALL = 2.1;         // roads.js:1150-1151
+    const len = e.length || 0;
+    const nSt = Math.max(2, Math.ceil(len / TUNNEL_DS));
+    const lanes = [-hw, -hw * 0.5, 0, hw * 0.5, hw];
+    const rec = {
+      id: e.id, name: e.name, lengthM: +len.toFixed(1), hw: +hw.toFixed(2),
+      archR: +R.toFixed(2), archCrownM: +(WALL + R).toFixed(2), stations: nSt + 1,
+      minM: Infinity, meanM: 0, centreMinM: Infinity, wallMinM: Infinity,
+      minAt: null, lowCeiling: 0, blocking: 0, noRoof: 0, lowObstructions: 0,
+      blockedByTerrain: 0, blockedByStructure: 0, obstructionKinds: {},
+      exposedCrown: 0, boreAboveGround: 0, exposedRunM: 0, interiorExposedM: 0,
+      minCoverM: Infinity, gradePct: 0,
+    };
+    let sum = 0, cnt = 0, runM = 0, intRunM = 0;
+    const dsM = len / nSt;
+    for (let i = 0; i <= nSt; i++) {
+      const s = NET.sample(e.id, i / nSt, sA);
+      const sM = (i / nSt) * len;
+      // --- how much hill is over the arch crown at this station? ------------
+      const crownY = s.point.y + WALL + R;
+      const terrC = HF ? HF.height(s.point.x, s.point.z) : 0;
+      const cover = terrC - crownY;
+      rec.minCoverM = Math.min(rec.minCoverM, cover);
+      if (cover < 0) {
+        rec.exposedCrown++; tun.exposedCrown++;
+        runM += dsM;
+        // Away from the portals a bare arch means the tube is standing in the
+        // open with no hill around it, which is what makes it read as debris.
+        if (sM > 15 && sM < len - 15) {
+          intRunM += dsM;
+          rec.interiorExposedM = Math.max(rec.interiorExposedM, intRunM);
+        } else intRunM = 0;
+        rec.exposedRunM = Math.max(rec.exposedRunM, runM);
+      } else { runM = 0; intRunM = 0; }
+      if (terrC < s.point.y) {
+        rec.boreAboveGround++; tun.boreAboveGround++;
+        if (rec.boreAboveGround < 5) record('boreAboveGround', s.point.x, s.point.z, e.id,
+          `deck is ${(s.point.y - terrC).toFixed(1)}m ABOVE the terrain — bore is a free-standing tube`);
+      }
+      // --- headroom across the carriageway ----------------------------------
+      for (let li = 0; li < lanes.length; li++) {
+        const u = lanes[li];
+        const x = s.point.x + s.right.x * u;
+        const z = s.point.z + s.right.z * u;
+        const deckY = s.point.y + s.banking * u + NET.crown(e, u);
+        tun.samples++;
+        // March upward. The 14.5 cm kerb (roads.js:224) sits exactly at
+        // u = +/-hw, so the first hit at the carriageway edge is the kerb, not
+        // a ceiling. Anything below 0.6 m is a kerb/rumble strip: log it and
+        // step over it to find the real soffit.
+        let y0 = deckY + 0.10, clr = Infinity, guard = 0;
+        while (guard++ < 6) {
+          if (!probe(x, y0, z, UP, 60, hit)) { clr = Infinity; break; }
+          const h = hit.point.y - deckY;
+          if (h < 0.6) { rec.lowObstructions++; y0 = hit.point.y + 0.03; continue; }
+          clr = h; break;
+        }
+        if (!isFinite(clr)) {
+          rec.noRoof++; tun.noRoof++;
+          if (rec.noRoof < 6) record('noRoof', x, z, e.id, `no shell above deck (u=${u.toFixed(1)})`);
+          continue;
+        }
+        sum += clr; cnt++;
+        // What is the obstruction? If the hit sits on the analytic heightfield
+        // it is the RAW HILLSIDE, not the tunnel shell — which means the bore
+        // was never cut out of the terrain at that station.
+        const isTerrain = HF && Math.abs(HF.height(hit.point.x, hit.point.z) - hit.point.y) < 0.35;
+        const what = isTerrain ? 'RAW TERRAIN (bore not cut)'
+          : `${SURF_NAME[hit.surface] || hit.surface}${hit.object ? '/' + (hit.object.name || 'obj') : ''}`;
+        if (clr < CEIL_LOW) {
+          const wk = isTerrain ? 'terrain' : (SURF_NAME[hit.surface] || String(hit.surface));
+          rec.obstructionKinds[wk] = (rec.obstructionKinds[wk] || 0) + 1;
+        }
+        if (clr < rec.minM) { rec.minM = clr; rec.minAt = { x: +x.toFixed(1), z: +z.toFixed(1), u: +u.toFixed(1), t: +(i / nSt).toFixed(3), obstruction: isTerrain ? 'terrain' : 'structure' }; }
+        if (u === 0 && clr < rec.centreMinM) rec.centreMinM = clr;
+        if (Math.abs(Math.abs(u) - hw) < 1e-6 && clr < rec.wallMinM) rec.wallMinM = clr;
+        if (clr < CEIL_LOW) { if (isTerrain) rec.blockedByTerrain++; else rec.blockedByStructure++; }
+        if (clr < CEIL_BLOCK) {
+          rec.blocking++; tun.blocking++;
+          if (rec.blocking < 20) record('blocking', x, z, e.id,
+            `${clr.toFixed(2)}m headroom @ u=${u.toFixed(1)}, t=${(i / nSt).toFixed(2)} — obstruction is ${what}`);
+        } else if (clr < CEIL_LOW) {
+          rec.lowCeiling++; tun.lowCeiling++;
+          if (rec.lowCeiling < 20) record('lowCeiling', x, z, e.id,
+            `${clr.toFixed(2)}m headroom @ u=${u.toFixed(1)}, t=${(i / nSt).toFixed(2)} — obstruction is ${what}`);
+        }
+      }
+    }
+    rec.meanM = cnt ? +(sum / cnt).toFixed(3) : 0;
+    rec.minM = cnt ? +rec.minM.toFixed(3) : 0;
+    rec.centreMinM = isFinite(rec.centreMinM) ? +rec.centreMinM.toFixed(3) : 0;
+    rec.wallMinM = isFinite(rec.wallMinM) ? +rec.wallMinM.toFixed(3) : 0;
+    rec.minCoverM = +rec.minCoverM.toFixed(2);
+    rec.exposedRunM = +rec.exposedRunM.toFixed(1);
+    rec.interiorExposedM = +rec.interiorExposedM.toFixed(1);
+    rec.gradePct = +(Math.abs(e.py[e.n - 1] - e.py[0]) / len * 100).toFixed(1);
+    if (rec.interiorExposedM > 8) {
+      const s = NET.sample(e.id, 0.5, sA);
+      record('exposedArch', s.point.x, s.point.z, e.id,
+        `${rec.interiorExposedM}m of arch stands proud of the hill (min cover ${rec.minCoverM}m)`);
+    }
+    tun.minOverall = Math.min(tun.minOverall, rec.minM || Infinity);
+    tun.edges.push(rec);
+    say(`  ${e.id} ${e.name}: len ${rec.lengthM}m hw ${rec.hw} grade ${rec.gradePct}% — ` +
+        `headroom min ${rec.minM}m mean ${rec.meanM}m centre ${rec.centreMinM}m wall ${rec.wallMinM}m; ` +
+        `low ${rec.lowCeiling} block ${rec.blocking} [${Object.entries(rec.obstructionKinds).map(([k, v]) => k + ':' + v).join(' ')}] ` +
+        `noRoof ${rec.noRoof} kerbHits ${rec.lowObstructions}; ` +
+        `cover min ${rec.minCoverM}m exposed ${rec.exposedCrown}/${rec.stations} ` +
+        `(interior run ${rec.interiorExposedM}m) aboveGround ${rec.boreAboveGround}`);
+  }
+  tun.minOverall = isFinite(tun.minOverall) ? +tun.minOverall.toFixed(3) : 0;
+  tun.buriedProbes = buriedProbes;
+  result.checks.tunnelClearance = tun;
+  assert(tun.edges.length > 0, 'tunnel edges found', `(${tun.edges.length})`);
+  assert(tun.blocking === 0, `no bore below ${CEIL_BLOCK}m headroom`, `(${tun.blocking})`);
+  assert(tun.lowCeiling === 0, `no bore below ${CEIL_LOW}m headroom`, `(${tun.lowCeiling})`);
+  assert(tun.noRoof === 0, 'every bore station has a shell above it', `(${tun.noRoof})`);
+  assert(tun.boreAboveGround === 0, 'no bore deck sits above the terrain', `(${tun.boreAboveGround})`);
+  assert(tun.edges.every((t) => t.interiorExposedM <= 8),
+    'no tunnel arch stands proud of its hill',
+    `(worst ${Math.max(0, ...tun.edges.map((t) => t.interiorExposedM))}m)`);
+
+  // ==================================================== 2. PORTAL JOINS =====
+  say('\n— 2. tunnel / bridge portal continuity —');
+  const por = { portals: [], steps: 0, kinks: 0, misses: 0, deadPortals: 0,
+    maxStepM: 0, maxNormalDeg: 0, pairs: 0 };
+  const surfaceAt = (x, yAbove, z, outN) => {
+    // Probe from only 1.2 m over the expected deck. A 2.5 m start was catching
+    // the K06 rooftop deck where it passes ~2.1 m over Lantern Row and
+    // reporting the flyover as "the surface of T04" — every fold at t_b/t_c
+    // was then a measurement artifact. 1.2 m is a wheel's eye view.
+    if (!probe(x, yAbove + 1.2, z, DOWN, 12, hit)) return null;
+    if (outN) outN.copy(hit.normal);
+    return hit.point.y;
+  };
+  for (const e of edges) {
+    if (!(e.tunnel || e.bridge)) continue;
+    const len = e.length || 1;
+    for (const atStart of [true, false]) {
+      const node = atStart ? e.a : e.b;
+      const tNode = atStart ? 0 : 1;
+      const tIn = atStart ? Math.min(0.5, PORTAL_IN / len) : Math.max(0.5, 1 - PORTAL_IN / len);
+      const sNode = NET.sample(e.id, tNode, sA);
+      const yNode = surfaceAt(sNode.point.x, sNode.point.y, sNode.point.z, null);
+      const sIn = NET.sample(e.id, tIn, sB);
+      const yIn = surfaceAt(sIn.point.x, sIn.point.y, sIn.point.z, nIn);
+      const others = node.edges.filter((l) => l.edge.id !== e.id);
+      const p = {
+        edge: e.id, name: e.name, end: atStart ? 'a' : 'b', node: node.id,
+        nodeDegree: node.edges.length, nodeRadius: +(node.radius || 0).toFixed(1),
+        x: +sNode.point.x.toFixed(1), z: +sNode.point.z.toFixed(1),
+        deckY: +sNode.point.y.toFixed(2), links: [],
+      };
+      if (!others.length) {
+        p.verdict = 'TERMINUS — nothing to connect to';
+        por.deadPortals++;
+        record('deadPortal', sNode.point.x, sNode.point.z, e.id,
+          `${e.id} ${atStart ? 'start' : 'end'} at ${node.id} has no other edge`);
+        por.portals.push(p);
+        continue;
+      }
+      if (yNode === null || yIn === null) {
+        por.misses++;
+        record('portalNoSurface', sNode.point.x, sNode.point.z, e.id,
+          `no drivable surface at ${node.id} portal (node=${yNode === null}, in=${yIn === null})`);
+        p.verdict = 'NO SURFACE UNDER THE PORTAL';
+        por.portals.push(p);
+        continue;
+      }
+      for (const l of others) {
+        const f = l.edge;
+        const lf = f.length || 1;
+        const tOut = l.atStart ? Math.min(0.5, PORTAL_OUT / lf) : Math.max(0.5, 1 - PORTAL_OUT / lf);
+        const sOut = NET.sample(f.id, tOut, sC);
+        const yOut = surfaceAt(sOut.point.x, sOut.point.y, sOut.point.z, nOut);
+        if (yOut === null) {
+          por.misses++;
+          record('portalNoSurface', sOut.point.x, sOut.point.z, f.id,
+            `no drivable surface 6 m outside ${e.id}/${node.id} on ${f.id}`);
+          continue;
+        }
+        por.pairs++;
+        // Fold across the join: 0 for any constant grade, = h for a step of h.
+        const fold = Math.abs(yOut - 2 * yNode + yIn);
+        const nAng = Math.acos(Math.max(-1, Math.min(1, nIn.dot(nOut)))) * DEG;
+        p.links.push({
+          via: f.id, viaName: f.name, foldM: +fold.toFixed(3), normalDeg: +nAng.toFixed(1),
+          yOut: +yOut.toFixed(2), yNode: +yNode.toFixed(2), yIn: +yIn.toFixed(2),
+        });
+        por.maxStepM = Math.max(por.maxStepM, fold);
+        por.maxNormalDeg = Math.max(por.maxNormalDeg, nAng);
+        if (fold > PORTAL_STEP) {
+          por.steps++;
+          record('portalStep', sNode.point.x, sNode.point.z, e.id,
+            `${e.id}|${f.id} @ ${node.id} fold ${(fold * 100).toFixed(0)}cm`);
+        }
+        if (nAng > PORTAL_NORMAL) {
+          por.kinks++;
+          record('portalKink', sNode.point.x, sNode.point.z, e.id,
+            `${e.id}|${f.id} @ ${node.id} normal break ${nAng.toFixed(1)}deg`);
+        }
+      }
+      por.portals.push(p);
+    }
+  }
+  por.maxStepM = +por.maxStepM.toFixed(3);
+  por.maxNormalDeg = +por.maxNormalDeg.toFixed(1);
+  result.checks.portals = por;
+  for (const p of por.portals) {
+    say(`  ${p.edge}/${p.end} @ ${p.node} (deg ${p.nodeDegree}) ` +
+      (p.verdict ? p.verdict : p.links.map((l) => `${l.via} fold ${(l.foldM * 100).toFixed(0)}cm n ${l.normalDeg}°`).join('  ')));
+  }
+  assert(por.misses === 0, 'every portal has a drivable surface', `(${por.misses} missing)`);
+  assert(por.steps === 0, `no portal fold > ${PORTAL_STEP * 100}cm`, `(${por.steps}, worst ${(por.maxStepM * 100).toFixed(0)}cm)`);
+  assert(por.kinks === 0, `no portal normal break > ${PORTAL_NORMAL}deg`, `(${por.kinks}, worst ${por.maxNormalDeg}deg)`);
+
+  // ======================================================= 3. DEAD ENDS =====
+  say('\n— 3. dead ends & orphans —');
+  const deg = new Map();
+  const authored = new Map();
+  for (const n of ROAD_GRAPH.nodes) { deg.set(n.id, 0); authored.set(n.id, n.kind || 'junction'); }
+  for (const e of ROAD_GRAPH.edges) {
+    deg.set(e.from, (deg.get(e.from) || 0) + 1);
+    deg.set(e.to, (deg.get(e.to) || 0) + 1);
+  }
+  const de = { degree0: [], degree1: [], blockers: 0, unintended: 0 };
+  for (const [id, d] of deg) {
+    const n = nodes.get(id);
+    if (d === 0) {
+      de.degree0.push({ node: id, kind: authored.get(id), x: n ? +n.x.toFixed(1) : 0, z: n ? +n.z.toFixed(1) : 0 });
+      if (n) record('orphanNode', n.x, n.z, '', `${id} has no edges`);
+      continue;
+    }
+    if (d !== 1) continue;
+    const link = n.edges[0];
+    const e = link.edge;
+    const isStructure = !!(e.tunnel || e.bridge);
+    const intentional = authored.get(id) === 'end';
+    const verdict = isStructure && !intentional ? 'BLOCKER — elevated structure just stops'
+      : isStructure && intentional ? 'INTENTIONAL — authored terminus on a structure'
+        : intentional ? 'INTENTIONAL — authored terminus'
+          : 'UNINTENDED — plain road stops in the middle of nowhere';
+    de.degree1.push({
+      node: id, kind: authored.get(id), edge: e.id, edgeName: e.name,
+      edgeKind: e.kind, tunnel: !!e.tunnel, bridge: !!e.bridge,
+      x: +n.x.toFixed(1), z: +n.z.toFixed(1), intentional, verdict,
+    });
+    if (isStructure && !intentional) de.blockers++;
+    if (!intentional) {
+      de.unintended++;
+      record('deadEnd', n.x, n.z, e.id, `${id} degree 1 via ${e.id} (${e.kind}) — ${verdict}`);
+    }
+    say(`  ${id} deg1 via ${e.id} ${e.name} (${e.kind}) — ${verdict}`);
+  }
+  result.checks.deadEnds = de;
+  assert(de.degree0.length === 0, 'no orphan nodes', `(${de.degree0.length})`);
+  assert(de.blockers === 0, 'no tunnel/bridge ends at a dead end', `(${de.blockers})`);
+  assert(de.unintended === 0, 'every dead end is an authored terminus', `(${de.unintended} unintended of ${de.degree1.length})`);
+
+  // ================================================ 4. CONNECTION ANGLES ====
+  // Outward plan tangent at a node for one incident edge. Driving A -> B, the
+  // turn is 180deg minus the angle between the two outward tangents.
+  say('\n— 4. connection angles —');
+  const linkDir = (l) => {
+    const e = l.edge, i = l.atStart ? 0 : e.n - 1;
+    let tx = e.tx[i], tz = e.tz[i];
+    const m = Math.hypot(tx, tz) || 1;
+    tx /= m; tz /= m;
+    if (!l.atStart) { tx = -tx; tz = -tz; }
+    return { x: tx, z: tz, y: l.atStart ? e.py[0] : e.py[e.n - 1], e };
+  };
+  const ang = { nodes: 0, pairs: 0, sharpPairs: 0, throughFails: [], forcedTurns: [],
+    antiParallelMismatch: [], sharpestDeg: 0, sharpestAt: null, nodeReports: [] };
+  for (const node of nodes.values()) {
+    const links = node.edges;
+    if (links.length < 2) continue;
+    ang.nodes++;
+    const dirs = links.map(linkDir);
+    let nodeSharpest = 0, nodeSharpPair = null;
+    // The turn a driver is FORCED to make: arrive on edge i, take the least
+    // sharp exit available. A 179deg pair at a 3-way fork is not a defect (you
+    // arrived on the third edge); a 179deg BEST exit is a cul-de-sac in
+    // disguise. This generalises the degree-2 rule the brief asks for.
+    for (let i = 0; i < dirs.length; i++) {
+      let best = 181, bestJ = -1;
+      for (let j = 0; j < dirs.length; j++) {
+        if (j === i) continue;
+        const t = 180 - angBetween(dirs[i].x, dirs[i].z, dirs[j].x, dirs[j].z);
+        if (t < best) { best = t; bestJ = j; }
+      }
+      if (bestJ >= 0 && best > TURN_SHARP && dirs[i].e.speed >= SPEED_FAST) {
+        ang.forcedTurns.push({
+          node: node.id, arriveOn: dirs[i].e.id, bestExit: dirs[bestJ].e.id,
+          bestTurnDeg: +best.toFixed(1), degree: links.length,
+          speedKmh: +(dirs[i].e.speed * 3.6).toFixed(0),
+          x: +node.x.toFixed(1), z: +node.z.toFixed(1),
+        });
+        record('forcedTurn', node.x, node.z, dirs[i].e.id,
+          `${node.id}: arriving on ${dirs[i].e.id} (${(dirs[i].e.speed * 3.6).toFixed(0)}km/h) the best exit is ${best.toFixed(0)}deg via ${dirs[bestJ].e.id}`);
+      }
+    }
+    for (let i = 0; i < dirs.length; i++) {
+      for (let j = i + 1; j < dirs.length; j++) {
+        const A = dirs[i], B = dirs[j];
+        const between = angBetween(A.x, A.z, B.x, B.z);
+        const turn = 180 - between;            // driver's steering angle A -> B
+        const fast = Math.max(A.e.speed, B.e.speed) >= SPEED_FAST;
+        ang.pairs++;
+        if (turn > nodeSharpest) { nodeSharpest = turn; nodeSharpPair = `${A.e.id}|${B.e.id}`; }
+        if (turn > TURN_SHARP && fast) {
+          ang.sharpPairs++;
+          // "The ONLY way through" == a degree-2 node: there is no alternative.
+          if (links.length === 2) {
+            ang.throughFails.push({
+              node: node.id, a: A.e.id, b: B.e.id, turnDeg: +turn.toFixed(1),
+              speedKmh: +(Math.max(A.e.speed, B.e.speed) * 3.6).toFixed(0),
+              x: +node.x.toFixed(1), z: +node.z.toFixed(1),
+            });
+            record('hairpinThrough', node.x, node.z, A.e.id,
+              `${node.id}: ${A.e.id}->${B.e.id} turn ${turn.toFixed(0)}deg at ${(Math.max(A.e.speed, B.e.speed) * 3.6).toFixed(0)}km/h, no alternative`);
+          }
+        }
+        // Near-collinear pair (looks like one continuous road) but the two
+        // endpoint heights disagree -> it does not connect, it passes over.
+        if (turn < ANTI_PARALLEL && Math.abs(A.y - B.y) > ELEV_MISMATCH) {
+          ang.antiParallelMismatch.push({
+            node: node.id, a: A.e.id, b: B.e.id, turnDeg: +turn.toFixed(1),
+            dyM: +(A.y - B.y).toFixed(3), x: +node.x.toFixed(1), z: +node.z.toFixed(1),
+          });
+          record('phantomThrough', node.x, node.z, A.e.id,
+            `${node.id}: ${A.e.id}/${B.e.id} straight through (${turn.toFixed(0)}deg) but dy ${(A.y - B.y).toFixed(2)}m`);
+        }
+      }
+    }
+    if (nodeSharpest > ang.sharpestDeg) {
+      ang.sharpestDeg = nodeSharpest;
+      ang.sharpestAt = { node: node.id, pair: nodeSharpPair, x: +node.x.toFixed(1), z: +node.z.toFixed(1) };
+    }
+    if (nodeSharpest > TURN_SHARP) {
+      ang.nodeReports.push({ node: node.id, degree: links.length,
+        sharpestDeg: +nodeSharpest.toFixed(1), pair: nodeSharpPair,
+        x: +node.x.toFixed(1), z: +node.z.toFixed(1) });
+    }
+  }
+  ang.sharpestDeg = +ang.sharpestDeg.toFixed(1);
+  result.checks.angles = ang;
+  say(`  ${ang.pairs} pairs at ${ang.nodes} nodes; sharpest turn ${ang.sharpestDeg}deg ` +
+      `at ${ang.sharpestAt ? ang.sharpestAt.node + ' (' + ang.sharpestAt.pair + ')' : '-'}; ` +
+      `${ang.sharpPairs} pairs sharper than ${TURN_SHARP}deg on a >=40km/h road`);
+  assert(ang.throughFails.length === 0,
+    `no degree-2 node forces a turn > ${TURN_SHARP}deg`, `(${ang.throughFails.length})`);
+  assert(ang.forcedTurns.length === 0,
+    `no approach has a best exit sharper than ${TURN_SHARP}deg`, `(${ang.forcedTurns.length})`);
+  assert(ang.antiParallelMismatch.length === 0,
+    'no straight-through pair meets at different heights', `(${ang.antiParallelMismatch.length})`);
+
+  // =========================================== 5. ENDPOINT ELEVATION ========
+  say('\n— 5. endpoint elevation mismatch —');
+  const ele = { nodes: 0, fails: [], worstM: 0, worstAt: null };
+  for (const node of nodes.values()) {
+    if (node.edges.length < 2) continue;
+    ele.nodes++;
+    let lo = Infinity, hi = -Infinity, loE = '', hiE = '';
+    for (const l of node.edges) {
+      const y = l.atStart ? l.edge.py[0] : l.edge.py[l.edge.n - 1];
+      if (y < lo) { lo = y; loE = l.edge.id; }
+      if (y > hi) { hi = y; hiE = l.edge.id; }
+    }
+    const d = hi - lo;
+    if (d > ele.worstM) { ele.worstM = d; ele.worstAt = { node: node.id, lo: loE, hi: hiE }; }
+    if (d > ELEV_MISMATCH) {
+      ele.fails.push({ node: node.id, stepM: +d.toFixed(3), low: loE, high: hiE,
+        x: +node.x.toFixed(1), z: +node.z.toFixed(1) });
+      record('endpointStep', node.x, node.z, hiE,
+        `${node.id}: ${hiE} is ${(d * 100).toFixed(0)}cm above ${loE}`);
+    }
+  }
+  ele.worstM = +ele.worstM.toFixed(4);
+  result.checks.elevationMismatch = ele;
+  say(`  worst endpoint spread ${ele.worstM}m at ${ele.worstAt ? ele.worstAt.node : '-'}`);
+  assert(ele.fails.length === 0, `no node with endpoint spread > ${ELEV_MISMATCH}m`, `(${ele.fails.length})`);
+
+  // =============================================== 6. FLOATING GEOMETRY =====
+  say('\n— 6. floating / orphaned elevated geometry —');
+  const flo = { edges: [], floatingEdges: 0, unsupportedStations: 0, stations: 0,
+    openUnderside: 0, maxUnsupportedRunM: 0, floatingJunctions: 0 };
+  for (const e of edges) {
+    if (!(e.geo && e.geo.elevated)) continue;
+    const len = e.length || 1;
+    const nSt = Math.max(2, Math.ceil(len / DECK_DS));
+    const rec = { id: e.id, name: e.name, kind: e.kind, tunnel: !!e.tunnel,
+      stations: nSt + 1, airborne: 0, unsupported: 0, supported: 0,
+      openUnderside: 0, maxDropM: 0, maxRunM: 0 };
+    let run = 0;
+    for (let i = 0; i <= nSt; i++) {
+      const s = NET.sample(e.id, i / nSt, sA);
+      const x = s.point.x, z = s.point.z, deckY = s.point.y;
+      flo.stations++;
+      const groundY = HF ? HF.height(x, z) : 0;
+      const drop = deckY - groundY;
+      rec.maxDropM = Math.max(rec.maxDropM, drop);
+      if (drop <= DECK_DROP) { run = 0; continue; }   // deck is on the ground
+      rec.airborne++;
+      // Pier detection has to be HORIZONTAL. A pier runs from the ground to the
+      // soffit with no gap (roads.js:1363-1372 puts its top at deck - deckT,
+      // which IS the soffit), so any vertical probe under the deck starts
+      // INSIDE the pier and exits at ground level — indistinguishable from open
+      // air. A ray flown across the column at mid height either hits built
+      // structure or nothing. Terrain triangles are rejected by checking the
+      // hit against the analytic heightfield.
+      const hw = (e.geo && e.geo.hw) || e.width * 0.5;
+      const soffit = deckY - 1.8;
+      const ym = (soffit + groundY) * 0.5;
+      let support = false;
+      if (soffit - groundY > 1.0) {
+        const off = hw + 6;
+        _o3.set(x - s.right.x * off, ym, z - s.right.z * off);
+        _d3.set(s.right.x, 0, s.right.z);
+        if (castSolid(_o3, _d3, off * 2, hit) &&
+            HF.height(hit.point.x, hit.point.z) < hit.point.y - 0.25) support = true;
+      }
+      if (support) { rec.supported++; run = 0; }
+      else {
+        rec.unsupported++; flo.unsupportedStations++;
+        run += len / nSt;
+        rec.maxRunM = Math.max(rec.maxRunM, run);
+      }
+      // Underside must exist: from just above the ground, a ray up must find
+      // the soffit before it reaches the deck.
+      const yUnder = Math.max(groundY + 0.3, deckY - 6);
+      if (yUnder < deckY - 0.4) {
+        if (!castSolid(_o3.set(x, yUnder, z), UP, deckY - yUnder + 0.6, hit)) {
+          rec.openUnderside++; flo.openUnderside++;
+          record('openUnderside', x, z, e.id, `deck ${drop.toFixed(1)}m up with no soffit`);
+        }
+      }
+    }
+    // Dedicated pier sweep at 1.5 m. The 4 m station grid straddles piers (a
+    // concrete pier is only 2.2 m deep along the road, roads.js:1367-1372), so
+    // station-level detection under-counts them and inflates the apparent span.
+    const pierAt = [];
+    const pSt = Math.max(2, Math.ceil(len / 1.5));
+    for (let i = 0; i <= pSt; i++) {
+      const s = NET.sample(e.id, i / pSt, sB);
+      const gY = HF ? HF.height(s.point.x, s.point.z) : 0;
+      const soffit = s.point.y - 1.8;
+      if (soffit - gY <= 1.0) continue;
+      const hw2 = (e.geo && e.geo.hw) || e.width * 0.5;
+      const off2 = hw2 + 6;
+      const ym2 = (soffit + gY) * 0.5;
+      _o3.set(s.point.x - s.right.x * off2, ym2, s.point.z - s.right.z * off2);
+      _d3.set(s.right.x, 0, s.right.z);
+      if (castSolid(_o3, _d3, off2 * 2, hit) &&
+          HF.height(hit.point.x, hit.point.z) < hit.point.y - 0.25) {
+        const sM = (i / pSt) * len;
+        if (!pierAt.length || sM - pierAt[pierAt.length - 1] > 3) pierAt.push(+sM.toFixed(1));
+      }
+    }
+    rec.piers = pierAt.length;
+    rec.pierAtM = pierAt;
+    // Longest run of deck with no support: gaps between piers, plus the two
+    // end gaps measured from the abutment.
+    let span = 0, prev = 0;
+    for (const s of pierAt) { span = Math.max(span, s - prev); prev = s; }
+    span = Math.max(span, len - prev);
+    rec.maxSpanM = +span.toFixed(1);
+    rec.maxDropM = +rec.maxDropM.toFixed(2);
+    rec.maxRunM = +rec.maxRunM.toFixed(1);
+    // A real bridge spans between piers (concrete pier spacing is 46 m,
+    // roads.js:1360), so isolated unsupported stations are NOT a defect. An
+    // edge is FLOATING when it is airborne and has no support anywhere at all.
+    // Tunnels get no piers at all (roads.js:1501 runs _buildTunnel INSTEAD of
+    // _buildBridge), so a pier count on a tunnel row is an incidental hit and
+    // must not decide anything. A tunnel deck that is airborne at all is
+    // already reported by boreAboveGround in check 1.
+    rec.pierExpected = !e.tunnel;
+    if (!e.tunnel && rec.airborne > 0 && rec.piers === 0) {
+      rec.floating = true; flo.floatingEdges++;
+      const s = NET.sample(e.id, 0.5, sA);
+      record('floatingDeck', s.point.x, s.point.z, e.id,
+        `${e.id} airborne at ${rec.airborne}/${rec.stations} stations, ZERO piers, max drop ${rec.maxDropM}m`);
+    } else rec.floating = false;
+    if (!e.tunnel) flo.maxUnsupportedRunM = Math.max(flo.maxUnsupportedRunM, rec.maxSpanM);
+    flo.edges.push(rec);
+    say(`  ${e.id} ${e.name}: airborne ${rec.airborne}/${rec.stations} ` +
+        `piers ${rec.piers} longest span ${rec.maxSpanM}m ` +
+        `maxDrop ${rec.maxDropM}m openUnder ${rec.openUnderside}` +
+        (rec.floating ? '  <<< FLOATING' : ''));
+  }
+  // Junction plates at nodes touching an elevated edge: same test, because a
+  // trimmed bridge end leaves the junction patch spanning the abutment.
+  for (const node of nodes.values()) {
+    if (!node.edges.some((l) => l.edge.geo && l.edge.geo.elevated)) continue;
+    if (!(node.radius > 0)) continue;
+    const groundY = HF ? HF.height(node.x, node.z) : 0;
+    const deckY = node.y;
+    const drop = deckY - groundY;
+    if (drop <= DECK_DROP) continue;
+    const ym = (deckY - 1.8 + groundY) * 0.5;
+    const off = node.radius + 8;
+    _o3.set(node.x - off, ym, node.z);
+    _d3.set(1, 0, 0);
+    const support = deckY - 1.8 - groundY > 1.0 &&
+      castSolid(_o3, _d3, off * 2, hit) &&
+      HF.height(hit.point.x, hit.point.z) < hit.point.y - 0.25;
+    if (!support) {
+      flo.floatingJunctions++;
+      record('floatingJunction', node.x, node.z, '',
+        `${node.id} junction plate r=${node.radius.toFixed(1)}m sits ${drop.toFixed(1)}m up with nothing under it`);
+    }
+  }
+  flo.maxUnsupportedRunM = +flo.maxUnsupportedRunM.toFixed(1);
+  result.checks.floating = flo;
+  assert(flo.floatingEdges === 0, 'no elevated edge is wholly unsupported', `(${flo.floatingEdges})`);
+  assert(flo.openUnderside === 0, 'every elevated deck is closed underneath', `(${flo.openUnderside})`);
+  say(`  ${flo.unsupportedStations}/${flo.stations} deck stations span between piers ` +
+      `(longest unsupported run ${flo.maxUnsupportedRunM}m); ${flo.floatingJunctions} floating junction plates`);
+
+  // ===================================================== 7. REACHABILITY ====
+  say('\n— 7. reachability —');
+  // The game spawns the player with respawnPointNear(-480, 40) (main.js:304).
+  const spawn = world.respawnPointNear(-480, 40);
+  const near = NET.nearest(spawn.position.x, spawn.position.z, sA);
+  const spawnEdge = NET.edgeById.get(near.edgeId);
+  const spawnNode = spawnEdge ? spawnEdge.a.id : ROAD_GRAPH.nodes[0].id;
+  const seen = new Set([spawnNode]);
+  const edgeSeen = new Set();
+  const queue = [spawnNode];
+  while (queue.length) {
+    const id = queue.pop();
+    const n = nodes.get(id);
+    if (!n) continue;
+    for (const l of n.edges) {
+      edgeSeen.add(l.edge.id);
+      const other = l.atStart ? l.edge.b.id : l.edge.a.id;
+      if (!seen.has(other)) { seen.add(other); queue.push(other); }
+    }
+  }
+  const unreachableNodes = [];
+  for (const n of nodes.values()) {
+    if (!seen.has(n.id)) {
+      unreachableNodes.push({ node: n.id, x: +n.x.toFixed(1), z: +n.z.toFixed(1) });
+      record('unreachableNode', n.x, n.z, '', `${n.id} cannot be driven to from spawn`);
+    }
+  }
+  const unreachableEdges = [];
+  for (const e of edges) {
+    if (!edgeSeen.has(e.id)) {
+      unreachableEdges.push({ edge: e.id, name: e.name });
+      const s = NET.sample(e.id, 0.5, sA);
+      record('unreachableEdge', s.point.x, s.point.z, e.id, `${e.id} ${e.name} unreachable from spawn`);
+    }
+  }
+  const reach = {
+    spawnXZ: [+spawn.position.x.toFixed(1), +spawn.position.z.toFixed(1)],
+    spawnEdge: near.edgeId, spawnNode,
+    reachableNodes: seen.size, totalNodes: nodes.size,
+    reachableEdges: edgeSeen.size, totalEdges: edges.length,
+    unreachableNodes, unreachableEdges,
+  };
+  result.checks.reachability = reach;
+  say(`  spawn ${reach.spawnXZ} on ${reach.spawnEdge} (node ${spawnNode}); ` +
+      `reached ${seen.size}/${nodes.size} nodes, ${edgeSeen.size}/${edges.length} edges`);
+  assert(unreachableNodes.length === 0, 'every node is reachable by driving', `(${unreachableNodes.length} orphaned)`);
+  assert(unreachableEdges.length === 0, 'every edge is reachable by driving', `(${unreachableEdges.length} orphaned)`);
+
+  // named routes must resolve to a connected chain
+  const rts = { total: 0, resolved: 0, broken: [], detail: [] };
+  for (const name of Object.keys(ROAD_ROUTES)) {
+    rts.total++;
+    const before = routeErrors.length;
+    const r = NET.buildRoute(name);
+    const gaps = routeErrors.length - before;
+    if (r && gaps === 0) rts.resolved++;
+    else rts.broken.push({ route: name, gaps, msgs: routeErrors.slice(before) });
+    rts.detail.push({ route: name, legs: r ? r.edges.length : 0,
+      lengthM: r ? +r.length.toFixed(0) : 0, checkpoints: r ? r.checkpoints.length : 0, gaps });
+  }
+  rts.routeErrors = routeErrors.slice();
+  result.checks.routes = rts;
+  say(`  routes: ${rts.resolved}/${rts.total} resolve cleanly` +
+      (rts.broken.length ? ` — broken: ${rts.broken.map((b) => b.route).join(', ')}` : ''));
+  assert(rts.broken.length === 0, 'every named route resolves to a connected chain', `(${rts.broken.length} broken)`);
+
+  // =================================================== 8. TOPOLOGY SANITY ===
+  say('\n— 8. topology sanity —');
+  const pairKey = new Map();
+  const dup = [];
+  for (const e of ROAD_GRAPH.edges) {
+    const k = e.from < e.to ? `${e.from}|${e.to}` : `${e.to}|${e.from}`;
+    if (pairKey.has(k)) dup.push({ pair: k, edges: [pairKey.get(k), e.id] });
+    else pairKey.set(k, e.id);
+  }
+  // Two edges joining the same node pair are only a problem when they also
+  // share a CORRIDOR: measure how close the two carriageways actually come,
+  // and how much air is between them where they are closest.
+  for (const d of dup) {
+    const A = NET.edgeById.get(d.edges[0]), B = NET.edgeById.get(d.edges[1]);
+    if (!A || !B) continue;
+    const hwA = (A.geo && A.geo.hw) || A.width * 0.5;
+    const hwB = (B.geo && B.geo.hw) || B.width * 0.5;
+    let minLat = Infinity, dyThere = 0, atX = 0, atZ = 0, overlap = 0;
+    const stepA = Math.max(1, Math.round(4 / (A.ds || 4)));
+    for (let i = 0; i < A.n; i += stepA) {
+      let bd = Infinity, byy = 0;
+      for (let j = 0; j < B.n; j++) {
+        const dx = B.px[j] - A.px[i], dz = B.pz[j] - A.pz[i];
+        const dd = dx * dx + dz * dz;
+        if (dd < bd) { bd = dd; byy = B.py[j]; }
+      }
+      const lat = Math.sqrt(bd);
+      const dy = Math.abs(byy - A.py[i]);
+      // Skip the shared junctions themselves.
+      const nearNode = [A.a, A.b].some((nd) => Math.hypot(nd.x - A.px[i], nd.z - A.pz[i]) < 30);
+      if (nearNode) continue;
+      if (lat < hwA + hwB && dy < 3) overlap++;
+      if (lat < minLat) { minLat = lat; dyThere = dy; atX = A.px[i]; atZ = A.pz[i]; }
+    }
+    d.minLateralM = isFinite(minLat) ? +minLat.toFixed(2) : null;
+    d.dyAtClosestM = +dyThere.toFixed(2);
+    d.clearanceNeededM = +(hwA + hwB).toFixed(1);
+    d.overlappingStations = overlap;
+    d.at = { x: +atX.toFixed(1), z: +atZ.toFixed(1) };
+    if (overlap > 0) {
+      record('corridorOverlap', atX, atZ, d.edges[0],
+        `${d.edges.join(' / ')} share a corridor: ${overlap} stations closer than ${d.clearanceNeededM}m with < 3m of air`);
+    }
+  }
+  // Roads that CROSS in plan without a shared junction, at nearly the same
+  // height: their meshes intersect, so a driver hits a wall of tarmac.
+  const segs = [];
+  for (const e of edges) {
+    const stepI = Math.max(1, Math.round(4 / (e.ds || 4)));
+    for (let i = 0; i + stepI < e.n; i += stepI) {
+      segs.push({ e, x0: e.px[i], z0: e.pz[i], y0: e.py[i],
+        x1: e.px[i + stepI], z1: e.pz[i + stepI], y1: e.py[i + stepI] });
+    }
+  }
+  const CELL = 24;
+  const grid = new Map();
+  const ckey = (a, b) => `${a},${b}`;
+  for (let k = 0; k < segs.length; k++) {
+    const s = segs[k];
+    const i0 = Math.floor(Math.min(s.x0, s.x1) / CELL), i1 = Math.floor(Math.max(s.x0, s.x1) / CELL);
+    const j0 = Math.floor(Math.min(s.z0, s.z1) / CELL), j1 = Math.floor(Math.max(s.z0, s.z1) / CELL);
+    for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) {
+      const kk = ckey(i, j);
+      let arr = grid.get(kk);
+      if (!arr) { arr = []; grid.set(kk, arr); }
+      arr.push(k);
+    }
+  }
+  const crossSeen = new Set();
+  const crossings = [];
+  for (const arr of grid.values()) {
+    for (let a = 0; a < arr.length; a++) {
+      for (let b = a + 1; b < arr.length; b++) {
+        const A = segs[arr[a]], B = segs[arr[b]];
+        if (A.e === B.e) continue;
+        const rx = A.x1 - A.x0, rz = A.z1 - A.z0;
+        const sx = B.x1 - B.x0, sz = B.z1 - B.z0;
+        const den = rx * sz - rz * sx;
+        if (Math.abs(den) < 1e-9) continue;
+        const t = ((B.x0 - A.x0) * sz - (B.z0 - A.z0) * sx) / den;
+        const u = ((B.x0 - A.x0) * rz - (B.z0 - A.z0) * rx) / den;
+        if (t < 0 || t > 1 || u < 0 || u > 1) continue;
+        const px = A.x0 + rx * t, pz = A.z0 + rz * t;
+        const ya = A.y0 + (A.y1 - A.y0) * t, yb = B.y0 + (B.y1 - B.y0) * u;
+        // Ignore the junction itself: near a shared node the two roads are
+        // MEANT to meet, and the junction patch resolves it.
+        let atNode = false;
+        for (const nd of [A.e.a, A.e.b, B.e.a, B.e.b]) {
+          if (Math.hypot(nd.x - px, nd.z - pz) < Math.max(26, nd.radius + 8)) { atNode = true; break; }
+        }
+        if (atNode) continue;
+        const dy = Math.abs(ya - yb);
+        const key = `${Math.round(px / 8)},${Math.round(pz / 8)}`;
+        if (crossSeen.has(key)) continue;
+        crossSeen.add(key);
+        // How much room does the LOWER road's structure need before the upper
+        // road can pass over it? A tunnel needs its whole arch (WALL 2.1 + R);
+        // an open road needs a car's height plus a bridge deck.
+        const lower = ya < yb ? A.e : B.e, upper = ya < yb ? B.e : A.e;
+        const lowHw = (lower.geo && lower.geo.hw) || lower.width * 0.5;
+        const need = lower.tunnel ? 2.1 + lowHw + 1.0 + 0.4 : (CEIL_LOW + 1.15);
+        const c = { a: A.e.id, b: B.e.id, x: +px.toFixed(1), z: +pz.toFixed(1),
+          dyM: +dy.toFixed(2), lower: lower.id, upper: upper.id,
+          neededM: +need.toFixed(2), sameLevel: dy < CROSS_DY,
+          foulsStructure: dy < need };
+        crossings.push(c);
+        if (dy < CROSS_DY) {
+          record('crossNoJunction', px, pz, A.e.id,
+            `${A.e.id} x ${B.e.id} cross in plan, dy ${dy.toFixed(2)}m, no junction`);
+        } else if (c.foulsStructure) {
+          record('crossFoulsStructure', px, pz, lower.id,
+            `${upper.id} passes ${dy.toFixed(2)}m over ${lower.id} but ${lower.id} needs ${need.toFixed(2)}m` +
+            (lower.tunnel ? ' — the tunnel arch comes up THROUGH it' : ''));
+        }
+      }
+    }
+  }
+  const sameLevel = crossings.filter((c) => c.sameLevel);
+  const fouled = crossings.filter((c) => c.foulsStructure);
+  const topo = { duplicatePairs: dup, segments: segs.length,
+    crossings: crossings.length, sameLevelCrossings: sameLevel.length,
+    foulingCrossings: fouled.length, crossingList: crossings.slice(0, 60) };
+  result.checks.topology = topo;
+  say(`  ${dup.length} duplicate node pairs${dup.length ? ': ' + dup.map((d) => d.edges.join('=')).join(', ') : ''}`);
+  say(`  ${crossings.length} plan crossings without a junction ` +
+      `(${sameLevel.length} at the same height, ${fouled.length} without room for the lower structure)`);
+  assert(sameLevel.length === 0, 'no two roads cross at the same height without a junction', `(${sameLevel.length})`);
+  assert(fouled.length === 0, 'every grade separation clears the lower structure', `(${fouled.length})`);
+
+  // ================================================ 9. GRADE / DRIVABILITY ==
+  // A road that is too steep is not a road. hardGrade is the ceiling the
+  // profile solver promises never to exceed (roadgraph.js:44-51); 0.30 is the
+  // point past which a car with this handling model simply slides back down.
+  say('\n— 9. grade / drivability —');
+  const gra = { edges: [], overHard: 0, undrivable: 0, worstPct: 0, worstEdge: null };
+  for (const e of edges) {
+    let mx = 0, mi = 0;
+    for (let i = 0; i < e.n; i++) {
+      const g0 = Math.abs(e.grade[i]);
+      if (g0 > mx) { mx = g0; mi = i; }
+    }
+    const chord = e.length > 1 ? Math.abs(e.py[e.n - 1] - e.py[0]) / e.length : 0;
+    // SUSTAINED grade over a 20 m window. A single-sample spike is a bump (the
+    // seam auditor's business); 20 m of 35% is a wall you cannot climb.
+    const w = Math.max(1, Math.round(20 / (e.ds || 1)));
+    let sus = 0, si = 0;
+    for (let i = 0; i + w < e.n; i++) {
+      const g20 = Math.abs(e.py[i + w] - e.py[i]) / (w * e.ds);
+      if (g20 > sus) { sus = g20; si = i + (w >> 1); }
+    }
+    const rec = {
+      id: e.id, name: e.name, kind: e.kind,
+      maxGradePct: +(mx * 100).toFixed(1), grade20mPct: +(sus * 100).toFixed(1),
+      chordGradePct: +(chord * 100).toFixed(1),
+      hardGradePct: +(e.hardGrade * 100).toFixed(1),
+      lengthM: +e.length.toFixed(1), riseM: +(e.py[e.n - 1] - e.py[0]).toFixed(1),
+      x: +e.px[mi].toFixed(1), z: +e.pz[mi].toFixed(1),
+      sustainedAt: { x: +e.px[si].toFixed(1), z: +e.pz[si].toFixed(1) },
+    };
+    if (sus > gra.worstPct) { gra.worstPct = sus; gra.worstEdge = e.id; }
+    if (mx > e.hardGrade + 0.005) {
+      rec.overHard = true; gra.overHard++;
+      record('overGrade', e.px[mi], e.pz[mi], e.id,
+        `${e.id} ${e.name} peaks at ${rec.maxGradePct}% (${e.kind} hard limit ${rec.hardGradePct}%), sustained ${rec.grade20mPct}%`);
+    }
+    if (sus > 0.30) {
+      rec.undrivable = true; gra.undrivable++;
+      record('undrivableGrade', e.px[si], e.pz[si], e.id,
+        `${e.id} ${e.name} holds ${rec.grade20mPct}% for 20m — chord ${rec.chordGradePct}% over ${rec.lengthM}m (rise ${rec.riseM}m)`);
+    }
+    if (rec.overHard || rec.undrivable) gra.edges.push(rec);
+  }
+  gra.worstPct = +(gra.worstPct * 100).toFixed(1);
+  result.checks.grade = gra;
+  for (const r of gra.edges) {
+    say(`  ${r.id} ${r.name} (${r.kind}): peak ${r.maxGradePct}% sustained20m ${r.grade20mPct}% ` +
+        `chord ${r.chordGradePct}% limit ${r.hardGradePct}% — rise ${r.riseM}m over ${r.lengthM}m`);
+  }
+  say(`  worst SUSTAINED grade on the island ${gra.worstPct}% (${gra.worstEdge})`);
+  assert(gra.overHard === 0, 'no edge exceeds its own hardGrade', `(${gra.overHard})`);
+  assert(gra.undrivable === 0, 'no edge steeper than 30%', `(${gra.undrivable})`);
+
+  result.buriedProbes = buriedProbes;
+  assert(errors.length === 0, 'zero console errors', `(${errors.length})`);
+  await finish(result);
+}
+
+// ---------------------------------------------------------------------------
+
+const COLORS = {
+  blocking: '#ffffff', lowCeiling: HEX.popRed, noRoof: HEX.popMagenta, openBore: HEX.popOrange,
+  portalStep: HEX.popYellow, portalKink: HEX.popViolet, portalNoSurface: '#ff8adf',
+  deadPortal: HEX.popCyan, deadEnd: HEX.popCyan, orphanNode: '#ffffff',
+  boreAboveGround: HEX.popOrange, exposedArch: HEX.popRed,
+  overGrade: HEX.popYellow, undrivableGrade: HEX.popRed, corridorOverlap: HEX.popMagenta,
+  forcedTurn: HEX.popOrange,
+  hairpinThrough: HEX.popOrange, phantomThrough: HEX.popViolet,
+  endpointStep: HEX.popYellow, floatingDeck: HEX.popRed, openUnderside: HEX.popMagenta,
+  floatingJunction: HEX.popLime, unreachableNode: '#ffffff', unreachableEdge: '#ffffff',
+  crossNoJunction: HEX.popLime, crossFoulsStructure: '#ffffff',
+};
+
+async function finish(result) {
+  const cv = document.getElementById('cv');
+  const g = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  g.fillStyle = HEX.inkDark;
+  g.fillRect(0, 0, W, H);
+
+  const mapSize = 960, mx = 24, my = 24, extent = 950;
+  const toX = (x) => mx + ((x + extent) / (extent * 2)) * mapSize;
+  const toY = (z) => my + ((z + extent) / (extent * 2)) * mapSize;
+  g.fillStyle = '#221f36';
+  g.fillRect(mx, my, mapSize, mapSize);
+
+  if (WORLD && WORLD.heightfield) {
+    const N = 200, cell = mapSize / N;
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+      const wx = -extent + (i / N) * extent * 2, wz = -extent + (j / N) * extent * 2;
+      const h = WORLD.heightfield.height(wx, wz);
+      g.fillStyle = h <= 0.2 ? '#1c3f5a' : `rgb(${58 + h * 0.5 | 0},${90 + h * 0.35 | 0},${71 + h * 0.2 | 0})`;
+      g.fillRect(mx + i * cell, my + j * cell, cell + 1, cell + 1);
+    }
+  }
+  if (NET && NET.graph) {
+    const out = {};
+    for (const e of NET.edges) {
+      g.strokeStyle = e.tunnel ? 'rgba(255,210,63,0.95)'
+        : e.bridge ? 'rgba(63,224,232,0.95)' : 'rgba(253,246,230,0.34)';
+      g.lineWidth = (e.tunnel || e.bridge) ? 3 : 1.5;
+      g.beginPath();
+      for (let k = 0; k <= 24; k++) {
+        const s = NET.sample(e.id, k / 24, out);
+        if (!s || !s.point) break;
+        if (k === 0) g.moveTo(toX(s.point.x), toY(s.point.z));
+        else g.lineTo(toX(s.point.x), toY(s.point.z));
+      }
+      g.stroke();
+    }
+    g.fillStyle = 'rgba(253,246,230,0.5)';
+    for (const n of NET.nodes.values()) {
+      g.fillRect(toX(n.x) - 1.5, toY(n.z) - 1.5, 3, 3);
+    }
+  }
+  for (const inc of result.incidents) {
+    g.fillStyle = COLORS[inc.kind] || '#fff';
+    g.beginPath();
+    g.arc(toX(inc.x), toY(inc.z), 5, 0, Math.PI * 2);
+    g.fill();
+  }
+
+  let px = mx + mapSize + 26, py = my + 10;
+  const write = (t, size = 15, color = HEX.paper, weight = '') => {
+    g.font = `${weight} ${size}px ui-monospace,Menlo,monospace`;
+    g.fillStyle = color;
+    g.fillText(String(t).slice(0, 44), px, py);
+    py += size * 1.42;
+  };
+  write('MAP LOGIC AUDIT', 25, HEX.popYellow, 'bold');
+  const verdict = result.fail === 0 && result.pass > 0;
+  write(verdict ? `ALL ${result.pass} CHECKS PASSED` : `${result.fail} FAILED / ${result.pass} passed`,
+    22, verdict ? HEX.popLime : HEX.popRed, 'bold');
+  py += 6;
+
+  const c = result.checks || {};
+  if (c.tunnelClearance) {
+    write('tunnels', 16, HEX.popCyan, 'bold');
+    for (const t of c.tunnelClearance.edges) {
+      write(`${t.id} head min ${t.minM}m mid ${t.centreMinM}m`, 14, t.minM < CEIL_LOW ? HEX.popRed : HEX.paperShade);
+      write(`   low ${t.lowCeiling} block ${t.blocking} grade ${t.gradePct}%`, 13,
+        t.blocking ? HEX.popRed : HEX.paperShade);
+      write(`   cover ${t.minCoverM}m exposed run ${t.interiorExposedM}m`, 13,
+        t.interiorExposedM > 8 ? HEX.popRed : HEX.paperShade);
+    }
+  }
+  if (c.grade) {
+    write('grade', 16, HEX.popCyan, 'bold');
+    write(`worst ${c.grade.worstPct}% (${c.grade.worstEdge})`, 14,
+      c.grade.undrivable ? HEX.popRed : HEX.paperShade);
+    write(`overHard ${c.grade.overHard} undrivable ${c.grade.undrivable}`, 14,
+      c.grade.overHard ? HEX.popRed : HEX.paperShade);
+  }
+  if (c.portals) {
+    write('portals', 16, HEX.popCyan, 'bold');
+    write(`joins ${c.portals.pairs} step ${c.portals.steps} kink ${c.portals.kinks}`, 14, HEX.paperShade);
+    write(`worst fold ${(c.portals.maxStepM * 100).toFixed(0)}cm / ${c.portals.maxNormalDeg}deg`, 14, HEX.paperShade);
+    write(`dead portals ${c.portals.deadPortals}`, 14, c.portals.deadPortals ? HEX.popOrange : HEX.paperShade);
+  }
+  if (c.deadEnds) {
+    write('dead ends', 16, HEX.popCyan, 'bold');
+    write(`deg0 ${c.deadEnds.degree0.length} deg1 ${c.deadEnds.degree1.length}`, 14, HEX.paperShade);
+    write(`unintended ${c.deadEnds.unintended} blockers ${c.deadEnds.blockers}`, 14,
+      c.deadEnds.unintended ? HEX.popRed : HEX.paperShade);
+  }
+  if (c.angles) {
+    write('angles', 16, HEX.popCyan, 'bold');
+    write(`sharpest ${c.angles.sharpestDeg}deg  sharp pairs ${c.angles.sharpPairs}`, 14, HEX.paperShade);
+    write(`through-fails ${c.angles.throughFails.length} phantom ${c.angles.antiParallelMismatch.length}`,
+      14, c.angles.throughFails.length ? HEX.popRed : HEX.paperShade);
+  }
+  if (c.elevationMismatch) {
+    write('elevation', 16, HEX.popCyan, 'bold');
+    write(`worst ${(c.elevationMismatch.worstM * 100).toFixed(1)}cm  fails ${c.elevationMismatch.fails.length}`,
+      14, c.elevationMismatch.fails.length ? HEX.popRed : HEX.paperShade);
+  }
+  if (c.floating) {
+    write('elevated decks', 16, HEX.popCyan, 'bold');
+    write(`floating ${c.floating.floatingEdges} openUnder ${c.floating.openUnderside}`, 14,
+      c.floating.floatingEdges ? HEX.popRed : HEX.paperShade);
+    write(`longest unsupported run ${c.floating.maxUnsupportedRunM}m`, 14, HEX.paperShade);
+    write(`floating junctions ${c.floating.floatingJunctions}`, 14,
+      c.floating.floatingJunctions ? HEX.popOrange : HEX.paperShade);
+  }
+  if (c.reachability) {
+    write('reachability', 16, HEX.popCyan, 'bold');
+    write(`nodes ${c.reachability.reachableNodes}/${c.reachability.totalNodes}`, 14, HEX.paperShade);
+    write(`edges ${c.reachability.reachableEdges}/${c.reachability.totalEdges}`, 14, HEX.paperShade);
+  }
+  if (c.topology) {
+    write('topology', 16, HEX.popCyan, 'bold');
+    write(`dup pairs ${c.topology.duplicatePairs.length} crossings ${c.topology.crossings}`, 14, HEX.paperShade);
+    write(`same-level crossings ${c.topology.sameLevelCrossings}`, 14,
+      c.topology.sameLevelCrossings ? HEX.popRed : HEX.paperShade);
+  }
+  py += 4;
+  for (const f of (result.failures || []).slice(0, 8)) write('· ' + f, 13, HEX.popRed);
+
+  py = my + mapSize + 22;
+  px = mx;
+  let lx = mx;
+  g.font = '13px ui-monospace,monospace';
+  const used = new Set(result.incidents.map((i) => i.kind));
+  for (const [k, col] of Object.entries(COLORS)) {
+    if (!used.has(k)) continue;
+    g.fillStyle = col;
+    g.beginPath(); g.arc(lx + 5, py - 4, 5, 0, Math.PI * 2); g.fill();
+    g.fillStyle = HEX.paper;
+    g.fillText(k, lx + 14, py);
+    lx += 34 + g.measureText(k).width;
+    if (lx > mapSize - 60) { lx = mx; py += 18; }
+  }
+
+  window.__TEST_RESULT__ = result;
+  await postCanvas(cv, `logic_report_${LABEL}`);
+  await postReport(result);
+  window.__CAPTURE_DONE__ = true;
+  say(result.fail === 0 ? '\nDONE — clean' : `\nDONE — ${result.fail} failing`);
+}
+
+run().catch(async (err) => {
+  say('FATAL ' + ((err && err.stack) || err));
+  errors.push(String((err && err.stack) || err));
+  await finish({ name: 'logic_' + LABEL, label: LABEL, pass: 0, fail: 1,
+    failures: ['harness threw'], graph: null, checks: {}, incidents: [], errors });
+});
+</script>
+</body>
+</html>

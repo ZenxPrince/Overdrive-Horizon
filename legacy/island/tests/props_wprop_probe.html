@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>prop collider leak probe (agent wprop)</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>html,body{margin:0;background:#1a1730;color:#fdf6e6;font:12px/1.4 ui-monospace,Menlo,monospace}#log{padding:10px;white-space:pre-wrap}</style>
+</head>
+<body>
+<canvas id="cv" width="700" height="220"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+/**
+ * READ-ONLY probe for W20.1. Builds the world (which calls props.place() once),
+ * counts the ColliderSet records owned by props, then calls place() a SECOND
+ * time and counts again. A leak shows up as the count doubling.
+ *
+ * Also reports the bollard breakSpeed and how many bollards sit in the
+ * carriageway, for W20.2.
+ */
+import * as THREE from 'three';
+import { World } from '../src/world/world.js';
+import { HEX } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'wprop';
+const KIND_CYLINDER = 2;
+const KIND_BOX = 0;
+
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+
+/** Count live ColliderSet records whose owner is a prop. */
+function tally(cs) {
+  const t = { total: 0, prop: 0, propCyl: 0, propBox: 0, orphan: 0 };
+  for (const idx of cs._byId.values()) {
+    const rec = cs._items[idx];
+    if (!rec || rec.kind === -1) continue;
+    t.total++;
+    const o = rec.object;
+    if (o && o.def && Array.isArray(o.colliderIds)) {
+      t.prop++;
+      if (rec.kind === KIND_CYLINDER) t.propCyl++;
+      else if (rec.kind === KIND_BOX) t.propBox++;
+      // A record whose owner no longer claims its id is a leaked collider.
+      if (o.colliderIds.indexOf(rec.id) < 0) t.orphan++;
+    }
+  }
+  return t;
+}
+
+async function run() {
+  say('building world…');
+  const gl = document.createElement('canvas');
+  let renderer = null;
+  try { renderer = new THREE.WebGLRenderer({ canvas: gl, powerPreference: 'low-power' }); } catch {}
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+  const TIER = qs.get('tier') || 'medium';
+  Settings.set('quality', TIER);
+  const world = new World({ scene, renderer, camera, seed: 'sunset-runners', quality: TIER });
+  await world.build(() => {});
+  say('built. missing: ' + (world.missing.join(', ') || 'none'));
+
+  const props = world.props;
+  const cs = world.colliders;
+  if (!props || !cs) throw new Error('no props or no ColliderSet');
+
+  const R = { name: 'propprobe_' + LABEL, tier: TIER, errors };
+
+  R.propsAfter1 = props.props.length;
+  R.after1 = tally(cs);
+  say('after place() #1: props=' + R.propsAfter1 + '  ' + JSON.stringify(R.after1));
+
+  // `?legacy=1` reproduces the pre-fix place() exactly: the old code never
+  // called _removeCollider, so blanking colliderIds first makes the new call
+  // to _removeCollider a no-op and the records are orphaned just as before.
+  R.legacy = qs.get('legacy') === '1';
+  if (R.legacy) for (const p of props.props) p.colliderIds.length = 0;
+
+  props.place();
+
+  R.propsAfter2 = props.props.length;
+  R.after2 = tally(cs);
+  say('after place() #2: props=' + R.propsAfter2 + '  ' + JSON.stringify(R.after2));
+
+  R.leaked = R.after2.prop - R.after1.prop;
+  R.leakRatio = +(R.after2.prop / Math.max(1, R.after1.prop)).toFixed(3);
+
+  // Third call, to prove it is stable and not merely halved.
+  props.place();
+  R.after3 = tally(cs);
+  say('after place() #3: ' + JSON.stringify(R.after3));
+
+  // --- W20.2: bollard tuning ------------------------------------------------
+  const defs = new Map();
+  for (const p of props.props) if (!defs.has(p.def.name)) defs.set(p.def.name, p.def);
+  const bol = defs.get('bollard');
+  R.bollardBreakSpeed = bol ? bol.breakSpeed : null;
+  R.bollardBreakKmh = bol ? +(bol.breakSpeed * 3.6).toFixed(1) : null;
+  R.bollardMass = bol ? bol.mass : null;
+  R.bollardKick = bol ? bol.kick : null;
+  R.breakSpeeds = [];
+  for (const [name, d] of defs) R.breakSpeeds.push({ name, breakSpeed: d.breakSpeed, kmh: +(d.breakSpeed * 3.6).toFixed(1) });
+  R.breakSpeeds.sort((a, b) => b.breakSpeed - a.breakSpeed);
+
+  // How many bollards stand inside the carriageway?
+  const net = world.network;
+  let bollards = 0, inRoad = 0;
+  const worst = [];
+  if (net && net.nearest) {
+    for (const p of props.props) {
+      if (p.def.name !== 'bollard') continue;
+      bollards++;
+      const n = net.nearest(p.x, p.z);
+      if (!n) continue;
+      const hw = ((n.width || 12) * 0.5);
+      const d = n.dist !== undefined ? n.dist : (n.distance || 1e9);
+      if (d < hw) { inRoad++; worst.push({ x: +p.x.toFixed(1), z: +p.z.toFixed(1), frac: +(d / hw).toFixed(2) }); }
+    }
+  }
+  R.bollards = bollards;
+  R.bollardsInCarriageway = inRoad;
+  worst.sort((a, b) => a.frac - b.frac);
+  R.bollardWorst = worst.slice(0, 12);
+
+  // 15 km/h drive test: does a bollard break?
+  const v15 = 15 / 3.6;
+  R.breaksAt15kmh = bol ? v15 >= bol.breakSpeed : null;
+
+  R.pass = R.leaked === 0 && R.after2.orphan === 0 && R.after3.prop === R.after1.prop &&
+           R.breaksAt15kmh === true;
+
+  say('leaked=' + R.leaked + ' ratio=' + R.leakRatio + ' orphans=' + R.after2.orphan);
+  say('bollard breakSpeed=' + R.bollardBreakSpeed + ' (' + R.bollardBreakKmh + ' km/h)  breaksAt15kmh=' + R.breaksAt15kmh);
+  say('bollards=' + R.bollards + ' inCarriageway=' + R.bollardsInCarriageway);
+
+  const cv = document.getElementById('cv');
+  const g2 = cv.getContext('2d');
+  g2.fillStyle = HEX.inkDark; g2.fillRect(0, 0, cv.width, cv.height);
+  g2.fillStyle = R.pass ? (HEX.leafMid || '#8fd694') : HEX.popYellow;
+  g2.font = '18px monospace';
+  g2.fillText('propprobe ' + LABEL + (R.pass ? '  PASS' : '  FAIL'), 12, 32);
+  g2.fillText('prop records 1x/2x/3x: ' + R.after1.prop + ' / ' + R.after2.prop + ' / ' + R.after3.prop, 12, 64);
+  g2.fillText('cyl records 1x/2x: ' + R.after1.propCyl + ' / ' + R.after2.propCyl, 12, 96);
+  g2.fillText('orphans after 2x: ' + R.after2.orphan, 12, 128);
+  g2.fillText('bollard break ' + R.bollardBreakKmh + ' km/h  breaks@15: ' + R.breaksAt15kmh, 12, 160);
+  g2.fillText('bollards in carriageway: ' + R.bollardsInCarriageway + '/' + R.bollards, 12, 192);
+  window.__TEST_RESULT__ = R;
+  await postCanvas(cv, 'propprobe_report_' + LABEL);
+  await postReport(R);
+  window.__CAPTURE_DONE__ = true;
+  say('DONE');
+}
+
+run().catch(async (err) => {
+  say('FATAL ' + (err && err.stack || err));
+  await postReport({ name: 'propprobe_' + LABEL, fatal: String(err && err.stack || err) });
+  window.__CAPTURE_DONE__ = true;
+});
+</script>
+</body>
+</html>

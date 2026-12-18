@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>textures</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Preview page for src/core/assets.js — the procedural texture library.
+ *
+ *   sheet1/2/3  every texture as a labelled swatch, drawn 1:1 into a canvas
+ *               that exactly fills the capture viewport, so labels are legible
+ *   tiling      the six hero surfaces tiled 4x4 on the ground at a grazing
+ *               angle — the seam test and the mip test in one frame
+ *   applied     a small diorama: plastered building with a tiled roof, an
+ *               asphalt road with lane paint, a cobble plaza, a timber fence
+ */
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { Tex } from '../src/core/assets.js';
+import { HEX } from '../src/art/palette.js';
+
+const SHEET_W = 1600, SHEET_H = 900;
+const COLS = 6, ROWS = 3;
+
+/** Everything to show, in three pages of 18. */
+const NAMES = Tex.list();
+const EXTRA = [
+  { name: 'roofTile', opts: { normal: true }, label: 'roofTile ▸normal' },
+  { name: 'cobble', opts: { normal: true }, label: 'cobble ▸normal' },
+];
+const ENTRIES = NAMES.map((n) => ({ name: n, opts: {}, label: n })).concat(EXTRA);
+
+function makeSheet(page) {
+  const cv = document.createElement('canvas');
+  cv.width = SHEET_W; cv.height = SHEET_H;
+  const g = cv.getContext('2d');
+
+  // Paper ground with a faint warm gradient so the page itself is on-brand.
+  const bg = g.createLinearGradient(0, 0, SHEET_W, SHEET_H);
+  bg.addColorStop(0, HEX.paper);
+  bg.addColorStop(1, HEX.paperShade);
+  g.fillStyle = bg;
+  g.fillRect(0, 0, SHEET_W, SHEET_H);
+
+  const cw = SHEET_W / COLS, ch = SHEET_H / ROWS;
+  const pad = 11;
+  const sw = cw - pad * 2;
+  const swatch = Math.min(sw, ch - 62);
+
+  for (let i = 0; i < COLS * ROWS; i++) {
+    const idx = page * COLS * ROWS + i;
+    if (idx >= ENTRIES.length) break;
+    const e = ENTRIES[idx];
+    const gx = (i % COLS) * cw, gy = Math.floor(i / COLS) * ch;
+    const x = gx + (cw - swatch) / 2;
+    const y = gy + 10;
+
+    const tex = Tex.get(e.name, e.opts);
+    const info = Tex.info(e.name);
+
+    // Checkerboard behind, so alpha textures read as alpha and not as black.
+    // Deliberately a mid, slightly cool value: half the alpha textures in this
+    // library are warm cream road paint, and against a cream checker they were
+    // effectively invisible in the review screenshots.
+    const q = 12;
+    for (let cy2 = 0; cy2 < swatch; cy2 += q) {
+      for (let cx2 = 0; cx2 < swatch; cx2 += q) {
+        g.fillStyle = ((cx2 / q + cy2 / q) & 1) ? '#8d879c' : '#a8a2b6';
+        g.fillRect(x + cx2, y + cy2, Math.min(q, swatch - cx2), Math.min(q, swatch - cy2));
+      }
+    }
+
+    g.save();
+    g.beginPath();
+    g.rect(x, y, swatch, swatch);
+    g.clip();
+    g.imageSmoothingEnabled = true;
+    // Non-square tiles (lane paint, spark streaks) keep their aspect ratio.
+    const src = tex.image;
+    const ar = src.width / src.height;
+    let dw = swatch, dh = swatch;
+    if (ar > 1.05) dh = swatch / ar; else if (ar < 0.95) dw = swatch * ar;
+    g.drawImage(src, x + (swatch - dw) / 2, y + (swatch - dh) / 2, dw, dh);
+    g.restore();
+
+    // Ink frame, drawn slightly wobbly so the sheet feels hand-made too.
+    g.strokeStyle = HEX.inkMid;
+    g.lineWidth = 1.6;
+    g.globalAlpha = 0.75;
+    g.strokeRect(x + 0.5, y + 0.5, swatch - 1, swatch - 1);
+    g.globalAlpha = 1;
+
+    g.fillStyle = HEX.inkDark;
+    g.font = '600 17px "Helvetica Neue", Helvetica, Arial, sans-serif';
+    g.textAlign = 'center';
+    g.fillText(e.label, gx + cw / 2, y + swatch + 22, cw - 8);
+    g.fillStyle = HEX.inkMid;
+    g.font = '400 13px ui-monospace, Menlo, monospace';
+    const meta = info
+      ? `${src.width}px · ${info.tileMetersXY[0]}×${info.tileMetersXY[1]} m · ${e.opts.normal ? 'normal' : info.role}`
+      : `${src.width}px`;
+    g.fillText(meta, gx + cw / 2, y + swatch + 40, cw - 8);
+  }
+
+  // Header strip.
+  g.fillStyle = HEX.inkDark;
+  g.globalAlpha = 0.9;
+  g.fillRect(0, 0, SHEET_W, 3);
+  g.globalAlpha = 1;
+
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  return tex;
+}
+
+/**
+ * A painted gradient sky dome for the two 3D shots.
+ *
+ * The preview harness only gives us a flat clear colour, and a flat orange
+ * field behind the geometry makes every surface underneath it look like a
+ * material ball on a backdrop. A cheap gradient dome with a warm horizon band
+ * gives the shot aerial perspective to sit against, which is most of what
+ * separates "texture test" from "frame from the game".
+ */
+function paintedSkyDome() {
+  const cv = document.createElement('canvas');
+  cv.width = 16; cv.height = 512;
+  const g = cv.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 0, 512);
+  grad.addColorStop(0.00, HEX.skyZenith);
+  grad.addColorStop(0.30, HEX.skyMid);
+  grad.addColorStop(0.62, HEX.skyHorizon);
+  grad.addColorStop(0.78, HEX.skyHaze);
+  grad.addColorStop(1.00, HEX.sunsetRose);
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 16, 512);
+  // A couple of soft gouache cloud bands, so the dome is painted rather than
+  // ramped. Kept low-contrast: this is a backdrop, not the subject.
+  g.globalAlpha = 0.5;
+  for (const [y, h, c] of [[150, 26, HEX.cloudLit], [196, 16, HEX.cloudMid], [258, 20, HEX.cloudLit]]) {
+    const cg = g.createLinearGradient(0, y - h, 0, y + h);
+    cg.addColorStop(0, 'rgba(255,255,255,0)');
+    cg.addColorStop(0.5, c);
+    cg.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = cg;
+    g.fillRect(0, y - h, 16, h * 2);
+  }
+  g.globalAlpha = 1;
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const dome = new THREE.Mesh(
+    new THREE.SphereGeometry(600, 24, 20),
+    new THREE.MeshBasicMaterial({ map: tex, side: THREE.BackSide, fog: false, depthWrite: false })
+  );
+  dome.renderOrder = -1;
+  return dome;
+}
+
+/** A small upright label card for the 3D shots. */
+function labelCard(text, sub) {
+  const cv = document.createElement('canvas');
+  cv.width = 512; cv.height = 128;
+  const g = cv.getContext('2d');
+  g.fillStyle = HEX.paper;
+  g.globalAlpha = 0.94;
+  g.beginPath();
+  g.roundRect(6, 6, 500, 116, 14);
+  g.fill();
+  g.globalAlpha = 1;
+  g.strokeStyle = HEX.inkMid;
+  g.lineWidth = 4;
+  g.stroke();
+  g.fillStyle = HEX.inkDark;
+  g.font = '700 52px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  g.textAlign = 'center';
+  g.fillText(text, 256, sub ? 62 : 80, 470);
+  if (sub) {
+    g.fillStyle = HEX.inkMid;
+    g.font = '400 30px ui-monospace, Menlo, monospace';
+    g.fillText(sub, 256, 104, 470);
+  }
+  const t = new THREE.CanvasTexture(cv);
+  t.colorSpace = THREE.SRGBColorSpace;
+  const m = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.4, 0.6),
+    new THREE.MeshBasicMaterial({ map: t, transparent: true, toneMapped: false, depthWrite: false })
+  );
+  return m;
+}
+
+function surfaceMat(name, tileMetersX, sizeX, sizeZ, opts = {}) {
+  const rx = sizeX / tileMetersX;
+  const rz = sizeZ / tileMetersX;
+  const map = Tex.get(name, { repeat: [rx, rz] });
+  const mat = new THREE.MeshStandardMaterial({
+    map,
+    roughness: opts.roughness ?? 0.92,
+    metalness: opts.metalness ?? 0.0,
+    color: 0xffffff,
+  });
+  if (opts.normal) {
+    mat.normalMap = Tex.get(name, { normal: true, repeat: [rx, rz] });
+    mat.normalScale.set(opts.normalScale ?? 0.8, opts.normalScale ?? 0.8);
+  }
+  return mat;
+}
+
+previewPage({
+  title: 'Textures',
+  prefix: 'tex_',
+  background: HEX.skyHaze,
+  cameraPos: [0, 0, 10],
+  cameraTarget: [0, 0, 0],
+  shots: {
+    sheet1: { pos: [0, 0, 10], target: [0, 0, 0], fov: 45, warmup: 2, setup: (c) => c.showSheet(0) },
+    sheet2: { pos: [0, 0, 10], target: [0, 0, 0], fov: 45, warmup: 2, setup: (c) => c.showSheet(1) },
+    sheet3: { pos: [0, 0, 10], target: [0, 0, 0], fov: 45, warmup: 2, setup: (c) => c.showSheet(2) },
+    // Deliberately low and long: a grazing angle is where tiling repeats and
+    // bad mip behaviour actually show up, and it is also how a driver sees the
+    // ground. A top-down shot flatters every texture and proves nothing.
+    // The eye height is roughly a driver's, and the target sits far down the
+    // avenue so the panels run from filling the bottom of the frame to a few
+    // pixels tall at the horizon — one shot that exercises the whole mip chain.
+    tiling: { pos: [0, 3.1, 13.5], target: [0, 0.7, -20], fov: 50, warmup: 4, setup: (c) => c.showWorld('tiling') },
+    applied: { pos: [13.5, 3.5, 16.5], target: [1.0, 3.0, -4], fov: 46, warmup: 4, setup: (c) => c.showWorld('applied') },
+  },
+
+  async init(ctx) {
+    const t0 = performance.now();
+    Tex.warm();
+    console.log(`textures: painted ${Tex.list().length} textures in ${(performance.now() - t0).toFixed(0)} ms`);
+
+    // --- sheet quad --------------------------------------------------------
+    const sheets = [makeSheet(0), makeSheet(1), makeSheet(2)];
+    const sheetMat = new THREE.MeshBasicMaterial({ map: sheets[0], toneMapped: false });
+    const sheetMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), sheetMat);
+    sheetMesh.visible = false;
+    ctx.scene.add(sheetMesh);
+
+    // --- painted backdrop, shared by both 3D shots -------------------------
+    const sky = paintedSkyDome();
+    sky.visible = false;
+    ctx.scene.add(sky);
+
+    // --- tiling rig --------------------------------------------------------
+    const tilingGroup = new THREE.Group();
+    tilingGroup.visible = false;
+    ctx.scene.add(tilingGroup);
+    const heroes = [
+      ['asphalt', 4], ['cobble', 3], ['plaster', 2],
+      ['roofTile', 1.5], ['grassPainted', 4], ['woodPlank', 2],
+    ];
+    // Three receding rows of two quads, each showing exactly 4x4 repeats, so
+    // the eye compares tiling behaviour and not quad size. Two-wide rather than
+    // three keeps the near pair large enough in frame that a seam is obvious;
+    // the third row sits far enough back to exercise the mip chain hard.
+    const QUAD = 11, GAPX = 12.2, GAPZ = 14.5;
+    heroes.forEach(([name, tile], i) => {
+      const gx = (i % 2) - 0.5, gz = Math.floor(i / 2);
+      const px = gx * GAPX, pz = -gz * GAPZ - 2;
+      const mat = surfaceMat(name, tile, tile * 4, tile * 4, {
+        normal: name === 'roofTile' || name === 'cobble' || name === 'woodPlank',
+        normalScale: 0.7,
+      });
+      const q = new THREE.Mesh(new THREE.PlaneGeometry(QUAD, QUAD), mat);
+      q.rotation.x = -Math.PI / 2;
+      q.position.set(px, 0.02, pz);
+      q.receiveShadow = true;
+      tilingGroup.add(q);
+      // A shallow kerb round each quad: it casts a contact shadow onto the
+      // surface, which is the only way a flat swatch on flat ground stops
+      // looking like a decal floating in a void.
+      const kerbMat = surfaceMat('gravel', 2, QUAD + 0.6, 0.4, { roughness: 1 });
+      for (const [sx, sz, w, d] of [
+        [0, -(QUAD / 2 + 0.2), QUAD + 0.8, 0.4], [0, QUAD / 2 + 0.2, QUAD + 0.8, 0.4],
+        [-(QUAD / 2 + 0.2), 0, 0.4, QUAD + 0.8], [QUAD / 2 + 0.2, 0, 0.4, QUAD + 0.8],
+      ]) {
+        const k = new THREE.Mesh(new THREE.BoxGeometry(w, 0.24, d), kerbMat);
+        k.position.set(px + sx, 0.12, pz + sz);
+        k.castShadow = true;
+        k.receiveShadow = true;
+        tilingGroup.add(k);
+      }
+      // Labels sit low and small at the near kerb. At 1.8 scale they were
+      // 4.3 m wide and covered the surface they were supposed to be naming.
+      const card = labelCard(name, `4×4 tiles · ${tile} m`);
+      card.scale.setScalar(1.15);
+      card.position.set(px, 0.92, pz + QUAD / 2 + 0.9);
+      card.rotation.x = -0.5;
+      tilingGroup.add(card);
+    });
+    // A warm under-plane so the grazing edges have something to sit against,
+    // and so the frame has ground running all the way to the horizon haze.
+    const underMat = new THREE.MeshStandardMaterial({
+      map: Tex.get('sand', { repeat: [90, 90] }), roughness: 1,
+    });
+    const under = new THREE.Mesh(new THREE.PlaneGeometry(360, 360), underMat);
+    under.rotation.x = -Math.PI / 2;
+    under.receiveShadow = true;
+    tilingGroup.add(under);
+
+    // --- applied diorama ---------------------------------------------------
+    const applied = new THREE.Group();
+    applied.visible = false;
+    ctx.scene.add(applied);
+
+    // ground
+    // Runs well past the fog's far plane so the frame never shows the edge of
+    // the world against the sky.
+    const ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(320, 320),
+      surfaceMat('grassPainted', 4, 320, 320)
+    );
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    applied.add(ground);
+
+    // road strip running away from camera, with painted lines
+    const roadL = 44, roadW = 12;
+    const road = new THREE.Mesh(
+      new THREE.PlaneGeometry(roadW, roadL),
+      surfaceMat('asphalt', 4, roadW, roadL, { normal: true, normalScale: 0.5, roughness: 0.95 })
+    );
+    road.rotation.x = -Math.PI / 2;
+    road.position.set(-9, 0.02, -4);
+    road.receiveShadow = true;
+    applied.add(road);
+
+    const dash = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, roadL),
+      new THREE.MeshStandardMaterial({
+        map: Tex.get('roadLineDash', { repeat: [1, roadL / 8] }),
+        transparent: true, roughness: 0.9, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2,
+      })
+    );
+    dash.rotation.x = -Math.PI / 2;
+    dash.position.set(-9, 0.035, -4);
+    applied.add(dash);
+
+    for (const side of [-1, 1]) {
+      const edge = new THREE.Mesh(
+        new THREE.PlaneGeometry(1, roadL),
+        new THREE.MeshStandardMaterial({
+          map: Tex.get('roadLineSolid', { repeat: [1, roadL / 4] }),
+          transparent: true, roughness: 0.9, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2,
+        })
+      );
+      edge.rotation.x = -Math.PI / 2;
+      edge.position.set(-9 + side * (roadW / 2 - 0.7), 0.035, -4);
+      applied.add(edge);
+    }
+    const zebra = new THREE.Mesh(
+      new THREE.PlaneGeometry(roadW, 4),
+      new THREE.MeshStandardMaterial({
+        map: Tex.get('crosswalk', { repeat: [roadW / 4, 1] }),
+        transparent: true, roughness: 0.9, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2,
+      })
+    );
+    zebra.rotation.x = -Math.PI / 2;
+    zebra.position.set(-9, 0.04, 7);
+    applied.add(zebra);
+
+    // cobble plaza
+    const plaza = new THREE.Mesh(
+      new THREE.PlaneGeometry(16, 16),
+      surfaceMat('cobble', 3, 16, 16, { normal: true, normalScale: 0.9, roughness: 0.88 })
+    );
+    plaza.rotation.x = -Math.PI / 2;
+    plaza.position.set(4.5, 0.015, 4);
+    plaza.receiveShadow = true;
+    applied.add(plaza);
+
+    // building: plaster walls, brick base course, pitched terracotta roof
+    const bw = 9, bh = 6.4, bd = 8;
+    const wallMat = surfaceMat('plaster', 2, bw, bh, { normal: true, normalScale: 0.35, roughness: 0.95 });
+    const wallMatB = surfaceMat('plasterPink', 2, bd, bh, { roughness: 0.95 });
+    const body = new THREE.Mesh(
+      new THREE.BoxGeometry(bw, bh, bd),
+      [wallMatB, wallMatB, wallMat, wallMat, wallMat, wallMat]
+    );
+    body.position.set(2.5, bh / 2, -7);
+    body.castShadow = true;
+    body.receiveShadow = true;
+    applied.add(body);
+
+    const plinth = new THREE.Mesh(
+      new THREE.BoxGeometry(bw + 0.35, 1.2, bd + 0.35),
+      surfaceMat('brick', 2, bw, 1.2, { normal: true, normalScale: 0.7 })
+    );
+    plinth.position.set(2.5, 0.6, -7);
+    plinth.castShadow = true;
+    plinth.receiveShadow = true;
+    applied.add(plinth);
+
+    // Pitched roof. Eave sits on the wall head and overhangs; ridge is directly
+    // above the centre line. Getting these two constraints right is the whole
+    // job — a roof that floats or clips the wall wrecks the shot.
+    const pitch = 0.45;
+    const overhang = 0.7;
+    const run = bd / 2 + overhang;
+    const rise = Math.tan(pitch) * run;
+    const slopeLen = run / Math.cos(pitch);
+    const frontZ = -7 + bd / 2;
+    for (const side of [-1, 1]) {
+      const slab = new THREE.Mesh(
+        new THREE.BoxGeometry(bw + 1.2, 0.22, slopeLen),
+        surfaceMat('roofTile', 1.5, bw + 1.2, slopeLen, { normal: true, normalScale: 1.15, roughness: 0.85 })
+      );
+      slab.position.set(2.5, bh + rise / 2, -7 + side * (run / 2));
+      slab.rotation.x = side * pitch;
+      slab.castShadow = true;
+      slab.receiveShadow = true;
+      applied.add(slab);
+    }
+    // ridge beam
+    const ridge = new THREE.Mesh(
+      new THREE.BoxGeometry(bw + 1.3, 0.36, 0.55),
+      surfaceMat('roofTile', 1.5, bw, 0.55)
+    );
+    ridge.position.set(2.5, bh + rise + 0.12, -7);
+    ridge.castShadow = true;
+    applied.add(ridge);
+
+    // Windows: glass flush with the wall, timber frame proud of it, stone sill.
+    // The protruding frame is what gives a flat facade real depth.
+    const frameMat = surfaceMat('woodPlank', 2, 1, 1, { roughness: 0.9 });
+    const sillMat = surfaceMat('brick', 2, 1, 0.4);
+    for (let i = 0; i < 3; i++) {
+      for (let row = 0; row < 2; row++) {
+        const wx = 2.5 + (i - 1) * 2.9;
+        const wy = 1.95 + row * 2.7;
+        const glass = new THREE.Mesh(
+          new THREE.PlaneGeometry(1.5, 2.0),
+          new THREE.MeshStandardMaterial({
+            map: Tex.get('windowLit'), roughness: 0.5, emissiveMap: Tex.get('windowLit'),
+            emissive: new THREE.Color(0xffffff), emissiveIntensity: 0.22,
+          })
+        );
+        glass.position.set(wx, wy, frontZ + 0.012);
+        applied.add(glass);
+        for (const bar of [
+          [1.86, 0.19, 0.18, 0, 1.095], [1.86, 0.19, 0.18, 0, -1.095],
+          [0.19, 2.38, 0.18, -0.835, 0], [0.19, 2.38, 0.18, 0.835, 0],
+        ]) {
+          const b = new THREE.Mesh(new THREE.BoxGeometry(bar[0], bar[1], bar[2]), frameMat);
+          b.position.set(wx + bar[3], wy + bar[4], frontZ + 0.09);
+          b.castShadow = true;
+          b.receiveShadow = true;
+          applied.add(b);
+        }
+        const sill = new THREE.Mesh(new THREE.BoxGeometry(2.05, 0.16, 0.4), sillMat);
+        sill.position.set(wx, wy - 1.18, frontZ + 0.13);
+        sill.castShadow = true;
+        applied.add(sill);
+      }
+    }
+
+    // Striped awning over the ground floor, sloping down away from the wall.
+    const awning = new THREE.Mesh(
+      new THREE.PlaneGeometry(8.4, 1.9),
+      new THREE.MeshStandardMaterial({
+        map: Tex.get('awningStripe', { repeat: [4.2, 1 ] }), roughness: 0.95, side: THREE.DoubleSide,
+      })
+    );
+    awning.position.set(2.5, 3.42, frontZ + 0.9);
+    awning.rotation.x = -Math.PI / 2 + 0.55;
+    awning.castShadow = true;
+    applied.add(awning);
+
+    // hanging sign
+    const sign = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.7, 1.7),
+      new THREE.MeshStandardMaterial({ map: Tex.get('signKanji'), roughness: 0.9, side: THREE.DoubleSide })
+    );
+    sign.position.set(-1.4, 2.7, frontZ + 0.9);
+    sign.rotation.y = 0.85;
+    sign.castShadow = true;
+    applied.add(sign);
+
+    // paper lantern
+    const lantern = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.42, 0.42, 0.95, 18, 1, true),
+      new THREE.MeshStandardMaterial({
+        map: Tex.get('lanternPaper'), roughness: 1, side: THREE.DoubleSide,
+        emissiveMap: Tex.get('lanternPaper'), emissive: new THREE.Color(0xffffff), emissiveIntensity: 0.5,
+      })
+    );
+    lantern.position.set(6.9, 2.6, frontZ + 0.6);
+    applied.add(lantern);
+
+    // timber fence along the plaza edge
+    for (let i = 0; i < 7; i++) {
+      const panel = new THREE.Mesh(
+        new THREE.BoxGeometry(2.2, 1.5, 0.12),
+        surfaceMat('woodPlank', 2, 2.2, 1.5, { normal: true, normalScale: 0.9 })
+      );
+      panel.position.set(-2.6 + i * 2.3, 0.85, 11.6);
+      panel.castShadow = true;
+      panel.receiveShadow = true;
+      applied.add(panel);
+      const post = new THREE.Mesh(
+        new THREE.BoxGeometry(0.26, 1.9, 0.26),
+        surfaceMat('bark', 1.5, 0.3, 1.9, { normal: true, normalScale: 1.0 })
+      );
+      post.position.set(-3.7 + i * 2.3, 0.95, 11.6);
+      post.castShadow = true;
+      applied.add(post);
+    }
+
+    // a rusted metal shed to show metalPlate + rustEdge
+    const shed = new THREE.Mesh(
+      new THREE.BoxGeometry(4.2, 3, 3.4),
+      surfaceMat('metalPlate', 2, 4.2, 3, { normal: true, normalScale: 0.8, roughness: 0.6, metalness: 0.25 })
+    );
+    shed.position.set(13.5, 1.5, 1.5);
+    shed.castShadow = true;
+    shed.receiveShadow = true;
+    applied.add(shed);
+    const shedRoof = new THREE.Mesh(
+      new THREE.BoxGeometry(4.6, 0.16, 3.8),
+      surfaceMat('roofMetal', 2, 4.6, 3.8, { normal: true, normalScale: 1.0, roughness: 0.55, metalness: 0.3 })
+    );
+    shedRoof.position.set(13.5, 3.1, 1.5);
+    shedRoof.castShadow = true;
+    applied.add(shedRoof);
+    const rust = new THREE.Mesh(
+      new THREE.PlaneGeometry(4.2, 3),
+      new THREE.MeshStandardMaterial({
+        map: Tex.get('rustEdge'), transparent: true, roughness: 0.9,
+        polygonOffset: true, polygonOffsetFactor: -2,
+      })
+    );
+    rust.position.set(13.5, 1.5, 1.5 + 1.72);
+    applied.add(rust);
+
+    // rock + cliff chunk in the background so those get seen in context
+    // A cliff wall closing off the left of the frame, so the composition has a
+    // background mass instead of running straight out to empty grass. Sunk a
+    // little into the ground so the base is buried rather than floating.
+    const outcrop = new THREE.Mesh(
+      new THREE.BoxGeometry(14, 11, 7),
+      surfaceMat('cliff', 8, 14, 11, { roughness: 1 })
+    );
+    outcrop.position.set(-21, 5.0, -16);
+    outcrop.rotation.y = 0.28;
+    outcrop.castShadow = true;
+    outcrop.receiveShadow = true;
+    applied.add(outcrop);
+    const boulder = new THREE.Mesh(
+      new THREE.IcosahedronGeometry(1.5, 1),
+      surfaceMat('rock', 3, 3, 3, { roughness: 1 })
+    );
+    boulder.position.set(-2.4, 1.15, 9.2);
+    boulder.rotation.set(0.4, 0.9, 0.2);
+    boulder.castShadow = true;
+    boulder.receiveShadow = true;
+    applied.add(boulder);
+    // A second, smaller rock reading against the first — one lonely boulder in
+    // an empty field always looks placed; two of different sizes look found.
+    const boulder2 = new THREE.Mesh(
+      new THREE.IcosahedronGeometry(0.75, 1),
+      surfaceMat('rock', 3, 1.6, 1.6, { roughness: 1 })
+    );
+    boulder2.position.set(-0.9, 0.6, 10.6);
+    boulder2.rotation.set(0.9, 0.3, 0.5);
+    boulder2.castShadow = true;
+    applied.add(boulder2);
+
+    // scattered leaves + a shadow blob to show the decal sprites in place
+    const leaves = new THREE.Mesh(
+      new THREE.PlaneGeometry(9, 9),
+      new THREE.MeshStandardMaterial({
+        map: Tex.get('leafScatter', { repeat: [3, 3] }), transparent: true, roughness: 1,
+        polygonOffset: true, polygonOffsetFactor: -1,
+      })
+    );
+    leaves.rotation.x = -Math.PI / 2;
+    leaves.position.set(-4.5, 0.05, 7.5);
+    applied.add(leaves);
+
+    const skid = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.4, 12),
+      new THREE.MeshStandardMaterial({
+        map: Tex.get('skidDecal', { repeat: [1, 4] }), transparent: true, roughness: 1,
+        polygonOffset: true, polygonOffsetFactor: -3,
+      })
+    );
+    skid.rotation.x = -Math.PI / 2;
+    skid.position.set(-11.4, 0.045, 0);
+    applied.add(skid);
+    const skid2 = skid.clone();
+    skid2.material = skid.material.clone();
+    skid2.material.map = Tex.get('skidDecal', { repeat: [1, 4] });
+    skid2.position.x = -9.8;
+    applied.add(skid2);
+
+    // --- shot switching ----------------------------------------------------
+    ctx.showSheet = (page) => {
+      sheetMat.map = sheets[page];
+      sheetMat.needsUpdate = true;
+      sheetMesh.visible = true;
+      tilingGroup.visible = false;
+      applied.visible = false;
+      ctx.scene.background = new THREE.Color(HEX.paper).convertSRGBToLinear();
+      ctx.scene.fog = null;
+      sky.visible = false;
+      if (ctx.bounce) ctx.bounce.visible = false;
+      if (ctx.warmFill) ctx.warmFill.visible = false;
+      // Size the quad so it exactly fills the frustum at the shot distance.
+      ctx.camera.updateProjectionMatrix();
+      const dist = 10;
+      const h = 2 * dist * Math.tan((ctx.camera.fov * Math.PI) / 360);
+      const w = h * ctx.camera.aspect;
+      sheetMesh.scale.set(w, h, 1);
+      sheetMesh.position.set(0, 0, 0);
+      ctx.camera.position.set(0, 0, dist);
+      ctx.camera.lookAt(0, 0, 0);
+    };
+
+    ctx.showWorld = (which) => {
+      sheetMesh.visible = false;
+      tilingGroup.visible = which === 'tiling';
+      applied.visible = which === 'applied';
+      ctx.scene.background = new THREE.Color(HEX.skyHaze).convertSRGBToLinear();
+      sky.visible = true;
+      // Aerial perspective: distance goes warm cream, never grey. Without this
+      // the far end of the ground plane stays at full saturation and the frame
+      // has no depth at all.
+      ctx.scene.fog = new THREE.Fog(
+        new THREE.Color(HEX.skyHaze).convertSRGBToLinear(), 55, 260);
+
+      if (ctx.sun) {
+        // Key from stage left and LOW — about 25° of elevation, late afternoon.
+        // The previous rig put the sun behind the camera's shoulder, so every
+        // shadow fell away from the lens and the frame had no visible contact
+        // between any object and the ground. Raking it across the shot instead
+        // gives long shadows that run into the frame, which is the single
+        // biggest difference between "lit" and "flat".
+        ctx.sun.position.set(-48, 23, -7);
+        ctx.sun.target.position.set(2, 0, -1);
+        ctx.scene.add(ctx.sun.target);
+        ctx.sun.intensity = which === 'tiling' ? 3.4 : 3.6;
+        ctx.sun.color.set(HEX.sunLight).convertSRGBToLinear();
+        ctx.sun.shadow.camera.left = -50;
+        ctx.sun.shadow.camera.right = 50;
+        ctx.sun.shadow.camera.top = 50;
+        ctx.sun.shadow.camera.bottom = -50;
+        ctx.sun.shadow.camera.updateProjectionMatrix();
+      }
+      // Fill is deliberately thin. Three overlapping fills at 0.85 / 0.8 / 0.42
+      // summed to more light than the key, which is why the last pass rendered
+      // every shadow into nonexistence and every texture into a flat swatch.
+      // What is left: a cool sky wash, a weak warm ground bounce from the
+      // opposite side, and just enough warm ambient that the shadows read as
+      // indigo-violet rather than as holes.
+      if (ctx.hemi) {
+        ctx.hemi.color.set(HEX.skyBounce).convertSRGBToLinear();
+        ctx.hemi.groundColor.set(HEX.groundBounce).convertSRGBToLinear();
+        ctx.hemi.intensity = 0.5;
+      }
+      if (!ctx.bounce) {
+        ctx.bounce = new THREE.DirectionalLight(
+          new THREE.Color(HEX.groundBounce).convertSRGBToLinear(), 0.4);
+        ctx.bounce.position.set(38, 8, 26);
+        ctx.scene.add(ctx.bounce);
+      }
+      if (!ctx.warmFill) {
+        ctx.warmFill = new THREE.AmbientLight(
+          new THREE.Color(HEX.skyHaze).convertSRGBToLinear(), 0.22);
+        ctx.scene.add(ctx.warmFill);
+      }
+      ctx.bounce.visible = true;
+      ctx.warmFill.visible = true;
+    };
+
+    ctx.showSheet(0);
+  },
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>seam auditor</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>
+  html,body{margin:0;background:#1a1730;color:#fdf6e6;font:13px/1.5 ui-monospace,Menlo,monospace}
+  #cv{display:block;margin:0 auto}
+  #log{padding:12px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<canvas id="cv" width="1600" height="1000"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+/**
+ * SEAM / CONNECTIVITY AUDITOR.
+ *
+ * Builds the real composed world (terrain + roads + town + props) and then
+ * measures the surface a car actually drives on, by raycasting the same
+ * World.raycastDown query the wheels use:
+ *
+ *   1. WHEEL-TRACK SCAN — along every edge, three lines (centre, left wheel,
+ *      right wheel): flags holes (no hit), lips (upward step a chassis can
+ *      catch), drops, and wrong surface tags inside the carriageway.
+ *   2. ELEVATED TRANSITIONS — where a ground road meets a bridge or tunnel
+ *      deck, the driving surface must stay continuous across the join.
+ *   3. roads._scanSeams() — the road system's own analytic weld check.
+ *
+ * Output: captures/seams_report_<label>.png + JSON with per-incident
+ * coordinates, so fixes chase real places instead of guesses.
+ *
+ *   python3 tools/shot.py tests/seams.html --expect seams_report_v1 \
+ *       --report seams_ --label v1 --timeout 600
+ */
+import * as THREE from 'three';
+import { World, makeHit } from '../src/world/world.js';
+import { HEX, SURFACE } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+import { clamp01 } from '../src/core/rng.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'v1';
+// A chassis has ~14 cm clearance; a 2.5 cm vertical step at speed is a thump,
+// 4 cm is a launch. Steps must be judged over ONE sample interval.
+const STEP_DS = 0.5;
+const LIP_LIMIT = 0.025;
+const DROP_LIMIT = 0.06;
+
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+const origErr = console.error;
+console.error = (...a) => { errors.push(a.map(String).join(' ')); origErr.apply(console, a); };
+
+const hit = makeHit();
+
+const SURF_NAME = Object.fromEntries(Object.entries(SURFACE).map(([k, v]) => [v, k]));
+
+async function run() {
+  say('building the composed world…');
+  const gl = document.createElement('canvas');
+  let renderer = null;
+  try { renderer = new THREE.WebGLRenderer({ canvas: gl, powerPreference: 'low-power' }); } catch {}
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+  Settings.set('quality', 'medium');
+  const world = new World({ scene, renderer, camera, seed: 'sunset-runners', quality: 'medium' });
+  await world.build(() => {});
+  say(`built (missing: ${world.missing.join(', ') || 'none'})`);
+
+  const incidents = [];   // {kind, x, z, detail}
+  const result = {
+    name: 'seams_' + LABEL, pass: 0, fail: 0, failures: [],
+    counts: {}, roadScan: null, incidents, errors,
+  };
+  const assert = (ok, label, detail = '') => {
+    if (ok) { result.pass++; say(`PASS  ${label} ${detail}`); }
+    else { result.fail++; result.failures.push(`${label} ${detail}`); say(`FAIL  ${label} ${detail}`); }
+  };
+  const record = (kind, x, z, detail) => {
+    incidents.push({ kind, x: +x.toFixed(1), z: +z.toFixed(1), detail });
+  };
+
+  const net = world.network;
+  if (!net || !net.graph) {
+    assert(false, 'road network present');
+    return finish(world, result);
+  }
+
+  // ------------------------------------------------------------------ 1. roads
+  say('\n— wheel-track scan over every edge —');
+  const out = {};
+  let holes = 0, lips = 0, drops = 0, badTags = 0, samples = 0;
+  let worstLip = { v: 0 };
+  for (const e of net.graph.edges) {
+    const len = net.edgeLength(e.id);
+    if (!len || len < 2) continue;
+    const n = Math.max(4, Math.ceil(len / STEP_DS));
+    // centre + each wheel track (±0.35 width covers a 1.6 m track on the lane)
+    for (const lat of [0, -0.35, 0.35]) {
+      let prevY = null, prev2Y = null;
+      for (let i = 0; i <= n; i++) {
+        const s = net.sample(e.id, i / n, out);
+        if (!s || !s.point) break;
+        const u = lat * (s.width || 12);
+        const x = s.point.x + s.right.x * u;
+        const z = s.point.z + s.right.z * u;
+        // Probe from just above the expected surface, like a wheel does. From
+        // +6 m every overpass and tunnel roof reads as a huge
+        // "step" on the road beneath it — v1 of this auditor reported 31k lips
+        // that were almost entirely that artifact.
+        const ok = world.raycastDown(x, s.point.y + 1.2, z, 14, hit);
+        samples++;
+        if (!ok) {
+          holes++;
+          if (holes < 40) record('hole', x, z, `${e.id}@${(i / n).toFixed(2)} lat=${lat}`);
+          prevY = null; prev2Y = null;
+          continue;
+        }
+        // Surface tag inside the carriageway must be the edge's surface (or
+        // RUMBLE for kerbs); GRASS under a wheel track means an untagged strip.
+        // The honest carriageway half-width is the BAKED geo.hw — tight cliff
+        // sections legitimately narrow below the nominal edge width, and
+        // judging them by e.width flagged thousands of grass verges as
+        // untagged road.
+        const baked = world.network.edgeById && world.network.edgeById.get(e.id);
+        const hw = baked && baked.geo && baked.geo.hw
+          ? Math.min(baked.geo.hw, (s.width || 12) * 0.5)
+          : (s.width || 12) * 0.5;
+        if (Math.abs(u) < hw - 0.7) {
+          const surf = hit.surface;
+          const okTag = surf === e.surface || surf === SURFACE.RUMBLE ||
+            surf === SURFACE.WOOD || surf === SURFACE.METAL || surf === SURFACE.STONE ||
+            (e.surface === SURFACE.STONE && surf === SURFACE.ASPHALT);
+          if (!okTag) {
+            badTags++;
+            if (badTags < 40) record('badTag', x, z,
+              `${e.id} got ${SURF_NAME[surf] || surf} want ${SURF_NAME[e.surface]}`);
+          }
+        }
+        // SECOND difference: |y0 − 2·y1 + y2|. A smooth 6% climb contributes
+        // κ·ds² ≈ microns; a step of h metres contributes h. First differences
+        // flagged every ordinary uphill road as a 31k-lip disaster.
+        if (prevY !== null && prev2Y !== null) {
+          const dd = hit.point.y - 2 * prevY + prev2Y;
+          if (dd > LIP_LIMIT) {
+            lips++;
+            if (dd > worstLip.v) worstLip = { v: dd, x, z, edge: e.id };
+            if (lips < 60) record('lip', x, z, `${e.id} +${(dd * 100).toFixed(1)}cm`);
+          } else if (dd < -DROP_LIMIT) {
+            drops++;
+            if (drops < 40) record('drop', x, z, `${e.id} ${(dd * 100).toFixed(1)}cm`);
+          }
+        }
+        prev2Y = prevY;
+        prevY = hit.point.y;
+      }
+    }
+  }
+  result.counts.samples = samples;
+  result.counts.holes = holes;
+  result.counts.lips = lips;
+  result.counts.drops = drops;
+  result.counts.badTags = badTags;
+  assert(holes === 0, 'no holes under any wheel track', `(${holes})`);
+  assert(lips === 0, `no upward lips > ${LIP_LIMIT * 100}cm`, `(${lips}, worst ${(worstLip.v * 100).toFixed(1)}cm @ ${worstLip.edge || '-'})`);
+  assert(drops < 10, `few drops > ${DROP_LIMIT * 100}cm`, `(${drops})`);
+  assert(badTags === 0, 'every carriageway sample carries a drivable tag', `(${badTags})`);
+
+  // ------------------------------------------- 2. elevated transitions
+  // Where a ground road meets a bridge/tunnel deck, two things must hold: the
+  // driving surface is continuous across the join, and the ground beside the
+  // deck does not vanish instantly (an abrupt end to the verge is what makes
+  // driving onto a raised highway feel like a trap).
+  say('\n— elevated transitions —');
+  let transSteps = 0, transDrops = 0, transitions = 0;
+  const byId = net.edgeById;
+  for (const node of (net.nodes ? net.nodes.values() : [])) {
+    const links = node.edges || [];
+    if (links.length < 2) continue;
+    const anyElev = links.some((l) => l.edge.geo && l.edge.geo.elevated);
+    const anyGround = links.some((l) => l.edge.geo && !l.edge.geo.elevated);
+    if (!anyElev || !anyGround) continue;
+    transitions++;
+    // March 14 m through the node along each elevated edge.
+    for (const l of links) {
+      if (!l.edge.geo || !l.edge.geo.elevated) continue;
+      const e = l.edge;
+      const len = net.edgeLength(e.id);
+      let prevY = null, prev2Y = null;
+      for (let k = -14; k <= 14; k += 0.5) {
+        const s = l.atStart ? k : len - k;
+        const t = clamp01(s / len);
+        const smp = net.sample(e.id, t, out);
+        if (!smp || !smp.point) continue;
+        const ok = world.raycastDown(smp.point.x, smp.point.y + 1.5, smp.point.z, 16, hit);
+        if (!ok) { prevY = null; prev2Y = null; continue; }
+        if (prevY !== null && prev2Y !== null) {
+          const dd = Math.abs(hit.point.y - 2 * prevY + prev2Y);
+          if (dd > 0.05) {
+            transSteps++;
+            record('transStep', smp.point.x, smp.point.z, `${e.id} ${(dd * 100).toFixed(0)}cm`);
+          }
+        }
+        prev2Y = prevY; prevY = hit.point.y;
+        // How far can you stray sideways before there is nothing under you?
+        const half = (smp.width || 12) * 0.5;
+        const ox = smp.point.x + smp.right.x * (half + 1.5);
+        const oz = smp.point.z + smp.right.z * (half + 1.5);
+        if (world.raycastDown(ox, smp.point.y + 1.5, oz, 16, hit)) {
+          const fall = smp.point.y - hit.point.y;
+          if (fall > 2.5) {
+            transDrops++;
+            record('transDrop', ox, oz, `${e.id} -${fall.toFixed(1)}m`);
+          }
+        } else {
+          transDrops++;
+          record('transDrop', ox, oz, `${e.id} void`);
+        }
+      }
+    }
+  }
+  result.counts.transitions = transitions;
+  result.counts.transSteps = transSteps;
+  result.counts.transDrops = transDrops;
+  assert(transSteps === 0, 'elevated joins are continuous', `(${transSteps})`);
+  say(`(${transDrops} side-void samples beside elevated decks — reported, not gated)`);
+
+  // --------------------------------------------------- 3. road self-scan
+  say('\n— roads._scanSeams —');
+  if (world.roads && world.roads._scanSeams) {
+    const scan = world.roads._scanSeams(0.25);
+    result.roadScan = {
+      maxLong: +scan.maxLong.toFixed(4), maxLat: +scan.maxLat.toFixed(4),
+      maxEdgeGap: +scan.maxEdgeGap.toFixed(4), maxJunction: +scan.maxJunction.toFixed(4),
+      samples: scan.samples, pass: scan.pass,
+      worstGap: scan.worstGap, worstLong: scan.worstLong,
+    };
+    say(JSON.stringify(result.roadScan));
+    // Gate on the CARRIAGEWAY metrics. maxEdgeGap measures the road edge
+    // against raw terrain beyond the shoulder — on the guard-railed cliff
+    // highway that is metres of intentional drop, not a seam a wheel crosses.
+    const driveMax = Math.max(scan.maxLong, scan.maxLat, scan.maxJunction);
+    assert(driveMax < 0.02, 'roads carriageway weld scan < 2cm',
+      `(max ${(driveMax * 100).toFixed(2)}cm; edge-vs-terrain gap ${(scan.maxEdgeGap).toFixed(2)}m reported, not gated)`);
+  } else {
+    say('roads scan unavailable');
+  }
+
+  assert(errors.length === 0, 'zero console errors', `(${errors.length})`);
+  await finish(world, result);
+}
+
+async function finish(world, result) {
+  const cv = document.getElementById('cv');
+  const g = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  g.fillStyle = HEX.inkDark;
+  g.fillRect(0, 0, W, H);
+
+  const mapSize = 960, mx = 24, my = 24, extent = 950;
+  const toX = (x) => mx + ((x + extent) / (extent * 2)) * mapSize;
+  const toY = (z) => my + ((z + extent) / (extent * 2)) * mapSize;
+  g.fillStyle = '#221f36';
+  g.fillRect(mx, my, mapSize, mapSize);
+
+  if (world.heightfield) {
+    const N = 200, cell = mapSize / N;
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+      const wx = -extent + (i / N) * extent * 2, wz = -extent + (j / N) * extent * 2;
+      const h = world.heightfield.height(wx, wz);
+      g.fillStyle = h <= 0.2 ? '#1c3f5a' : `rgb(${58 + h * 0.5 | 0},${90 + h * 0.35 | 0},${71 + h * 0.2 | 0})`;
+      g.fillRect(mx + i * cell, my + j * cell, cell + 1, cell + 1);
+    }
+  }
+  if (world.network && world.network.graph) {
+    g.strokeStyle = 'rgba(253,246,230,0.4)';
+    g.lineWidth = 1.6;
+    const out = {};
+    for (const e of world.network.graph.edges) {
+      g.beginPath();
+      for (let k = 0; k <= 20; k++) {
+        const s = world.network.sample(e.id, k / 20, out);
+        if (!s || !s.point) break;
+        if (k === 0) g.moveTo(toX(s.point.x), toY(s.point.z));
+        else g.lineTo(toX(s.point.x), toY(s.point.z));
+      }
+      g.stroke();
+    }
+  }
+  const COLORS = {
+    hole: '#ffffff', lip: HEX.popRed, drop: HEX.popOrange, badTag: HEX.popYellow,
+  };
+  for (const inc of result.incidents) {
+    g.fillStyle = COLORS[inc.kind] || '#fff';
+    g.beginPath();
+    g.arc(toX(inc.x), toY(inc.z), 5, 0, Math.PI * 2);
+    g.fill();
+  }
+
+  let px = mx + mapSize + 26, py = my + 10;
+  const write = (t, size = 16, color = HEX.paper, weight = '') => {
+    g.font = `${weight} ${size}px ui-monospace,Menlo,monospace`;
+    g.fillStyle = color;
+    g.fillText(t, px, py);
+    py += size * 1.5;
+  };
+  write('SEAM AUDIT', 26, HEX.popYellow, 'bold');
+  const verdict = result.fail === 0 && result.pass > 0;
+  write(verdict ? `ALL ${result.pass} CHECKS PASSED` : `${result.fail} FAILED / ${result.pass} passed`,
+    24, verdict ? HEX.popLime : HEX.popRed, 'bold');
+  py += 8;
+  for (const [k, v] of Object.entries(result.counts)) {
+    write(`${k.padEnd(12)} ${v}`, 15, v === 0 || k === 'samples' ? HEX.paperShade : COLORS[k] || HEX.popOrange);
+  }
+  py += 6;
+  if (result.roadScan) {
+    write('roads scan', 16, HEX.popCyan, 'bold');
+    write(`long ${result.roadScan.maxLong} lat ${result.roadScan.maxLat}`, 14, HEX.paperShade);
+    write(`gap ${result.roadScan.maxEdgeGap} junc ${result.roadScan.maxJunction}`, 14, HEX.paperShade);
+  }
+  py += 6;
+  for (const f of result.failures.slice(0, 10)) write('· ' + f.slice(0, 52), 13, HEX.popRed);
+  py = my + mapSize - 6;
+  let lx = mx + 8;
+  g.font = '13px ui-monospace,monospace';
+  for (const [k, col] of Object.entries(COLORS)) {
+    g.fillStyle = col;
+    g.beginPath(); g.arc(lx, py - 4, 5, 0, Math.PI * 2); g.fill();
+    g.fillStyle = HEX.paper;
+    g.fillText(k, lx + 9, py);
+    lx += 26 + g.measureText(k).width;
+  }
+
+  window.__TEST_RESULT__ = result;
+  await postCanvas(cv, `seams_report_${LABEL}`);
+  await postReport(result);
+  window.__CAPTURE_DONE__ = true;
+  say(result.fail === 0 ? '\nDONE — clean' : `\nDONE — ${result.fail} failing`);
+}
+
+run().catch((err) => {
+  say('FATAL ' + (err && err.stack || err));
+  errors.push(String(err));
+  finish({ }, { name: 'seams_' + LABEL, pass: 0, fail: 1, failures: ['harness threw'], counts: {}, incidents: [], errors });
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,890 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>postfx</title>
+<link rel="icon" href="data:,">
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Preview + art-review page for src/core/renderer.js and src/core/postfx.js.
+ *
+ * The scene here is deliberately self-contained: a warm-lit ground, a small
+ * seaside skyline of a few hundred blocks, spheres, lanterns and a low sun, all
+ * built with plain MeshStandardMaterial. Nothing from another agent's module is
+ * imported, so this page keeps working while the rest of the game lands, and
+ * every improvement visible between the `off` and `on` shots is being done by
+ * the post stack alone.
+ */
+
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { CAPTURE } from '../src/dev/capture.js';
+import { PostFX } from '../src/core/postfx.js';
+import { createRenderer, RenderQuality } from '../src/core/renderer.js';
+import { COL, HEX, TIME_OF_DAY, lerpTimeOfDay } from '../src/art/palette.js';
+import { makeRng, fbm2, clamp01 } from '../src/core/rng.js';
+
+// ---------------------------------------------------------------------------
+// Smoke-test createRenderer on a throwaway 1x1 canvas before the preview
+// harness takes the real one. We never force a context loss here — that would
+// pop the renderer's friendly overlay into every screenshot.
+// ---------------------------------------------------------------------------
+try {
+  const probe = document.createElement('canvas');
+  probe.width = probe.height = 1;
+  const r = createRenderer(probe);
+  console.log('createRenderer ok:', JSON.stringify({
+    webgl2: r.userData.webgl2,
+    toneMapping: r.toneMapping,
+    outputColorSpace: r.outputColorSpace,
+    shadowType: r.shadowMap.type,
+    preserveDrawingBuffer: r.getContextAttributes
+      ? true : r.capabilities.isWebGL2,
+  }));
+  r.dispose();
+} catch (err) {
+  console.warn('createRenderer smoke test failed', err);
+}
+
+// ---------------------------------------------------------------------------
+// Look: golden afternoon pushed a third of the way toward the paprika sunset,
+// with the sun dropped to just above the horizon so god rays have somewhere to
+// come from and every vertical in the town casts a long shadow.
+// ---------------------------------------------------------------------------
+const PRESET = lerpTimeOfDay(TIME_OF_DAY.goldenAfternoon, TIME_OF_DAY.paprikaSunset, 0.34);
+// 28 degrees off the camera axis and 16 degrees up: far enough off-axis that the
+// town is genuinely side-lit (a dead-ahead sun turns everything into silhouette
+// and there is nothing for the outline or the cel banding to describe), close
+// enough that the disc stays comfortably inside the frame for the god rays.
+PRESET.sunDirection.set(-0.46, 0.195, -0.865).normalize();
+PRESET.exposure = 1.05;
+PRESET.bloom = 0.56;
+
+const SUN_DIR = PRESET.sunDirection.clone();
+
+/** One framing for every shot, so the tier and effect comparisons are honest. */
+const CAM = { pos: [6, 13, 122], target: [-4, 26, -168], fov: 46 };
+
+const SHOT_STATE = {
+  off:    { enabled: false, speed: 0, boost: 0, impact: 0 },
+  on:     { enabled: true,  speed: 0, boost: 0, impact: 0 },
+  speed:  { enabled: true,  speed: 0.92, boost: 0.75, impact: 0 },
+  impact: { enabled: true,  speed: 0.30, boost: 0, impact: 1.0 },
+  tiers:  { enabled: true,  speed: 0, boost: 0, impact: 0, mosaic: true },
+};
+
+let postfx = null;
+let quality = null;
+let mosaic = null;
+let currentShot = 'on';
+let lastDt = 1 / 60;
+let nativeRender = null;
+
+const _db = new THREE.Vector2();
+
+// ---------------------------------------------------------------------------
+// Procedural textures for the test scene. Painted, not noise-mush: everything
+// is laid down as overlapping strokes so the surfaces have brush direction.
+// ---------------------------------------------------------------------------
+
+function strokeTexture(name, base, palette, opts = {}) {
+  const s = opts.size || 512;
+  const cvs = document.createElement('canvas');
+  cvs.width = cvs.height = s;
+  const g = cvs.getContext('2d');
+  const rng = makeRng('postfx-' + name);
+
+  g.fillStyle = base;
+  g.fillRect(0, 0, s, s);
+
+  // Broad washes first — the uneven ground colour a painter blocks in.
+  for (let i = 0; i < (opts.washes ?? 200); i++) {
+    const x = rng.range(0, s), y = rng.range(0, s);
+    const w = rng.range(s * 0.06, s * 0.30), h = rng.range(s * 0.02, s * 0.09);
+    g.globalAlpha = rng.range(0.05, 0.20);
+    g.fillStyle = rng.pick(palette);
+    g.save();
+    g.translate(x, y);
+    g.rotate(rng.range(-0.5, 0.5) + (opts.grain || 0));
+    g.beginPath();
+    g.ellipse(0, 0, w * 0.5, h * 0.5, 0, 0, Math.PI * 2);
+    g.fill();
+    g.restore();
+  }
+
+  // Then directional strokes on top — this is what stops it reading as noise.
+  g.lineCap = 'round';
+  for (let i = 0; i < (opts.strokes ?? 900); i++) {
+    const x = rng.range(-20, s + 20), y = rng.range(-20, s + 20);
+    const len = rng.range(s * 0.02, s * 0.13);
+    const ang = (opts.grain || 0) + rng.gauss(0, 0.22);
+    g.globalAlpha = rng.range(0.05, 0.22);
+    g.strokeStyle = rng.pick(palette);
+    g.lineWidth = rng.range(0.7, 2.6);
+    g.beginPath();
+    g.moveTo(x, y);
+    g.quadraticCurveTo(
+      x + Math.cos(ang) * len * 0.5 + rng.range(-3, 3),
+      y + Math.sin(ang) * len * 0.5 + rng.range(-3, 3),
+      x + Math.cos(ang) * len,
+      y + Math.sin(ang) * len
+    );
+    g.stroke();
+  }
+
+  // A few darker speckles for tooth.
+  g.globalAlpha = 1;
+  for (let i = 0; i < (opts.speck ?? 500); i++) {
+    const x = rng.range(0, s), y = rng.range(0, s);
+    if (fbm2(x * 0.03, y * 0.03, 3) < 0.46) continue;
+    g.globalAlpha = rng.range(0.05, 0.16);
+    g.fillStyle = rng.pick(palette);
+    g.fillRect(x, y, rng.range(1, 3), rng.range(1, 3));
+  }
+
+  const tex = new THREE.CanvasTexture(cvs);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 8;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// ---------------------------------------------------------------------------
+
+const SKY_VERT = /* glsl */ `
+varying vec3 vDir;
+void main() {
+  vDir = position;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const SKY_FRAG = /* glsl */ `
+varying vec3 vDir;
+uniform vec3 uTop, uMid, uHorizon, uHaze, uSun;
+uniform vec3 uSunDir;
+uniform float uTime;
+
+float h21(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = h21(i), b = h21(i + vec2(1.0, 0.0));
+  float c = h21(i + vec2(0.0, 1.0)), d = h21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+void main() {
+  vec3 d = normalize(vDir);
+  float t = d.y;
+
+  vec3 col = mix(uHorizon, uMid, smoothstep(-0.02, 0.26, t));
+  // Reach the zenith colour well inside the frame: a sunset with no cool anchor
+  // at the top of the shot is just an orange wash, and the warm/cool contrast is
+  // the entire point of the palette.
+  col = mix(col, uTop, smoothstep(0.12, 0.62, t));
+  // Warm band hugging the horizon — aerial perspective goes cream, never grey.
+  col = mix(col, uHaze, pow(1.0 - clamp(abs(t) / 0.24, 0.0, 1.0), 1.8) * 0.9);
+
+  // Gouache cumulus on a flat deck. The deck projection alone gives lens-shaped
+  // blobs — the noise cells stretch radially as 1/t near the horizon — so the
+  // coordinate is domain-warped first. That one step is the difference between
+  // "procedural noise" and "someone painted three clouds".
+  float sunAmt = max(dot(d, uSunDir), 0.0);
+  // Perspective onto a cloud deck — but with a constant added to the height, so
+  // the projection *compresses* toward the horizon instead of going singular
+  // there. Plain d.xz / t blows up over exactly the part of the sky a driving
+  // camera spends all its time looking at, and every cloud becomes one lens.
+  vec2 cuv = d.xz / (t + 0.30) * 2.4;
+  vec2 warp = vec2(vnoise(cuv * 0.42 + 13.7), vnoise(cuv * 0.42 + 47.3)) - 0.5;
+  cuv += warp * 0.72;
+
+  float n = vnoise(cuv * 0.95 + vec2(uTime * 0.005, 0.0)) * 0.52
+          + vnoise(cuv * 2.30 - vec2(uTime * 0.008, 0.0)) * 0.31
+          + vnoise(cuv * 5.10 + vec2(0.0, uTime * 0.004)) * 0.17;
+  float band = smoothstep(0.010, 0.13, t) * (1.0 - smoothstep(0.62, 1.05, t));
+  float mask = smoothstep(0.515, 0.578, n);
+  float cloud = mask * band;
+
+  // Sun-side rim. Sample the identical field a short step *toward the sun*: a
+  // pixel that is inside the cloud here and outside it there is on the lit
+  // edge. A rim drawn all the way around a cloud is the tell of a filter; light
+  // only ever hits one side, and that crescent is what makes gouache cumulus
+  // read as volume instead of as a sticker.
+  vec2 sunCuv = uSunDir.xz / (max(uSunDir.y, 0.05) + 0.30) * 2.4;
+  vec2 toSun = normalize(sunCuv - cuv + vec2(1e-4));
+  vec2 scuv = cuv + toSun * 0.17;
+  float nS = vnoise(scuv * 0.95 + vec2(uTime * 0.005, 0.0)) * 0.52
+           + vnoise(scuv * 2.30 - vec2(uTime * 0.008, 0.0)) * 0.31
+           + vnoise(scuv * 5.10 + vec2(0.0, uTime * 0.004)) * 0.17;
+  float rim = clamp(mask - smoothstep(0.515, 0.578, nS), 0.0, 1.0) * band;
+
+  // Interior shading: the denser the cell the deeper into the cloud we are, so
+  // the underside goes violet while the crown keeps the cream. Ghibli clouds
+  // are two flat tones and a rim, never a smooth gradient.
+  float depthIn = smoothstep(0.578, 0.70, n);
+  vec3 cloudLit = mix(vec3(1.06, 0.93, 0.79), vec3(1.18, 0.99, 0.80),
+                      pow(sunAmt, 1.4));
+  vec3 cloudDark = mix(vec3(0.46, 0.41, 0.62), vec3(0.78, 0.58, 0.66),
+                       pow(sunAmt, 2.0));
+  vec3 cloudCol = mix(cloudLit, cloudDark, depthIn * 0.82);
+  col = mix(col, cloudCol, cloud * 0.94);
+  col += uSun * rim * (0.30 + 1.9 * pow(sunAmt, 1.6));
+
+  // Sun: disc, inner halo, wide glow. The glow is what the god-ray pass eats.
+  col += uSun * pow(sunAmt, 2600.0) * 26.0;
+  col += uSun * pow(sunAmt, 90.0) * 2.4;
+  col += uSun * pow(sunAmt, 7.0) * 0.55;
+
+  gl_FragColor = vec4(col, 1.0);
+}
+`;
+
+function buildSky(scene) {
+  const geo = new THREE.SphereGeometry(2600, 48, 32);
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: SKY_VERT,
+    fragmentShader: SKY_FRAG,
+    side: THREE.BackSide,
+    depthWrite: false,
+    depthTest: false,
+    fog: false,
+    uniforms: {
+      uTop: { value: PRESET.skyTop.clone() },
+      uMid: { value: PRESET.skyMid.clone() },
+      uHorizon: { value: PRESET.skyHorizon.clone() },
+      uHaze: { value: PRESET.hazeColor.clone().multiplyScalar(1.15) },
+      uSun: { value: PRESET.sunColor.clone().multiplyScalar(1.1) },
+      uSunDir: { value: SUN_DIR.clone() },
+      uTime: { value: 0 },
+    },
+  });
+  const dome = new THREE.Mesh(geo, mat);
+  dome.renderOrder = -1000;
+  dome.frustumCulled = false;
+  scene.add(dome);
+
+  // A real disc as well, so the core has a crisp painted edge rather than a
+  // pow() falloff. depthWrite off keeps it classified as sky by the god-ray
+  // mask, which is the whole point of putting it here.
+  const sunMat = new THREE.ShaderMaterial({
+    vertexShader: `varying vec2 vP; void main(){ vP = uv * 2.0 - 1.0;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `varying vec2 vP; uniform vec3 uCore; uniform vec3 uEdge;
+      void main(){
+        float r = length(vP);
+        float disc = 1.0 - smoothstep(0.62, 0.80, r);
+        float halo = pow(1.0 - clamp(r, 0.0, 1.0), 2.6);
+        vec3 c = mix(uEdge, uCore, disc);
+        gl_FragColor = vec4(c * (disc * 5.0 + halo * 1.2), 1.0);
+      }`,
+    uniforms: {
+      uCore: { value: COL.sunCore.clone() },
+      uEdge: { value: COL.sunWarm.clone().lerp(COL.sunsetRose, 0.35) },
+    },
+    depthWrite: false,
+    depthTest: false,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    fog: false,
+  });
+  const disc = new THREE.Mesh(new THREE.PlaneGeometry(360, 360), sunMat);
+  disc.position.copy(SUN_DIR).multiplyScalar(2200);
+  // Face the world origin, so the disc stays a circle instead of the squashed
+  // ellipse an axis-aligned plane becomes once the sun is off to one side.
+  disc.lookAt(0, 0, 0);
+  disc.renderOrder = -999;
+  disc.frustumCulled = false;
+  scene.add(disc);
+
+  return { dome, disc, mat };
+}
+
+// ---------------------------------------------------------------------------
+
+const lin = (hex) => new THREE.Color(hex).convertSRGBToLinear();
+
+function buildScene(ctx) {
+  const scene = ctx.scene;
+  const rng = makeRng('postfx-town-v1');
+  const root = new THREE.Group();
+  scene.add(root);
+
+  // -- lights ---------------------------------------------------------------
+  const sun = new THREE.DirectionalLight(PRESET.sunColor.clone(), 3.4);
+  sun.position.copy(SUN_DIR).multiplyScalar(400);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  sun.shadow.camera.near = 40;
+  sun.shadow.camera.far = 900;
+  sun.shadow.camera.left = -280;
+  sun.shadow.camera.right = 280;
+  sun.shadow.camera.top = 260;
+  sun.shadow.camera.bottom = -140;
+  sun.shadow.bias = -0.0008;
+  sun.shadow.normalBias = 0.06;
+  scene.add(sun);
+  scene.add(sun.target);
+
+  const hemi = new THREE.HemisphereLight(
+    PRESET.ambientSky.clone(), PRESET.ambientGround.clone(), 1.15);
+  scene.add(hemi);
+
+  // A cool violet fill from the anti-sun side: this is the hue shift that makes
+  // unlit faces read as *cool shadow* rather than as darker paint.
+  const fill = new THREE.DirectionalLight(lin(HEX.shadowTint), 0.55);
+  fill.position.set(SUN_DIR.x * -300, 160, SUN_DIR.z * -300);
+  scene.add(fill);
+
+  // -- ground ---------------------------------------------------------------
+  const groundTex = strokeTexture('ground', HEX.grassDry,
+    [HEX.grassMid, HEX.earth, HEX.sand, HEX.grassDeep, HEX.paperShade],
+    { grain: 0.18, washes: 240, strokes: 1100 });
+  groundTex.repeat.set(60, 60);
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(3200, 3200, 1, 1),
+    new THREE.MeshStandardMaterial({
+      map: groundTex, color: lin('#b9b083'), roughness: 0.96, metalness: 0,
+    })
+  );
+  ground.rotation.x = -Math.PI / 2;
+  ground.receiveShadow = true;
+  root.add(ground);
+
+  // -- the road: a leading line straight at the sun -------------------------
+  const roadTex = strokeTexture('asphalt', HEX.asphalt,
+    [HEX.asphaltWorn, HEX.asphaltDark, HEX.rock], { grain: 1.5708, strokes: 700 });
+  roadTex.repeat.set(2, 60);
+  // Straight down the camera axis: the road vanishes at the centre while the
+  // sun sits in the upper-left third, so the two focal elements do not fight.
+  const roadDir = new THREE.Vector2(0, -1);
+  const road = new THREE.Mesh(
+    new THREE.PlaneGeometry(15, 1400),
+    new THREE.MeshStandardMaterial({ map: roadTex, roughness: 0.82, metalness: 0.02 })
+  );
+  road.rotation.x = -Math.PI / 2;
+  road.rotation.z = -Math.atan2(roadDir.x, -roadDir.y);
+  road.position.set(roadDir.x * 300, 0.04, roadDir.y * 300);
+  road.receiveShadow = true;
+  root.add(road);
+
+  const lineMat = new THREE.MeshStandardMaterial({
+    color: lin(HEX.roadLine), roughness: 0.7, emissive: lin(HEX.roadLine),
+    emissiveIntensity: 0.06,
+  });
+  const dashGeo = new THREE.BoxGeometry(0.5, 0.06, 5.5);
+  for (let i = 0; i < 92; i++) {
+    const t = -180 + i * 12;
+    const dash = new THREE.Mesh(dashGeo, lineMat);
+    dash.position.set(roadDir.x * t, 0.09, roadDir.y * t);
+    dash.rotation.y = -Math.atan2(roadDir.x, roadDir.y) + Math.PI;
+    root.add(dash);
+  }
+
+  // -- the town -------------------------------------------------------------
+  const plasterTex = strokeTexture('plaster', HEX.wallCream,
+    [HEX.wallOchre, HEX.wallPink, HEX.paperShade, HEX.wood],
+    { grain: 1.5708, washes: 150, strokes: 700, size: 256 });
+  const roofTex = strokeTexture('roof', HEX.roofTerracotta,
+    [HEX.roofRust, HEX.sunsetRose, HEX.earthDeep],
+    { grain: 0, washes: 120, strokes: 800, size: 256 });
+
+  const wallMats = [HEX.wallCream, HEX.wallOchre, HEX.wallPink, HEX.wallMint, HEX.paper]
+    .map((h) => new THREE.MeshStandardMaterial({
+      color: lin(h), map: plasterTex, roughness: 0.9, metalness: 0.0,
+    }));
+  const roofMats = [HEX.roofTerracotta, HEX.roofRust, HEX.roofBlue, HEX.roofGreen]
+    .map((h) => new THREE.MeshStandardMaterial({
+      color: lin(h), map: roofTex, roughness: 0.82, metalness: 0.02,
+    }));
+  const trimMat = new THREE.MeshStandardMaterial({
+    color: lin(HEX.woodDark), roughness: 0.75, metalness: 0.05,
+  });
+  const glassMat = new THREE.MeshStandardMaterial({
+    color: lin(HEX.popYellow), emissive: lin(HEX.sunWarm),
+    emissiveIntensity: 1.7, roughness: 0.4, metalness: 0.0,
+  });
+
+  const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+  const roofGeo = new THREE.ConeGeometry(0.78, 1, 4, 1);
+  const domeGeo = new THREE.SphereGeometry(0.5, 20, 14);
+
+  const addBox = (mat, x, y, z, sx, sy, sz, ry) => {
+    const m = new THREE.Mesh(boxGeo, mat);
+    m.position.set(x, y, z);
+    m.scale.set(sx, sy, sz);
+    if (ry) m.rotation.y = ry;
+    m.castShadow = true;
+    m.receiveShadow = true;
+    root.add(m);
+    return m;
+  };
+
+  // Cluster centres: a dense waterfront core, two mid-distance districts and a
+  // far skyline, so the frame reads foreground / midground / background.
+  const clusters = [
+    { x: -58, z: 34, r: 46, h: 12, n: 30 },
+    { x: 74, z: 8, r: 52, h: 15, n: 32 },
+    { x: -104, z: -104, r: 66, h: 22, n: 34 },
+    { x: 92, z: -138, r: 70, h: 26, n: 34 },
+    { x: -30, z: -256, r: 96, h: 34, n: 40 },
+    { x: 150, z: -300, r: 110, h: 40, n: 34 },
+    { x: -190, z: -350, r: 120, h: 44, n: 32 },
+    { x: 20, z: -470, r: 150, h: 30, n: 34 },
+  ];
+
+  let count = 0;
+  for (const cl of clusters) {
+    for (let i = 0; i < cl.n; i++) {
+      const a = rng.range(0, Math.PI * 2);
+      const rr = Math.sqrt(rng.next()) * cl.r;
+      const x = cl.x + Math.cos(a) * rr;
+      const z = cl.z + Math.sin(a) * rr * 0.8;
+      // Keep the road clear so it stays a readable leading line.
+      const along = x * roadDir.x + z * roadDir.y;
+      const lateral = Math.abs(x * -roadDir.y + z * roadDir.x);
+      if (lateral < 13 && along > -520 && along < 400) continue;
+
+      const fall = 1 - (rr / cl.r) * 0.55;
+      const h = Math.max(5, cl.h * fall * rng.range(0.55, 1.7));
+      const w = rng.range(7, 17);
+      const d = rng.range(7, 16);
+      const ry = rng.range(-0.32, 0.32);
+
+      addBox(rng.pick(wallMats), x, h * 0.5, z, w, h, d, ry);
+      count++;
+
+      // Roof: an overhanging slab, or a pyramid on the smaller houses.
+      if (h < 18 && rng.chance(0.55)) {
+        const cone = new THREE.Mesh(roofGeo, rng.pick(roofMats));
+        cone.position.set(x, h + Math.max(w, d) * 0.20, z);
+        cone.scale.set(Math.max(w, d) * 1.06, Math.max(w, d) * 0.42, Math.max(w, d) * 1.06);
+        cone.rotation.y = ry + Math.PI * 0.25;
+        cone.castShadow = true;
+        cone.receiveShadow = true;
+        root.add(cone);
+      } else {
+        addBox(rng.pick(roofMats), x, h + 0.5, z, w * 1.12, 1.0, d * 1.12, ry);
+        if (rng.chance(0.4)) {
+          // Rooftop tank / stair box: breaks the flat top silhouette.
+          addBox(trimMat, x + rng.range(-w * 0.25, w * 0.25), h + rng.range(1.6, 3.2),
+            z + rng.range(-d * 0.25, d * 0.25), rng.range(1.6, 3.2),
+            rng.range(2.0, 4.5), rng.range(1.6, 3.2), ry);
+        }
+      }
+
+      // Lit windows facing roughly toward camera — bloom fuel and, more
+      // importantly, high-contrast small features for the outline pass.
+      if (rng.chance(0.55)) {
+        const rows = Math.max(1, Math.floor(h / 5));
+        for (let r2 = 0; r2 < rows; r2++) {
+          if (!rng.chance(0.45)) continue;
+          const wx = x + Math.sin(ry) * (d * 0.5 + 0.12) + Math.cos(ry) * rng.range(-w * 0.3, w * 0.3);
+          const wz = z + Math.cos(ry) * (d * 0.5 + 0.12) - Math.sin(ry) * rng.range(-w * 0.3, w * 0.3);
+          const win = new THREE.Mesh(boxGeo, glassMat);
+          win.position.set(wx, 2.4 + r2 * 4.6, wz);
+          win.scale.set(1.5, 2.0, 0.25);
+          win.rotation.y = ry;
+          root.add(win);
+        }
+      }
+    }
+  }
+
+  // -- landmarks: strong silhouettes that break the block rhythm ------------
+  // Lighthouse, deliberately parked on the sun's azimuth at ~230 m so its
+  // silhouette crosses just under the disc. God rays are only ever dramatic
+  // where something *interrupts* them; an unoccluded sun in open sky is a
+  // radial glow and nothing more, which is a true but very boring photograph.
+  const lhBase = new THREE.Vector3(-102, 0, -81);
+  addBox(wallMats[0], lhBase.x, 24, lhBase.z, 9.5, 48, 9.5, 0.2);
+  addBox(roofMats[1], lhBase.x, 49.2, lhBase.z, 13, 2.4, 13, 0.2);
+  // A gallery rail and a cap, so the tower has a読める silhouette at distance
+  // rather than reading as one more rectangle.
+  addBox(trimMat, lhBase.x, 51.2, lhBase.z, 7.0, 2.0, 7.0, 0.2);
+  addBox(roofMats[0], lhBase.x, 55.4, lhBase.z, 8.6, 3.4, 8.6, 0.2);
+  const lamp = new THREE.Mesh(domeGeo, new THREE.MeshStandardMaterial({
+    color: lin(HEX.sunCore), emissive: lin(HEX.sunCore), emissiveIntensity: 4.2,
+    roughness: 0.3,
+  }));
+  lamp.position.set(lhBase.x, 52.6, lhBase.z);
+  lamp.scale.setScalar(6);
+  root.add(lamp);
+
+  // Three chimneys — thin verticals are the hardest outline case there is.
+  for (let i = 0; i < 3; i++) {
+    const x = 128 + i * 17, z = -70 - i * 26;
+    const stack = new THREE.Mesh(
+      new THREE.CylinderGeometry(2.1, 3.0, 46 + i * 9, 14, 1),
+      wallMats[1]
+    );
+    stack.position.set(x, (46 + i * 9) * 0.5, z);
+    stack.castShadow = true;
+    stack.receiveShadow = true;
+    root.add(stack);
+  }
+
+  // Domes on the far district, for smooth-shading and bloom rim reference.
+  for (let i = 0; i < 7; i++) {
+    const x = rng.range(-230, 210), z = rng.range(-480, -240);
+    const r = rng.range(7, 15);
+    const d2 = new THREE.Mesh(domeGeo, rng.pick(roofMats));
+    d2.position.set(x, rng.range(16, 34), z);
+    d2.scale.setScalar(r * 2);
+    d2.castShadow = true;
+    d2.receiveShadow = true;
+    root.add(d2);
+  }
+
+  // Foreground: a low wall and two big spheres. They sit close enough to the
+  // lens that the outline, the contact darkening and the radial blur all get
+  // something with real screen area to work on.
+  const wallTex = strokeTexture('stone', HEX.curb,
+    [HEX.rock, HEX.paperShade, HEX.earth], { grain: 0.1, size: 256, strokes: 600 });
+  const stoneMat = new THREE.MeshStandardMaterial({
+    color: lin(HEX.curb), map: wallTex, roughness: 0.95,
+  });
+  for (let i = 0; i < 26; i++) {
+    const x = -78 + i * 6.2;
+    if (Math.abs(x) < 11) continue;          // the road runs through here
+    addBox(stoneMat, x, 1.15, 66 + Math.sin(i * 0.7) * 2.2,
+      6.0, 2.3, 1.8, Math.sin(i * 0.9) * 0.05);
+  }
+  const ballMats = [HEX.popMagenta, HEX.popCyan, HEX.popOrange, HEX.leafMid, HEX.roofBlue]
+    .map((h) => new THREE.MeshStandardMaterial({
+      color: lin(h), roughness: 0.55, metalness: 0.08,
+    }));
+  const balls = [];
+  for (let i = 0; i < 9; i++) {
+    const r = rng.range(1.8, 4.2);
+    const b = new THREE.Mesh(domeGeo, rng.pick(ballMats));
+    b.position.set(rng.range(-70, 74), r, rng.range(46, 96));
+    if (Math.abs(b.position.x) < 13) b.position.x += 22 * Math.sign(b.position.x || 1);
+    b.scale.setScalar(r * 2);
+    b.castShadow = true;
+    b.receiveShadow = true;
+    root.add(b);
+    balls.push(b);
+  }
+
+  // Paper lanterns along the road: small, very bright, warm. Pure bloom fuel.
+  const lanternMat = new THREE.MeshStandardMaterial({
+    color: lin(HEX.lanternPaper || HEX.popOrange), emissive: lin(HEX.popOrange),
+    emissiveIntensity: 6.0, roughness: 0.5,
+  });
+  const poleGeo = new THREE.CylinderGeometry(0.16, 0.22, 7.4, 8, 1);
+  for (let i = 0; i < 26; i++) {
+    const t = -60 + i * 22;
+    const side = i % 2 === 0 ? 1 : -1;
+    const px = roadDir.x * t + -roadDir.y * 10.5 * side;
+    const pz = roadDir.y * t + roadDir.x * 10.5 * side;
+    const pole = new THREE.Mesh(poleGeo, trimMat);
+    pole.position.set(px, 3.7, pz);
+    pole.castShadow = true;
+    root.add(pole);
+    const lan = new THREE.Mesh(domeGeo, lanternMat);
+    lan.position.set(px, 7.6, pz);
+    lan.scale.set(1.5, 2.0, 1.5);
+    root.add(lan);
+  }
+
+  // Cypress-like cones: dark, high-contrast verticals against the bright sky.
+  const treeMat = new THREE.MeshStandardMaterial({
+    color: lin(HEX.leafDeep), roughness: 0.95,
+  });
+  const treeGeo = new THREE.ConeGeometry(1, 1, 9, 3);
+  for (let i = 0; i < 54; i++) {
+    const x = rng.range(-300, 300), z = rng.range(-500, 96);
+    const along = x * roadDir.x + z * roadDir.y;
+    const lateral = Math.abs(x * -roadDir.y + z * roadDir.x);
+    if (lateral < 16 && along > -520 && along < 400) continue;
+    const h = rng.range(9, 22);
+    const t = new THREE.Mesh(treeGeo, treeMat);
+    t.position.set(x, h * 0.5, z);
+    t.scale.set(rng.range(1.8, 3.4), h, rng.range(1.8, 3.4));
+    t.castShadow = true;
+    t.receiveShadow = true;
+    root.add(t);
+  }
+
+  console.log('postfx test scene: ' + count + ' buildings, ' + root.children.length + ' meshes');
+  return { root, sun, balls };
+}
+
+// ---------------------------------------------------------------------------
+// 2x2 tier mosaic
+// ---------------------------------------------------------------------------
+
+const MOSAIC_FRAG = /* glsl */ `
+precision highp float;
+varying vec2 vUv;
+uniform sampler2D t0, t1, t2, t3, tLabel;
+uniform vec2 uTexel;
+uniform vec3 uDivider;
+void main() {
+  vec2 q = fract(vUv * 2.0);
+  vec3 c;
+  if (vUv.y >= 0.5) c = (vUv.x < 0.5) ? texture2D(t0, q).rgb : texture2D(t1, q).rgb;
+  else              c = (vUv.x < 0.5) ? texture2D(t2, q).rgb : texture2D(t3, q).rgb;
+  // Painted divider: an ink rule, not a black gap.
+  float dx = abs(vUv.x - 0.5) / (uTexel.x * 2.0);
+  float dy = abs(vUv.y - 0.5) / (uTexel.y * 2.0);
+  float rule = 1.0 - min(1.0, min(dx, dy));
+  c = mix(c, uDivider, rule);
+  vec4 lab = texture2D(tLabel, vUv);
+  c = mix(c, lab.rgb, lab.a);
+  gl_FragColor = vec4(c, 1.0);
+}
+`;
+
+function labelTexture(w, h) {
+  const cvs = document.createElement('canvas');
+  cvs.width = w;
+  cvs.height = h;
+  const g = cvs.getContext('2d');
+  g.clearRect(0, 0, w, h);
+  const names = ['LOW', 'MEDIUM', 'HIGH', 'ULTRA'];
+  const notes = ['tonemap + FXAA', '+ bloom + outline',
+    '+ god rays + speed + watercolour', '+ contact AO, more taps'];
+  const pos = [[0, 0], [0.5, 0], [0, 0.5], [0.5, 0.5]];
+  for (let i = 0; i < 4; i++) {
+    const x = pos[i][0] * w + 18;
+    const y = pos[i][1] * h + 18;
+    g.save();
+    g.translate(x, y);
+    g.rotate(-0.012);
+    // Paper chip with a soft, slightly irregular edge.
+    g.fillStyle = HEX.paper + 'ee';
+    g.beginPath();
+    g.roundRect(0, 0, 268, 52, 7);
+    g.fill();
+    g.strokeStyle = HEX.inkMid + '99';
+    g.lineWidth = 1.6;
+    g.stroke();
+    g.fillStyle = HEX.inkDark;
+    g.font = 'bold 22px ui-monospace, Menlo, monospace';
+    g.fillText(names[i], 12, 26);
+    g.fillStyle = HEX.inkMid;
+    g.font = '12px ui-monospace, Menlo, monospace';
+    g.fillText(notes[i], 12, 43);
+    g.restore();
+  }
+  const tex = new THREE.CanvasTexture(cvs);
+  tex.colorSpace = THREE.NoColorSpace;   // already display-referred, like the quads
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function buildMosaic(ctx, w, h) {
+  const qw = Math.max(4, Math.floor(w / 2));
+  const qh = Math.max(4, Math.floor(h / 2));
+  const tiers = ['low', 'medium', 'high', 'ultra'];
+  const fx = [];
+  const rts = [];
+  for (let i = 0; i < 4; i++) {
+    const f = new PostFX(ctx.renderer, ctx.scene, ctx.camera, {
+      tier: tiers[i], width: qw, height: qh, timeOfDay: PRESET,
+    });
+    const rt = new THREE.WebGLRenderTarget(qw, qh, {
+      minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+      type: THREE.UnsignedByteType, depthBuffer: false, stencilBuffer: false,
+      colorSpace: THREE.NoColorSpace,
+    });
+    rt.texture.colorSpace = THREE.NoColorSpace;
+    f.setOutputTarget(rt);
+    fx.push(f);
+    rts.push(rt);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(
+    new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
+  const mat = new THREE.RawShaderMaterial({
+    vertexShader: `precision highp float; attribute vec3 position; varying vec2 vUv;
+      void main(){ vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+    fragmentShader: MOSAIC_FRAG,
+    uniforms: {
+      t0: { value: rts[0].texture }, t1: { value: rts[1].texture },
+      t2: { value: rts[2].texture }, t3: { value: rts[3].texture },
+      tLabel: { value: labelTexture(w, h) },
+      uTexel: { value: new THREE.Vector2(1 / w, 1 / h) },
+      uDivider: { value: new THREE.Color(HEX.inkMid) },
+    },
+    depthTest: false, depthWrite: false, blending: THREE.NoBlending,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  const scene = new THREE.Scene();
+  scene.add(mesh);
+  return { fx, rts, mat, geo, scene, cam: new THREE.Camera() };
+}
+
+// ---------------------------------------------------------------------------
+
+const shot = (name) => ({
+  pos: CAM.pos, target: CAM.target, fov: CAM.fov,
+  setup: async (ctx) => {
+    currentShot = name;
+    if (name === 'tiers' && !mosaic) {
+      ctx.renderer.getDrawingBufferSize(_db);
+      mosaic = buildMosaic(ctx, _db.x, _db.y);
+    }
+  },
+});
+
+previewPage({
+  title: 'postfx',
+  prefix: 'post_',
+  background: HEX.skyHorizon,
+  defaultLights: false,
+  cameraPos: CAM.pos,
+  cameraTarget: CAM.target,
+  fov: CAM.fov,
+  near: 0.6,
+  far: 3400,
+  shots: {
+    off: shot('off'),
+    on: shot('on'),
+    speed: shot('speed'),
+    impact: shot('impact'),
+    tiers: shot('tiers'),
+  },
+
+  async init(ctx) {
+    // The preview harness builds a generic renderer; align it with what
+    // createRenderer() produces so what we photograph is what ships.
+    ctx.renderer.toneMapping = THREE.NoToneMapping;
+    ctx.renderer.toneMappingExposure = 1.0;
+    ctx.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    ctx.renderer.shadowMap.enabled = true;
+    ctx.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    ctx.scene.background = PRESET.skyHorizon.clone();
+
+    ctx.sky = buildSky(ctx.scene);
+    ctx.world = buildScene(ctx);
+
+    ctx.renderer.getDrawingBufferSize(_db);
+    postfx = new PostFX(ctx.renderer, ctx.scene, ctx.camera, {
+      tier: 'high', width: _db.x, height: _db.y, timeOfDay: PRESET,
+    });
+
+    quality = new RenderQuality(ctx.renderer, postfx);
+    // Pin the resolution during a capture run: an adaptive scale would make two
+    // iterations of the same shot incomparable.
+    quality.adaptive = !CAPTURE.enabled;
+    quality.setScale(1);
+
+    // Route the harness's render call through the post stack. PostFX snapshots
+    // the renderer's own draw at construction (above), so this cannot recurse.
+    nativeRender = ctx.renderer.render.bind(ctx.renderer);
+    ctx.renderer.render = function () {
+      drawFrame(ctx);
+    };
+
+    window.addEventListener('resize', () => {
+      ctx.renderer.getDrawingBufferSize(_db);
+      postfx.resize(_db.x, _db.y);
+    });
+
+    window.__POSTFX__ = { postfx, quality, get mosaic() { return mosaic; } };
+
+    if (!CAPTURE.enabled) installLiveControls();
+  },
+
+  update(dt, ctx) {
+    lastDt = dt;
+    const s = SHOT_STATE[currentShot] || SHOT_STATE.on;
+    postfx.enabled = s.enabled;
+    postfx.speed = s.speed;
+    postfx.boost = s.boost;
+    // impact decays inside render(), so a one-shot has to be re-armed each
+    // frame for a still. In the game FXDirector writes it once per collision.
+    if (s.impact) postfx.impact = s.impact;
+
+    if (ctx.sky) ctx.sky.mat.uniforms.uTime.value = ctx.elapsed;
+    if (ctx.world) {
+      // A little life so a warm-up run is not photographing a frozen frame.
+      const balls = ctx.world.balls;
+      for (let i = 0; i < balls.length; i++) {
+        const b = balls[i];
+        b.position.y = b.scale.x * 0.5 + Math.sin(ctx.elapsed * 0.8 + i) * 0.6 + 0.6;
+      }
+    }
+    quality.update(dt);
+  },
+});
+
+function drawFrame(ctx) {
+  if (currentShot === 'tiers' && mosaic) {
+    for (let i = 0; i < 4; i++) {
+      const f = mosaic.fx[i];
+      f.speed = 0;
+      f.boost = 0;
+      // Advance simulated time on the first instance only, so all four
+      // quadrants show the identical moment.
+      f.render(i === 0 ? lastDt : 0, null);
+    }
+    ctx.renderer.setRenderTarget(null);
+    nativeRender(mosaic.scene, mosaic.cam);
+    return;
+  }
+  postfx.render(lastDt, null);
+}
+
+/** Live sliders for a human driving the page by hand — never during capture. */
+function installLiveControls() {
+  const box = document.createElement('div');
+  box.style.cssText =
+    'position:fixed;left:8px;top:8px;z-index:60;font:11px ui-monospace,monospace;' +
+    `color:${HEX.paper};background:${HEX.inkDark}cc;padding:8px 10px;border-radius:6px`;
+  const rows = [
+    ['speed', 0, 1, 0], ['boost', 0, 1, 0], ['impact', 0, 1, 0],
+  ];
+  for (const [key, lo, hi, init] of rows) {
+    const label = document.createElement('label');
+    label.style.cssText = 'display:block;margin:2px 0';
+    label.textContent = key + ' ';
+    const input = document.createElement('input');
+    input.type = 'range';
+    input.min = lo;
+    input.max = hi;
+    input.step = 0.01;
+    input.value = init;
+    input.oninput = () => {
+      SHOT_STATE.on[key] = parseFloat(input.value);
+      currentShot = 'on';
+    };
+    label.appendChild(input);
+    box.appendChild(label);
+  }
+  for (const tier of ['low', 'medium', 'high', 'ultra']) {
+    const btn = document.createElement('button');
+    btn.textContent = tier;
+    btn.style.cssText = 'margin:2px 3px 0 0;font:11px ui-monospace,monospace';
+    btn.onclick = () => postfx.setTier(tier);
+    box.appendChild(btn);
+  }
+  const off = document.createElement('button');
+  off.textContent = 'toggle post';
+  off.style.cssText = 'margin-top:4px;font:11px ui-monospace,monospace';
+  off.onclick = () => {
+    SHOT_STATE.on.enabled = !SHOT_STATE.on.enabled;
+    currentShot = 'on';
+  };
+  box.appendChild(off);
+  document.body.appendChild(box);
+}
+</script>
+</body>
+</html>

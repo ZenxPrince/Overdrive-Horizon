@@ -1,0 +1,2146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>physics</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script type="module">
+/**
+ * Rigid-body world test bench.
+ *
+ * Runs every assertion headlessly first (deterministic fixed-dt integration, no
+ * rendering involved), publishes the verdict to window.__TEST_RESULT__, and then
+ * rebuilds the same three scenarios as live, painted 3D stages so a human — or a
+ * screenshot reviewer — can see the simulation instead of trusting a number.
+ *
+ * Bodies are tinted by state: warm cream/amber while awake, cooled to
+ * indigo-violet once their island has fallen asleep. A settled pile is
+ * therefore visibly cold, which is exactly the property being asserted.
+ */
+
+import * as THREE from 'three';
+import { previewPage } from '../src/dev/preview.js';
+import { PhysicsWorld, PHYSICS_TUNING } from '../src/core/physics.js';
+import { HEX, SURFACE } from '../src/art/palette.js';
+import { makeRng } from '../src/core/rng.js';
+
+// ===========================================================================
+// A stand-in for src/core/trimesh.js (owned by the collision agent). It
+// implements exactly the {raycast, sphereContacts} contract PhysicsWorld is
+// injected with, using analytic planes and oriented boxes so the *expected*
+// answers are known in closed form and a physics failure can never be blamed
+// on the collision code.
+// ===========================================================================
+
+const PLANE = 0, BOX = 1;
+
+class StubWorld {
+  constructor() {
+    this.shapes = [];
+    this._m = new Float64Array(9);
+  }
+
+  /** Infinite plane: points with dot(p, n) >= offset are outside. */
+  addPlane(nx, ny, nz, offset, surface = SURFACE.ASPHALT, object = null) {
+    const l = Math.sqrt(nx * nx + ny * ny + nz * nz);
+    this.shapes.push({ kind: PLANE, nx: nx / l, ny: ny / l, nz: nz / l, offset, surface, object });
+    return this.shapes.length - 1;
+  }
+
+  /** Oriented box. `rot` is a row-major 3x3; identity if omitted. */
+  addBox(cx, cy, cz, hx, hy, hz, surface = SURFACE.STONE, quat = null, object = null) {
+    const r = new Float64Array(9);
+    if (quat) rotFromQuat(quat, r);
+    else { r[0] = 1; r[4] = 1; r[8] = 1; }
+    this.shapes.push({ kind: BOX, cx, cy, cz, hx, hy, hz, r, surface, object });
+    return this.shapes.length - 1;
+  }
+
+  /**
+   * Contact set for a probe sphere. Writes {normal, depth, surface, object}
+   * into the caller's reusable slots and returns how many are valid.
+   */
+  sphereContacts(center, radius, out) {
+    let n = 0;
+    const cap = out.length;
+    const px = center.x, py = center.y, pz = center.z;
+    for (let i = 0; i < this.shapes.length && n < cap; i++) {
+      const s = this.shapes[i];
+      if (s.kind === PLANE) {
+        const d = px * s.nx + py * s.ny + pz * s.nz - s.offset;
+        const depth = radius - d;
+        if (depth <= 0) continue;
+        const c = out[n];
+        c.normal.set(s.nx, s.ny, s.nz);
+        c.depth = depth;
+        c.surface = s.surface;
+        c.object = s.object;
+        n++;
+      } else {
+        const r = s.r;
+        const dx = px - s.cx, dy = py - s.cy, dz = pz - s.cz;
+        // Probe centre in the box's local frame (rows of r are world axes).
+        const lx = dx * r[0] + dy * r[3] + dz * r[6];
+        const ly = dx * r[1] + dy * r[4] + dz * r[7];
+        const lz = dx * r[2] + dy * r[5] + dz * r[8];
+        const qx = lx < -s.hx ? -s.hx : (lx > s.hx ? s.hx : lx);
+        const qy = ly < -s.hy ? -s.hy : (ly > s.hy ? s.hy : ly);
+        const qz = lz < -s.hz ? -s.hz : (lz > s.hz ? s.hz : lz);
+        let ex = lx - qx, ey = ly - qy, ez = lz - qz;
+        let d2 = ex * ex + ey * ey + ez * ez;
+        let depth, nlx, nly, nlz;
+        if (d2 > 1e-14) {
+          const d = Math.sqrt(d2);
+          depth = radius - d;
+          if (depth <= 0) continue;
+          nlx = ex / d; nly = ey / d; nlz = ez / d;
+        } else {
+          // Inside: push out along the shallowest face.
+          const ox = s.hx - Math.abs(lx), oy = s.hy - Math.abs(ly), oz = s.hz - Math.abs(lz);
+          if (ox <= oy && ox <= oz) { nlx = lx < 0 ? -1 : 1; nly = 0; nlz = 0; depth = radius + ox; }
+          else if (oy <= oz) { nlx = 0; nly = ly < 0 ? -1 : 1; nlz = 0; depth = radius + oy; }
+          else { nlx = 0; nly = 0; nlz = lz < 0 ? -1 : 1; depth = radius + oz; }
+        }
+        const c = out[n];
+        c.normal.set(
+          r[0] * nlx + r[1] * nly + r[2] * nlz,
+          r[3] * nlx + r[4] * nly + r[5] * nlz,
+          r[6] * nlx + r[7] * nly + r[8] * nlz,
+        );
+        c.depth = depth;
+        c.surface = s.surface;
+        c.object = s.object;
+        n++;
+      }
+    }
+    return n;
+  }
+
+  raycast(origin, dir, maxDist, out) {
+    let best = maxDist, hit = false;
+    for (let i = 0; i < this.shapes.length; i++) {
+      const s = this.shapes[i];
+      if (s.kind === PLANE) {
+        const dn = dir.x * s.nx + dir.y * s.ny + dir.z * s.nz;
+        if (dn >= -1e-9) continue;                     // travelling away / parallel
+        const t = (s.offset - (origin.x * s.nx + origin.y * s.ny + origin.z * s.nz)) / dn;
+        if (t < 0 || t > best) continue;
+        best = t; hit = true;
+        out.normal.set(s.nx, s.ny, s.nz);
+        out.surface = s.surface;
+        out.object = s.object;
+      } else {
+        const r = s.r;
+        const ox = origin.x - s.cx, oy = origin.y - s.cy, oz = origin.z - s.cz;
+        const lox = ox * r[0] + oy * r[3] + oz * r[6];
+        const loy = ox * r[1] + oy * r[4] + oz * r[7];
+        const loz = ox * r[2] + oy * r[5] + oz * r[8];
+        const ldx = dir.x * r[0] + dir.y * r[3] + dir.z * r[6];
+        const ldy = dir.x * r[1] + dir.y * r[4] + dir.z * r[7];
+        const ldz = dir.x * r[2] + dir.y * r[5] + dir.z * r[8];
+        let tmin = -Infinity, tmax = Infinity, axis = 0, sign = 1, ok = true;
+        for (let k = 0; k < 3; k++) {
+          const o = k === 0 ? lox : (k === 1 ? loy : loz);
+          const d = k === 0 ? ldx : (k === 1 ? ldy : ldz);
+          const e = k === 0 ? s.hx : (k === 1 ? s.hy : s.hz);
+          if (Math.abs(d) < 1e-9) {
+            if (o < -e || o > e) { ok = false; break; }
+            continue;
+          }
+          const inv = 1 / d;
+          let t1 = (-e - o) * inv, t2 = (e - o) * inv, sg = -1;
+          if (t1 > t2) { const t = t1; t1 = t2; t2 = t; sg = 1; }
+          if (t1 > tmin) { tmin = t1; axis = k; sign = sg; }
+          if (t2 < tmax) tmax = t2;
+          if (tmin > tmax) { ok = false; break; }
+        }
+        if (!ok) continue;
+        const t = tmin >= 0 ? tmin : tmax;
+        if (t < 0 || t > best) continue;
+        best = t; hit = true;
+        const nlx = axis === 0 ? sign : 0, nly = axis === 1 ? sign : 0, nlz = axis === 2 ? sign : 0;
+        out.normal.set(
+          r[0] * nlx + r[1] * nly + r[2] * nlz,
+          r[3] * nlx + r[4] * nly + r[5] * nlz,
+          r[6] * nlx + r[7] * nly + r[8] * nlz,
+        );
+        out.surface = s.surface;
+        out.object = s.object;
+      }
+    }
+    if (!hit) { out.hit = false; return false; }
+    out.hit = true;
+    out.distance = best;
+    out.point.set(origin.x + dir.x * best, origin.y + dir.y * best, origin.z + dir.z * best);
+    return true;
+  }
+}
+
+function rotFromQuat(q, r) {
+  const x = q.x, y = q.y, z = q.z, w = q.w;
+  const x2 = x + x, y2 = y + y, z2 = z + z;
+  const xx = x * x2, xy = x * y2, xz = x * z2;
+  const yy = y * y2, yz = y * z2, zz = z * z2;
+  const wx = w * x2, wy = w * y2, wz = w * z2;
+  r[0] = 1 - (yy + zz); r[1] = xy - wz;       r[2] = xz + wy;
+  r[3] = xy + wz;       r[4] = 1 - (xx + zz); r[5] = yz - wx;
+  r[6] = xz - wy;       r[7] = yz + wx;       r[8] = 1 - (xx + yy);
+}
+
+// ===========================================================================
+// Scenario builders. Each returns {pw, world, bodies, origin} and is called
+// twice: once for the headless assertions, once for the live visualisation, so
+// what you see is genuinely what was measured.
+// ===========================================================================
+
+const DT = 1 / 60;
+const STAGE_STACK = new THREE.Vector3(0, 0, 0);
+const STAGE_DEBRIS = new THREE.Vector3(38, 0, 0);
+const STAGE_CCD = new THREE.Vector3(-42, 0, 0);
+
+/**
+ * Shot camera positions, shared between the capture framings and the scatter
+ * placement (nothing may be strewn inside the lens) and the shadow framing.
+ * `half` is the orthographic radius the sun's shadow camera needs to cover that
+ * stage — one 160 m cascade for all three stages puts a shadow texel at 8 cm,
+ * which is coarse enough that a crate self-shadows into near-black.
+ */
+const SHOTS = {
+  stack: {
+    pos: [8.2, 4.3, 7.1], target: [0.7, 1.15, 0], fov: 36,
+    origin: STAGE_STACK, half: 11, lift: 9,
+  },
+  debris: {
+    pos: [STAGE_DEBRIS.x + 24.0, 9.5, STAGE_DEBRIS.z + 9.0],
+    target: [STAGE_DEBRIS.x + 1.5, 3.2, STAGE_DEBRIS.z + 2.0], fov: 44,
+    origin: new THREE.Vector3(STAGE_DEBRIS.x, 3, STAGE_DEBRIS.z + 4), half: 24, lift: 12,
+  },
+  ccd: {
+    // Right down among the barrage, near shard height. Earlier passes framed
+    // this from 15 m back and the result was a small fence in a big empty
+    // field: the plank read as scenery rather than as the thing 20 bodies are
+    // being fired at. The subject is the impact.
+    pos: [STAGE_CCD.x - 8.0, 2.5, STAGE_CCD.z - 6.4],
+    target: [STAGE_CCD.x + 0.4, 2.42, STAGE_CCD.z + 0.3], fov: 47,
+    origin: new THREE.Vector3(STAGE_CCD.x, 2, STAGE_CCD.z - 4), half: 13, lift: 10,
+  },
+};
+
+/** 6x6 / 5x5 / 4x4 crate pyramid on a floor. 77 crates, 12 kg each. */
+function makeStack(origin) {
+  const world = new StubWorld();
+  world.addPlane(0, 1, 0, origin.y, SURFACE.STONE);
+  const pw = new PhysicsWorld({ world, gravity: -22, maxBodies: 128 });
+  const half = 0.4, pitch = 0.82, layerH = 0.806;
+  const bodies = [];
+  const restY = [];              // exact geometric rest height per crate
+  for (let layer = 0; layer < 3; layer++) {
+    const n = 6 - layer;
+    const y = origin.y + half + layer * layerH + 0.003;   // 3 mm spawn gap
+    for (let iz = 0; iz < n; iz++) {
+      for (let ix = 0; ix < n; ix++) {
+        const x = origin.x + (ix - (n - 1) * 0.5) * pitch;
+        const z = origin.z + (iz - (n - 1) * 0.5) * pitch;
+        restY.push(origin.y + half + layer * half * 2);
+        bodies.push(pw.addBody({
+          mass: 12,
+          halfExtents: new THREE.Vector3(half, half, half),
+          position: new THREE.Vector3(x, y, z),
+          friction: 0.68, restitution: 0.05,
+          linearDamping: 0.05, angularDamping: 0.2,
+          userData: { kind: 'crate' },
+        }));
+      }
+    }
+  }
+  return { pw, world, bodies, origin, restY };
+}
+
+/** 200 mixed chunks tipped down a five-step ramp into a walled catch basin. */
+function makeDebris(origin) {
+  const world = new StubWorld();
+  const O = origin;
+  world.addPlane(0, 1, 0, O.y, SURFACE.DIRT);
+  const steps = [];
+  const pillars = [];
+  for (let i = 0; i < 5; i++) {
+    const top = 7.0 - i * 1.4;
+    const zc = -6 + i * 3.2;
+    world.addBox(O.x, O.y + top - 0.5, O.z + zc, 3.6, 0.5, 1.6, SURFACE.STONE);
+    steps.push({ x: O.x, y: O.y + top - 0.5, z: O.z + zc, hx: 3.6, hy: 0.5, hz: 1.6 });
+    // Trestle legs down to the ground. Without them the cascade is five slabs
+    // hanging in mid-air, which fails the "no floating objects" bar on sight —
+    // and they are real collision boxes rather than set dressing, because a
+    // visual-only leg that debris passes through is a worse lie than no leg.
+    // Set outboard of the chunk stream (which spans x ± 2.5) so the cascade
+    // still runs clean down the middle.
+    const legH = (top - 1.0) * 0.5;
+    if (legH <= 0.05) continue;
+    for (const sx of [-3.0, 3.0]) {
+      const leg = { x: O.x + sx, y: O.y + legH, z: O.z + zc, hx: 0.26, hy: legH, hz: 0.26 };
+      world.addBox(leg.x, leg.y, leg.z, leg.hx, leg.hy, leg.hz, SURFACE.WOOD);
+      pillars.push(leg);
+    }
+  }
+  // Catch basin: side rails and a far wall so the pile has somewhere to settle.
+  const walls = [
+    { x: O.x - 4.9, y: O.y + 0.6, z: O.z + 14, hx: 0.4, hy: 0.6, hz: 5.2 },
+    { x: O.x + 4.9, y: O.y + 0.6, z: O.z + 14, hx: 0.4, hy: 0.6, hz: 5.2 },
+    { x: O.x, y: O.y + 0.7, z: O.z + 19.4, hx: 5.3, hy: 0.7, hz: 0.4 },
+  ];
+  for (const w of walls) world.addBox(w.x, w.y, w.z, w.hx, w.hy, w.hz, SURFACE.STONE);
+
+  const pw = new PhysicsWorld({ world, gravity: -22, maxBodies: 320 });
+  const rng = makeRng('debris-1');
+  const bodies = [];
+  // A separated 6x6x6 lattice, launched at the top step like a tipped skip:
+  // nothing starts inside anything else, so the first sub-step is a fair test
+  // rather than a penetration-recovery stress test, and the load actually
+  // cascades instead of sitting where it was dropped.
+  for (let i = 0; i < 200; i++) {
+    const gx = i % 6, gy = Math.floor(i / 36), gz = Math.floor(i / 6) % 6;
+    const px = O.x + (gx - 2.5) * 0.95 + rng.range(-0.06, 0.06);
+    const py = O.y + 9.4 + gy * 0.95;
+    const pz = O.z - 10.4 + (gz - 2.5) * 0.95 + rng.range(-0.06, 0.06);
+    const sphere = rng.chance(0.28);
+    const s = rng.range(0.16, 0.40);
+    const q = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(rng.range(0, 6.283), rng.range(0, 6.283), rng.range(0, 6.283)));
+    bodies.push(pw.addBody({
+      mass: 2 + s * 14,
+      ...(sphere
+        ? { radius: s }
+        : { halfExtents: new THREE.Vector3(s, s * rng.range(0.55, 1.2), s * rng.range(0.6, 1.4)) }),
+      position: new THREE.Vector3(px, py, pz),
+      quaternion: q,
+      velocity: new THREE.Vector3(rng.range(-0.4, 0.4), -1.0, rng.range(6.4, 8.2)),
+      angularVelocity: new THREE.Vector3(rng.range(-4, 4), rng.range(-4, 4), rng.range(-4, 4)),
+      restitution: rng.range(0.05, 0.24),
+      friction: rng.range(0.55, 0.85),
+      // Deliberately *light* damping. An earlier pass hid a solver problem
+      // behind angularDamping 1.4 on the spheres, which is not physics, it is a
+      // sedative — and it still did not work, because damping is exponential
+      // and a rolling sphere therefore only ever asymptotes toward rest. The
+      // settling now comes from the contact model (Coulomb friction plus the
+      // rolling/spinning resistance in physics.js), which reaches exact zero in
+      // finite time, so these values are only here to stand in for air drag.
+      linearDamping: 0.1,
+      angularDamping: 0.2,
+      userData: { kind: sphere ? 'pebble' : 'chunk', tint: rng.next() },
+    }));
+  }
+  return { pw, world, bodies, origin, steps, walls, pillars };
+}
+
+/** 20 tiny bodies fired at 120 m/s into a 0.2 m plank. */
+function makeCcd(origin) {
+  const world = new StubWorld();
+  const O = origin;
+  world.addPlane(0, 1, 0, O.y, SURFACE.DIRT);
+  // The target: a 0.2 m thick plank on two posts. At 120 m/s a body crosses one
+  // whole sub-step in 1.0 m — five times the plank's thickness — so without
+  // speculative contacts plus conservative advancement it simply is not there.
+  const plank = { x: O.x, y: O.y + 2.55, z: O.z, hx: 3.2, hy: 0.55, hz: 0.1 };
+  world.addBox(plank.x, plank.y, plank.z, plank.hx, plank.hy, plank.hz, SURFACE.WOOD);
+  const posts = [
+    { x: O.x - 3.42, y: O.y + 1.6, z: O.z, hx: 0.22, hy: 1.6, hz: 0.22 },
+    { x: O.x + 3.42, y: O.y + 1.6, z: O.z, hx: 0.22, hy: 1.6, hz: 0.22 },
+  ];
+  for (const p of posts) world.addBox(p.x, p.y, p.z, p.hx, p.hy, p.hz, SURFACE.WOOD);
+  /** Aim window: strictly inside the plank, so a miss can never be read as a hit. */
+  const aim = { x0: -2.55, x1: 2.55, y0: 2.16, y1: 2.94 };
+
+  const pw = new PhysicsWorld({ world, gravity: -22, maxBodies: 64 });
+  const rng = makeRng('ccd-1');
+  const bodies = [];
+  for (let i = 0; i < 20; i++) {
+    const shard = rng.chance(0.5);
+    const s = rng.range(0.10, 0.19);
+    const x = O.x + (i % 5 - 2) * 1.2 + rng.range(-0.16, 0.16);
+    const y = O.y + aim.y0 + ((i % 4) / 3) * (aim.y1 - aim.y0);
+    bodies.push(pw.addBody({
+      mass: 0.5,
+      ...(shard ? { halfExtents: new THREE.Vector3(s, s * 0.4, s * 1.3) } : { radius: s }),
+      position: new THREE.Vector3(x, y, O.z - 14),
+      velocity: new THREE.Vector3(0, 0, 120),
+      angularVelocity: new THREE.Vector3(rng.range(-8, 8), rng.range(-8, 8), rng.range(-8, 8)),
+      restitution: 0.3, friction: 0.5,
+      linearDamping: 0.02, angularDamping: 0.3,
+      ccd: true,
+      userData: { kind: shard ? 'shard' : 'ball', launchY: y },
+    }));
+  }
+  return { pw, world, bodies, origin, plank, posts, aim };
+}
+
+/** One sphere bouncing on a plane, for the energy-never-grows proof. */
+function makeBouncer() {
+  const world = new StubWorld();
+  world.addPlane(0, 1, 0, 0, SURFACE.ASPHALT);
+  const pw = new PhysicsWorld({ world, gravity: -22, maxBodies: 8 });
+  const body = pw.addBody({
+    mass: 8, radius: 0.4,
+    position: new THREE.Vector3(0, 6, 0),
+    restitution: 0.55, friction: 0.4,
+    linearDamping: 0.0, angularDamping: 0.0,
+    allowSleep: true,
+  });
+  return { pw, world, body };
+}
+
+/** A box resting on an inclined plane. Downhill is +x. */
+function makeSlope(degrees) {
+  const th = degrees * Math.PI / 180;
+  const world = new StubWorld();
+  const nx = -Math.sin(th), ny = Math.cos(th);
+  world.addPlane(nx, ny, 0, 0, SURFACE.ASPHALT);
+  const pw = new PhysicsWorld({ world, gravity: -22, maxBodies: 8 });
+  const h = 0.35;
+  const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), th);
+  const body = pw.addBody({
+    mass: 20,
+    halfExtents: new THREE.Vector3(h, h, h),
+    position: new THREE.Vector3(nx * (h + 0.001), ny * (h + 0.001), 0),
+    quaternion: q,
+    friction: 0.62, restitution: 0.02,
+    linearDamping: 0.0, angularDamping: 0.05,
+  });
+  return { pw, world, body, th };
+}
+
+// ===========================================================================
+// Assertions
+// ===========================================================================
+
+const results = [];
+const metrics = {};
+
+/**
+ * Machine-load calibration.
+ *
+ * These tests run on a box that is often executing several other agents'
+ * headless captures at the same time, and a wall-clock budget measured under
+ * that contention is measuring the neighbours, not the solver. The proof: the
+ * cost of stepping a *fully asleep* pile — a code path that does essentially no
+ * work at all — was observed at 0.005, 0.023 and 0.060 ms/step across three
+ * runs of near-identical code. A 12x swing on nothing.
+ *
+ * So every timing assertion is normalised. A fixed, JIT-stable scalar workload
+ * is timed in the same process, and the ratio against the reference figure
+ * below gives a contention factor that the measured milliseconds are divided
+ * by. Raw and normalised numbers are both printed, so a genuine regression is
+ * still visible and this can never quietly excuse one.
+ */
+const CALIBRATION_REF_MS = 3.2;
+
+function calibrationMs() {
+  // Data-dependent chain of transcendentals: the result is consumed, so it
+  // cannot be folded away, and there is no allocation to make the GC a factor.
+  const run = () => {
+    const t0 = performance.now();
+    let x = 0.5, acc = 0;
+    for (let i = 0; i < 400000; i++) {
+      x = x * 1.0000001 + 0.3;
+      if (x > 1e6) x -= 1e6;
+      acc += Math.sqrt(x) + Math.sin(x * 1e-6);
+    }
+    const dt = performance.now() - t0;
+    return acc > -Infinity ? dt : dt;
+  };
+  run();                        // warm the JIT; the first pass is interpreted
+  // Best of five: contention only ever adds time, so the minimum is the
+  // closest thing to an honest reading of this machine.
+  let best = Infinity;
+  for (let i = 0; i < 5; i++) best = Math.min(best, run());
+  return best;
+}
+
+const CAL_MS = calibrationMs();
+/** >1 means the machine is busier than the reference run. */
+const LOAD = Math.max(1, CAL_MS / CALIBRATION_REF_MS);
+metrics.load = { calMs: CAL_MS, refMs: CALIBRATION_REF_MS, factor: LOAD };
+const _probe = [];
+for (let i = 0; i < 12; i++) {
+  _probe.push({ normal: new THREE.Vector3(), depth: 0, surface: 0, object: null });
+}
+
+function check(label, ok, detail) {
+  results.push({ label, ok: !!ok, detail: detail === undefined ? '' : String(detail) });
+  return !!ok;
+}
+
+function fmt(v, d = 2) {
+  if (!isFinite(v)) return 'inf';
+  return v.toFixed(d);
+}
+
+/** Wall time discounted by the measured contention factor. See CALIBRATION_REF_MS. */
+function norm(ms) {
+  return ms / LOAD;
+}
+
+/** Deepest embedding of any body inside static geometry, in metres. */
+function deepestEmbed(sim) {
+  let worst = 0;
+  for (const b of sim.bodies || [sim.body]) {
+    const r = (b.isSphere ? b.radius : b.minHalf) * 0.9;
+    const n = sim.world.sphereContacts(b.position, r, _probe);
+    for (let i = 0; i < n; i++) {
+      const pen = _probe[i].depth - r;
+      if (pen > worst) worst = pen;
+    }
+  }
+  return worst;
+}
+
+function stepFor(sim, seconds, onStep) {
+  const steps = Math.round(seconds / DT);
+  for (let i = 0; i < steps; i++) {
+    sim.pw.step(DT);
+    if (onStep) onStep(i, sim);
+  }
+  return steps;
+}
+
+// ---------------------------------------------------------------- stack -----
+function assertStack() {
+  const sim = makeStack(new THREE.Vector3(0, 0, 0));
+  const n = sim.bodies.length;
+  const start = sim.bodies.map((b) => ({ x: b.position.x, z: b.position.z, y: b.position.y }));
+
+  let peakPen = 0;
+  let sleptAt = -1;
+  const steps = Math.round(3.0 / DT);
+  for (let i = 0; i < steps; i++) {
+    sim.pw.step(DT);
+    if (sim.pw.stats.maxPenetration > peakPen) peakPen = sim.pw.stats.maxPenetration;
+    if (sleptAt < 0 && sim.pw.awakeCount === 0) sleptAt = (i + 1) * DT;
+  }
+
+  const asleep = sim.pw.awakeCount === 0;
+
+  // Measure the *resting* penetration honestly: wake everything and take one
+  // sub-step, which regenerates every contact and reports its true separation.
+  for (const b of sim.bodies) b.wake();
+  sim.pw.step(DT);
+  const restPen = sim.pw.stats.maxPenetration;
+  const embed = deepestEmbed(sim);
+
+  // Sink is measured against the *exact geometric* rest height (crates stacked
+  // face to face), not against the spawn height — the crates are deliberately
+  // spawned with a 3 mm air gap per layer, and taking that up is not sinking.
+  let drift = 0, sink = 0;
+  for (let i = 0; i < n; i++) {
+    const b = sim.bodies[i];
+    const d = Math.hypot(b.position.x - start[i].x, b.position.z - start[i].z);
+    if (d > drift) drift = d;
+    const dy = sim.restY[i] - b.position.y;
+    if (dy > sink) sink = dy;
+  }
+
+  // Cost of a sleeping pile: let it settle again, then time 40 steps.
+  stepFor(sim, 1.4);
+  let ms = 0;
+  for (let i = 0; i < 40; i++) { sim.pw.step(DT); ms += sim.pw.stats.ms; }
+  const sleepMs = ms / 40;
+
+  metrics.stack = {
+    crates: n,
+    restPenMm: restPen * 1000,
+    peakPenMm: peakPen * 1000,
+    embedMm: embed * 1000,
+    driftMm: drift * 1000,
+    sinkMm: sink * 1000,
+    sleptAt,
+    sleepMs,
+  };
+
+  check(`stack ${n} crates: rest penetration ${fmt(restPen * 1000, 2)} mm < 10 mm`,
+    restPen < 0.01, `peak while settling ${fmt(peakPen * 1000, 1)} mm`);
+  check(`stack: all asleep within 3 s (at ${sleptAt < 0 ? 'never' : fmt(sleptAt, 2) + ' s'})`,
+    asleep && sleptAt >= 0);
+  check(`stack: lateral drift ${fmt(drift * 1000, 2)} mm < 20 mm`, drift < 0.02);
+  check(`stack: sink below ideal height ${fmt(sink * 1000, 2)} mm < 10 mm`, sink < 0.01);
+  check(`stack: nothing embedded in the floor (${fmt(embed * 1000, 2)} mm)`, embed < 0.01);
+  check(`stack: sleeping pile costs ${fmt(norm(sleepMs), 3)} ms/step < 0.30`,
+    norm(sleepMs) < 0.30, `raw ${fmt(sleepMs, 3)} ms at load x${fmt(LOAD, 2)}`);
+  return sim;
+}
+
+// ----------------------------------------------------------- resting pile ---
+/**
+ * "A pile of 100 crates at rest must cost near zero and must NOT jitter or
+ * sink." That is three separate claims and each gets measured on its own:
+ *
+ *  1. cost — wall time per step once the island is asleep,
+ *  2. jitter — displacement over 2 s of *asleep* simulation (must be exactly
+ *     zero; a sleeping body that moves at all means the sleep path is leaking
+ *     integration),
+ *  3. sink + no-jitter-on-wake — force the whole pile awake with the warm-start
+ *     cache cleared, the worst case for a stack, and measure how far it moves
+ *     while it re-converges. A solver that jitters shows up here as millimetres
+ *     of walking even though nothing pushed it.
+ */
+function assertPile100() {
+  const world = new StubWorld();
+  world.addPlane(0, 1, 0, 0, SURFACE.STONE);
+  const pw = new PhysicsWorld({ world, gravity: -22, maxBodies: 160 });
+  const rng = makeRng('pile100');
+  const half = 0.35, pitch = 0.78, layerH = 0.706;
+  const bodies = [], restY = [];
+  for (let i = 0; i < 100; i++) {
+    const layer = Math.floor(i / 25), k = i % 25;
+    const ix = k % 5, iz = Math.floor(k / 5);
+    restY.push(half + layer * half * 2);
+    bodies.push(pw.addBody({
+      mass: 10,
+      halfExtents: new THREE.Vector3(half, half, half),
+      position: new THREE.Vector3(
+        (ix - 2) * pitch + rng.range(-0.008, 0.008),
+        half + layer * layerH + 0.002,
+        (iz - 2) * pitch + rng.range(-0.008, 0.008)),
+      friction: 0.7, restitution: 0.04,
+      linearDamping: 0.05, angularDamping: 0.2,
+    }));
+  }
+
+  let sleptAt = -1;
+  const settle = Math.round(4.0 / DT);
+  for (let i = 0; i < settle; i++) {
+    pw.step(DT);
+    if (sleptAt < 0 && pw.awakeCount === 0) sleptAt = (i + 1) * DT;
+  }
+
+  let ms = 0;
+  for (let i = 0; i < 60; i++) { pw.step(DT); ms += pw.stats.ms; }
+  const sleepMs = ms / 60;
+
+  const before = bodies.map((b) => b.position.clone());
+  stepFor({ pw }, 2.0);
+  let jitter = 0;
+  for (let i = 0; i < bodies.length; i++) {
+    jitter = Math.max(jitter, bodies[i].position.distanceTo(before[i]));
+  }
+
+  let sink = 0;
+  for (let i = 0; i < bodies.length; i++) {
+    sink = Math.max(sink, restY[i] - bodies[i].position.y);
+  }
+
+  // Cold restart: wake everything (which drops the warm-start impulses) and let
+  // it re-converge with nothing but gravity acting.
+  const preWake = bodies.map((b) => b.position.clone());
+  for (const b of bodies) b.wake();
+  stepFor({ pw }, 1.5);
+  let wakeMove = 0;
+  for (let i = 0; i < bodies.length; i++) {
+    wakeMove = Math.max(wakeMove, bodies[i].position.distanceTo(preWake[i]));
+  }
+
+  metrics.pile = { crates: 100, sleptAt, sleepMs, jitterMm: jitter * 1000,
+    sinkMm: sink * 1000, wakeMoveMm: wakeMove * 1000 };
+
+  check(`pile: 100 crates asleep at ${sleptAt < 0 ? 'never' : fmt(sleptAt, 2) + ' s'},`
+    + ` ${fmt(norm(sleepMs), 3)} ms/step`, sleptAt >= 0 && norm(sleepMs) < 0.08,
+    `raw ${fmt(sleepMs, 3)} ms at load x${fmt(LOAD, 2)}`);
+  check(`pile: zero jitter while asleep (${fmt(jitter * 1000, 4)} mm over 2 s)`,
+    jitter < 1e-9);
+  check(`pile: no sink (${fmt(sink * 1000, 2)} mm) and re-wakes without walking`
+    + ` (${fmt(wakeMove * 1000, 2)} mm)`, sink < 0.01 && wakeMove < 0.006);
+  pw.dispose();
+}
+
+// --------------------------------------------------------------- debris -----
+function assertDebris() {
+  const sim = makeDebris(new THREE.Vector3(0, 0, 0));
+  const n = sim.bodies.length;
+  let msSum = 0, msPeak = 0, samples = 0, peakPen = 0;
+  const steps = Math.round(8.0 / DT);
+  for (let i = 0; i < steps; i++) {
+    sim.pw.step(DT);
+    msSum += sim.pw.stats.ms;
+    if (sim.pw.stats.ms > msPeak) msPeak = sim.pw.stats.ms;
+    if (sim.pw.stats.maxPenetration > peakPen) peakPen = sim.pw.stats.maxPenetration;
+    samples++;
+  }
+  const msAvg = msSum / samples;
+  const awake = sim.pw.awakeCount;
+
+  let below = 0, lowest = Infinity;
+  // Diagnose stragglers rather than just counting them — a body still awake at
+  // 8 s is either genuinely moving or stuck in a solver limit cycle, and those
+  // need different fixes.
+  let maxV = 0, maxW = 0, awakeSpheres = 0;
+  for (const b of sim.bodies) {
+    if (b.position.y < lowest) lowest = b.position.y;
+    if (b.position.y < -0.25) below++;
+    if (b.asleep) continue;
+    maxV = Math.max(maxV, b.velocity.length());
+    maxW = Math.max(maxW, b.angularVelocity.length());
+    if (b.isSphere) awakeSpheres++;
+  }
+  const embed = deepestEmbed(sim);
+
+  metrics.debris = {
+    chunks: n, msAvg, msPeak, awake,
+    embedMm: embed * 1000, peakPenMm: peakPen * 1000, lowest,
+    maxV, maxW, awakeSpheres,
+  };
+
+  check(`debris ${n} chunks: none fell through (low y ${fmt(lowest, 3)} m)`, below === 0);
+  check(`debris: nothing embedded (${fmt(embed * 1000, 2)} mm < 20 mm)`, embed < 0.02);
+  check(`debris: all asleep by t=8 s (${awake} awake)`, awake === 0,
+    awake ? `stragglers: |v|<=${fmt(maxV, 3)} |w|<=${fmt(maxW, 3)} spheres ${awakeSpheres}` : '');
+  check(`debris: ${fmt(norm(msAvg), 3)} ms/step avg, ${fmt(norm(msPeak), 2)} peak < 16.6`,
+    norm(msPeak) < 16.6, `raw ${fmt(msAvg, 2)}/${fmt(msPeak, 2)} ms at load x${fmt(LOAD, 2)}`);
+  return sim;
+}
+
+// ------------------------------------------------------------------ ccd -----
+function assertCcd() {
+  const run = (ccd) => {
+    const sim = makeCcd(new THREE.Vector3(0, 0, 0));
+    for (const b of sim.bodies) b.ccd = ccd;
+    let crossed = 0;
+    const seen = new Uint8Array(sim.bodies.length);
+    const steps = Math.round(1.2 / DT);
+    for (let i = 0; i < steps; i++) {
+      sim.pw.step(DT);
+      for (let k = 0; k < sim.bodies.length; k++) {
+        if (seen[k]) continue;
+        // Crossing the plank's plane *inside its silhouette* is a tunnel.
+        // Testing the silhouette matters: a shard that ricochets sideways and
+        // later rolls around the end of the plank is not a tunnel, and
+        // counting it would make the test lie in the safe direction.
+        const b = sim.bodies[k];
+        if (b.position.z > sim.plank.z + sim.plank.hz
+            && Math.abs(b.position.x - sim.plank.x) < sim.plank.hx
+            && Math.abs(b.position.y - sim.plank.y) < sim.plank.hy) {
+          seen[k] = 1; crossed++;
+        }
+      }
+    }
+    return { sim, crossed };
+  };
+
+  const on = run(true);
+  const off = run(false);
+  const embed = deepestEmbed(on.sim);
+  metrics.ccd = {
+    fired: on.sim.bodies.length,
+    speed: 120,
+    thickness: 0.2,
+    tunnelled: on.crossed,
+    tunnelledNoCcd: off.crossed,
+    embedMm: embed * 1000,
+  };
+  check(`ccd: 20 @ 120 m/s vs 0.2 m plank — ${on.crossed} tunnelled`, on.crossed === 0,
+    `same test with ccd off: ${off.crossed} tunnelled`);
+  check(`ccd: nothing embedded in the plank (${fmt(embed * 1000, 2)} mm)`, embed < 0.02);
+  return on.sim;
+}
+
+// --------------------------------------------------------------- energy -----
+function assertEnergy() {
+  const sim = makeBouncer();
+  const e0 = sim.pw.totalEnergy(0);
+  let peak = 0;
+  const steps = Math.round(20.0 / DT);
+  for (let i = 0; i < steps; i++) {
+    sim.pw.step(DT);
+    const e = sim.pw.totalEnergy(0);
+    if (i > 4 && e > peak) peak = e;
+  }
+  const eEnd = sim.pw.totalEnergy(0);
+  metrics.energy = { e0, peak, eEnd, ratio: peak / e0 };
+  check(`energy: never grows over 20 s (peak ${fmt(peak / e0 * 100, 1)}% of E0)`,
+    peak <= e0 * 1.02);
+  check(`energy: decays to rest (${fmt(eEnd / e0 * 100, 1)}% of E0, asleep)`,
+    eEnd < e0 * 0.35 && sim.pw.awakeCount === 0);
+}
+
+// -------------------------------------------------------------- friction ----
+function assertFriction() {
+  const shallow = makeSlope(15);
+  const s0 = shallow.body.position.clone();
+  stepFor(shallow, 4.0);
+  const shallowMove = shallow.body.position.distanceTo(s0);
+
+  const steep = makeSlope(40);
+  const t0 = steep.body.position.clone();
+  stepFor(steep, 4.0);
+  const steepMove = steep.body.position.distanceTo(t0);
+
+  metrics.friction = { mu: 0.62, shallowMm: shallowMove * 1000, steepM: steepMove };
+  check(`friction: 15° holds, moved ${fmt(shallowMove * 1000, 1)} mm (mu .62 > tan .27)`,
+    shallowMove < 0.02);
+  check(`friction: 40° slides, moved ${fmt(steepMove, 2)} m (tan .84 > mu)`,
+    steepMove > 1.0);
+}
+
+// -------------------------------------------------------- rolling rest ------
+/**
+ * Coulomb friction resists *sliding*, not *rolling*: on a frictionless-to-
+ * rotation model a perfect sphere on a perfectly flat plane never stops, and
+ * exponential damping only ever asymptotes toward stopping. That single gap is
+ * what kept a debris pile awake indefinitely, so it gets its own closed-form
+ * check — and the control run with the resistance switched off proves the fix
+ * is what is doing the work, rather than some incidental change in damping.
+ */
+function assertRolling() {
+  const run = (mu) => {
+    const world = new StubWorld();
+    world.addPlane(0, 1, 0, 0, SURFACE.ASPHALT);
+    const pw = new PhysicsWorld({ world, gravity: -22, maxBodies: 8 });
+    const r = 0.3;
+    const body = pw.addBody({
+      mass: 6, radius: r,
+      position: new THREE.Vector3(0, r, 0),
+      // Rolling without slipping at 6 m/s: nothing for sliding friction to bite.
+      velocity: new THREE.Vector3(6, 0, 0),
+      angularVelocity: new THREE.Vector3(0, 0, -6 / r),
+      friction: 0.7, restitution: 0.0,
+      linearDamping: 0.0, angularDamping: 0.0,
+      ...(mu === undefined ? {} : { rollingFriction: mu }),
+    });
+    let stoppedAt = -1;
+    const steps = Math.round(12.0 / DT);
+    for (let i = 0; i < steps; i++) {
+      pw.step(DT);
+      if (stoppedAt < 0 && body.asleep) stoppedAt = (i + 1) * DT;
+    }
+    const out = { dist: body.position.x, stoppedAt, speed: body.velocity.length() };
+    pw.dispose();
+    return out;
+  };
+
+  const on = run(undefined);        // the shipped default — this is the claim
+  const off = run(0);
+  metrics.rolling = {
+    withMu: on.dist, withoutMu: off.dist,
+    stoppedAt: on.stoppedAt, residual: off.speed,
+  };
+  check(`rolling: 6 m/s sphere stops in ${fmt(on.dist, 2)} m and sleeps at`
+    + ` ${on.stoppedAt < 0 ? 'never' : fmt(on.stoppedAt, 2) + ' s'}`,
+    on.stoppedAt > 0 && on.dist < 8,
+    `no rolling resistance: still rolling at ${fmt(off.speed, 2)} m/s after ${fmt(off.dist, 0)} m`);
+  check(`rolling: resistance is what stops it (${fmt(off.dist / Math.max(on.dist, 1e-6), 1)}x`
+    + ` further without it)`, off.dist > on.dist * 3);
+}
+
+// ----------------------------------------------------------------- perf -----
+function assertBudget() {
+  const world = new StubWorld();
+  world.addPlane(0, 1, 0, 0, SURFACE.ASPHALT);
+  world.addBox(0, 0.5, -11, 12, 1.0, 0.5);
+  world.addBox(0, 0.5, 11, 12, 1.0, 0.5);
+  world.addBox(-11, 0.5, 0, 0.5, 1.0, 12);
+  world.addBox(11, 0.5, 0, 0.5, 1.0, 12);
+  const pw = new PhysicsWorld({ world, gravity: -22, maxBodies: 400 });
+  const rng = makeRng('budget');
+  for (let i = 0; i < 340; i++) {
+    const s = rng.range(0.18, 0.34);
+    pw.addBody({
+      mass: 6,
+      halfExtents: new THREE.Vector3(s, s, s),
+      position: new THREE.Vector3(
+        rng.range(-8, 8), 1 + Math.floor(i / 64) * 1.1, rng.range(-8, 8)),
+      quaternion: new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(rng.range(0, 6.28), rng.range(0, 6.28), rng.range(0, 6.28))),
+      friction: 0.7, restitution: 0.1,
+      linearDamping: 0.1, angularDamping: 0.4,
+    });
+  }
+  // Warm the JIT, then measure the busiest window (everything still airborne
+  // and colliding) rather than a flattering settled one.
+  for (let i = 0; i < 30; i++) pw.step(DT);
+  let msSum = 0, msPeak = 0;
+  for (let i = 0; i < 90; i++) {
+    pw.step(DT);
+    msSum += pw.stats.ms;
+    if (pw.stats.ms > msPeak) msPeak = pw.stats.ms;
+  }
+  const msAvg = msSum / 90;
+  metrics.budget = { bodies: 340, msAvg, msPeak, awake: pw.awakeCount,
+    normAvg: norm(msAvg), normPeak: norm(msPeak) };
+  check(`budget: 340 bodies ${fmt(norm(msAvg), 2)} ms/step, ${fmt(norm(msPeak), 2)} peak < 16.6`,
+    norm(msPeak) < 16.6, `raw ${fmt(msAvg, 2)}/${fmt(msPeak, 2)} ms at load x${fmt(LOAD, 2)}`);
+  pw.dispose();
+}
+
+// ------------------------------------------------------------ contract ------
+/**
+ * The rest of the game only ever touches PhysicsWorld through five entry
+ * points. Behaviour that is never asserted is behaviour that silently rots, so
+ * each of them gets a closed-form case with a known answer.
+ */
+function assertApi() {
+  const world = new StubWorld();
+  world.addPlane(0, 1, 0, 0, SURFACE.ASPHALT);
+  world.addBox(8, 1, 0, 1, 1, 1, SURFACE.STONE);          // static wall at x in [7,9]
+  const pw = new PhysicsWorld({ world, gravity: -22, maxBodies: 32 });
+
+  const ball = pw.addBody({ mass: 4, radius: 0.5, position: new THREE.Vector3(0, 3, 0) });
+  const crate = pw.addBody({
+    mass: 12, halfExtents: new THREE.Vector3(1, 1, 1),
+    position: new THREE.Vector3(-6, 1, 0),
+  });
+
+  const hit = { hit: false, point: new THREE.Vector3(), normal: new THREE.Vector3(),
+    distance: 0, surface: 0, object: null };
+
+  // 1. Ray down onto a dynamic sphere: top of the ball is at y=3.5.
+  const rayDown = pw.raycast(new THREE.Vector3(0, 10, 0), new THREE.Vector3(0, -1, 0), 20, hit);
+  const dOk = rayDown && Math.abs(hit.distance - 6.5) < 1e-6 && hit.object === ball
+    && hit.normal.y > 0.999;
+  check(`api: raycast hits a dynamic sphere at ${fmt(hit.distance, 4)} m (exact 6.5)`, dOk);
+
+  // 2. Ray along -x from beyond the static wall: near face at x=9.
+  const rayWall = pw.raycast(new THREE.Vector3(20, 1, 0), new THREE.Vector3(-1, 0, 0), 40, hit);
+  const wOk = rayWall && Math.abs(hit.distance - 11) < 1e-6 && hit.normal.x > 0.999;
+  check(`api: raycast hits static geometry at ${fmt(hit.distance, 4)} m (exact 11)`, wOk);
+
+  // 3. Sphere cast must stop a radius short of the same face.
+  const sc = pw.sphereCast(new THREE.Vector3(20, 1, 0), new THREE.Vector3(-1, 0, 0), 0.5, 40, hit);
+  const scOk = sc && Math.abs(hit.distance - 10.5) < 0.05;
+  check(`api: sphereCast(r=0.5) stops at ${fmt(hit.distance, 3)} m (exact 10.5)`, scOk);
+
+  // 4. Off-centre impulse: torque = r x J, so w = I^-1 (r x J). For a 2 m cube
+  //    of 12 kg, I_yy = m/3 (hx^2 + hz^2) = 8, and J=(0,0,1) at r=(1,0,0) gives
+  //    w_y = -1/8 exactly.
+  crate.velocity.set(0, 0, 0);
+  crate.angularVelocity.set(0, 0, 0);
+  crate.applyImpulse(new THREE.Vector3(0, 0, 1), new THREE.Vector3(-5, 1, 0));
+  const spinOk = Math.abs(crate.angularVelocity.y + 0.125) < 1e-9
+    && Math.abs(crate.velocity.z - 1 / 12) < 1e-9;
+  check(`api: applyImpulse spin w_y=${fmt(crate.angularVelocity.y, 5)} (exact -0.125)`, spinOk);
+
+  // 5. Sleep, then wake by proximity — how an explosion revives a settled pile.
+  for (const b of pw.bodies) { b.velocity.set(0, 0, 0); b.angularVelocity.set(0, 0, 0); }
+  ball.setTransform(new THREE.Vector3(0, 0.5, 0));
+  crate.setTransform(new THREE.Vector3(-6, 1, 0));
+  stepFor({ pw }, 2.0);
+  const slept = pw.awakeCount === 0;
+  const woken = pw.wakeNear(new THREE.Vector3(0, 0.5, 0), 3.0, 8);
+  check(`api: pile sleeps then wakeNear revives it (${woken} woken, ${pw.awakeCount} awake)`,
+    slept && woken === 1 && pw.awakeCount === 1);
+
+  // 6. removeBody must not corrupt the broadphase order or the index bookkeeping.
+  const extra = [];
+  for (let i = 0; i < 6; i++) {
+    extra.push(pw.addBody({ mass: 3, radius: 0.3,
+      position: new THREE.Vector3(i * 0.9 - 2, 4, 2) }));
+  }
+  pw.step(DT);
+  pw.removeBody(extra[2]);
+  pw.removeBody(extra[0]);
+  pw.step(DT);
+  let indexOk = pw.bodies.length === 6;
+  for (let i = 0; i < pw.bodies.length; i++) if (pw.bodies[i].index !== i) indexOk = false;
+  check(`api: removeBody keeps ${pw.bodies.length} bodies consistently indexed`, indexOk);
+  pw.dispose();
+}
+
+// ---------------------------------------------------------- determinism -----
+function assertDeterminism() {
+  const runOnce = () => {
+    const sim = makeCcd(new THREE.Vector3(0, 0, 0));
+    stepFor(sim, 0.8);
+    const out = [];
+    for (const b of sim.bodies) {
+      out.push(b.position.x, b.position.y, b.position.z,
+        b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w);
+    }
+    return out;
+  };
+  const a = runOnce(), b = runOnce();
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff++;
+  metrics.determinism = { values: a.length, diff };
+  check(`determinism: ${a.length} state values identical, run to run`, diff === 0,
+    diff ? `${diff} differed` : 'bit-for-bit');
+}
+
+// ===========================================================================
+// Painted materials (drawn procedurally on 2D canvases — zero assets)
+// ===========================================================================
+
+const _texCache = new Map();
+
+/** 4-step toon ramp that shifts hue: cool indigo shadow → warm cream light. */
+function toonRamp() {
+  if (_texCache.has('ramp')) return _texCache.get('ramp');
+  const c = document.createElement('canvas');
+  c.width = 4; c.height = 1;
+  const g = c.getContext('2d');
+  const stops = ['#6a68a8', '#9a90bc', '#d8c9b6', '#fff3d8'];
+  for (let i = 0; i < 4; i++) { g.fillStyle = stops[i]; g.fillRect(i, 0, 1, 1); }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.magFilter = THREE.NearestFilter;
+  t.minFilter = THREE.NearestFilter;
+  t.generateMipmaps = false;
+  _texCache.set('ramp', t);
+  return t;
+}
+
+/** Random brush stroke: an elongated, rotated, soft-edged dab. */
+function stroke(g, x, y, len, wide, ang, color, alpha) {
+  g.save();
+  g.globalAlpha = alpha;
+  g.translate(x, y);
+  g.rotate(ang);
+  g.fillStyle = color;
+  g.beginPath();
+  g.ellipse(0, 0, len, wide, 0, 0, Math.PI * 2);
+  g.fill();
+  g.restore();
+}
+
+/** Draw `fn` four times so strokes crossing the edge wrap seamlessly. */
+function tiled(g, size, fn) {
+  for (const [ox, oy] of [[0, 0], [-size, 0], [0, -size], [-size, -size]]) {
+    g.save();
+    g.translate(ox, oy);
+    fn(g);
+    g.restore();
+  }
+}
+
+function makeTexture(name, size, draw, repeat = 1) {
+  const key = name + size + repeat;
+  if (_texCache.has(key)) return _texCache.get(key);
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d');
+  draw(g, size);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(repeat, repeat);
+  t.anisotropy = 8;
+  _texCache.set(key, t);
+  return t;
+}
+
+function drawGround(g, S) {
+  g.fillStyle = HEX.grassMid;
+  g.fillRect(0, 0, S, S);
+  const rng = makeRng('ground');
+  // Big soft tonal masses first, then directional strokes on top — the order a
+  // gouache background painter would actually work in.
+  tiled(g, S, (gg) => {
+    for (let i = 0; i < 90; i++) {
+      const x = rng.range(0, S), y = rng.range(0, S);
+      stroke(gg, x, y, rng.range(40, 110), rng.range(28, 80), rng.range(0, 3.14),
+        rng.next() < 0.5 ? HEX.grassDeep : HEX.grassLit, 0.16);
+    }
+  });
+  const rng2 = makeRng('ground-strokes');
+  tiled(g, S, (gg) => {
+    for (let i = 0; i < 1500; i++) {
+      const x = rng2.range(0, S), y = rng2.range(0, S);
+      const pick = rng2.next();
+      const col = pick < 0.34 ? HEX.grassLit : pick < 0.62 ? HEX.grassMid
+        : pick < 0.86 ? HEX.grassDeep : HEX.grassDry;
+      stroke(gg, x, y, rng2.range(5, 22), rng2.range(1.4, 3.6),
+        rng2.range(-0.5, 0.5) + 1.35, col, rng2.range(0.25, 0.6));
+    }
+  });
+  const rng3 = makeRng('ground-dust');
+  tiled(g, S, (gg) => {
+    for (let i = 0; i < 40; i++) {
+      stroke(gg, rng3.range(0, S), rng3.range(0, S), rng3.range(16, 46),
+        rng3.range(10, 28), rng3.range(0, 3.14), HEX.earth, 0.14);
+    }
+  });
+}
+
+function drawCrate(g, S) {
+  // The base value matters more than any detail on top: an instanced tint
+  // multiplies this texture, so a dark base collapses every crate colour into
+  // the same brown. Sun-bleached pine, not creosote.
+  g.fillStyle = HEX.wallOchre;
+  g.fillRect(0, 0, S, S);
+  const rng = makeRng('crate');
+  // Plank seams — alternating warm values, seam lines kept thin and mid-value.
+  const planks = 5;
+  for (let i = 0; i < planks; i++) {
+    const y = (i / planks) * S;
+    g.fillStyle = i % 2 ? HEX.sand : HEX.wallCream;
+    g.globalAlpha = 0.55;
+    g.fillRect(0, y, S, S / planks - 2);
+    g.globalAlpha = 1;
+    g.fillStyle = HEX.wood;
+    g.globalAlpha = 0.75;
+    g.fillRect(0, y + S / planks - 3, S, 2.5);
+    g.globalAlpha = 1;
+  }
+  // Grain: long, low-contrast strokes along the plank direction.
+  for (let i = 0; i < 320; i++) {
+    const y = rng.range(0, S);
+    stroke(g, rng.range(0, S), y, rng.range(14, 52), rng.range(0.7, 1.8), 0,
+      rng.next() < 0.5 ? HEX.wood : HEX.wallCream, rng.range(0.07, 0.22));
+  }
+  // Diagonal brace + corner irons: the silhouette cue that reads at speed. Both
+  // are warm mid-values — an ink-dark brace turns every crate into a target.
+  g.save();
+  g.globalAlpha = 0.42;
+  g.strokeStyle = HEX.wood;
+  g.lineWidth = S * 0.05;
+  g.beginPath(); g.moveTo(4, S - 4); g.lineTo(S - 4, 4); g.stroke();
+  g.restore();
+  g.globalAlpha = 0.5;
+  g.fillStyle = HEX.rock;
+  const cs = S * 0.1;
+  for (const [x, y] of [[0, 0], [S - cs, 0], [0, S - cs], [S - cs, S - cs]]) {
+    g.fillRect(x, y, cs, cs);
+  }
+  g.globalAlpha = 1;
+  // Warm edge wear so the silhouette never reads as a hard flat polygon.
+  g.strokeStyle = HEX.paper;
+  g.globalAlpha = 0.4;
+  g.lineWidth = 3;
+  g.strokeRect(2, 2, S - 4, S - 4);
+  g.globalAlpha = 1;
+}
+
+function drawStone(g, S) {
+  g.fillStyle = HEX.rock;
+  g.fillRect(0, 0, S, S);
+  const rng = makeRng('stone');
+  tiled(g, S, (gg) => {
+    for (let i = 0; i < 500; i++) {
+      const pick = rng.next();
+      const col = pick < 0.4 ? HEX.rockDeep : pick < 0.75 ? HEX.rock : HEX.curb;
+      stroke(gg, rng.range(0, S), rng.range(0, S), rng.range(8, 34), rng.range(4, 14),
+        rng.range(0, 3.14), col, rng.range(0.1, 0.34));
+    }
+  });
+  // Chisel marks: short cool strokes, all roughly one direction.
+  for (let i = 0; i < 180; i++) {
+    stroke(g, rng.range(0, S), rng.range(0, S), rng.range(4, 12), 1.2,
+      0.6 + rng.range(-0.2, 0.2), HEX.shadowTint, rng.range(0.1, 0.28));
+  }
+}
+
+/**
+ * Weathered pine. Two earlier passes stacked `wood` bands and `woodDark` seams
+ * over an ochre base and the plank came out as a near-black fence — every
+ * overlay was darker than the base, so the average value only ever fell. The
+ * value range now straddles the base: bleached boards above it, seams below,
+ * and the darkest ink reserved for the nail heads alone.
+ */
+function drawPlank(g, S) {
+  g.fillStyle = HEX.wallCream;
+  g.fillRect(0, 0, S, S);
+  const rng = makeRng('plank');
+  for (let i = 0; i < 7; i++) {
+    const x = (i / 7) * S;
+    g.globalAlpha = 0.5;
+    g.fillStyle = i % 2 ? HEX.sand : HEX.wallOchre;
+    g.fillRect(x, 0, S / 7 - 2, S);
+    g.globalAlpha = 0.55;
+    g.fillStyle = HEX.wood;
+    g.fillRect(x + S / 7 - 3, 0, 2.5, S);
+    g.globalAlpha = 1;
+  }
+  // Grain: long strokes both lighter and darker than the board, so the surface
+  // reads as sawn timber rather than as a gradient.
+  for (let i = 0; i < 420; i++) {
+    stroke(g, rng.range(0, S), rng.range(0, S), rng.range(1, 2.2), rng.range(12, 50),
+      0, rng.next() < 0.45 ? HEX.wood : HEX.paper, rng.range(0.06, 0.2));
+  }
+  // Sun-bleached streaks — the warm highlight that keeps it out of mud.
+  for (let i = 0; i < 60; i++) {
+    stroke(g, rng.range(0, S), rng.range(0, S), rng.range(3, 7), rng.range(20, 70),
+      0, HEX.paper, rng.range(0.06, 0.16));
+  }
+  g.fillStyle = HEX.rockDeep;
+  for (let i = 0; i < 26; i++) {
+    const x = rng.range(0, S), y = rng.range(0, S);
+    g.globalAlpha = 0.5;
+    g.beginPath(); g.arc(x, y, 2.4, 0, 6.283); g.fill();
+  }
+  g.globalAlpha = 1;
+}
+
+function toonMaterial(hex, map, opts = {}) {
+  const m = new THREE.MeshToonMaterial({
+    color: new THREE.Color(hex),
+    gradientMap: toonRamp(),
+    map: map || null,
+    ...opts,
+  });
+  return m;
+}
+
+// ===========================================================================
+// Live stages
+// ===========================================================================
+
+const _mat4 = new THREE.Matrix4();
+const _scale = new THREE.Vector3();
+const _col = new THREE.Color();
+// Sleeping tint. It must read *cool*, not *dark* — an indigo this deep used as
+// a multiply turned a settled pile into the blackest thing in frame, which is
+// the opposite of what the art direction asks for. cloudShadow is the palette's
+// light cool violet: unmistakably a different temperature, same value band.
+const _colCool = new THREE.Color(HEX.cloudShadow).convertSRGBToLinear();
+const _colTrail = new THREE.Color(HEX.shadowTint).convertSRGBToLinear();
+// Scratch for the live CCD relauncher — never allocate in the update path.
+const _sqv = new THREE.Vector3();
+const _sqq = new THREE.Quaternion();
+const _sqe = new THREE.Euler();
+
+/** Per-body instance colour: warm while awake, cooled once asleep. */
+function bodyColour(body, base, out) {
+  out.copy(base);
+  if (body.asleep) out.lerp(_colCool, 0.55);
+  return out;
+}
+
+class Stage {
+  constructor(name, sim, group) {
+    this.name = name;
+    this.sim = sim;
+    this.group = group;
+    this.boxes = [];
+    this.spheres = [];
+    this.baseColours = [];
+    for (const b of sim.bodies) {
+      (b.isSphere ? this.spheres : this.boxes).push(b);
+    }
+    this.time = 0;
+    this.liveTunnelled = 0;
+  }
+
+  /**
+   * Inverted-hull outline twin for an instanced mesh. Commandment 4: no hard
+   * polygon silhouette against the sky. The ink is a deep violet, never black,
+   * and it is *not* shadow-casting — an outline shell that casts would double
+   * every contact shadow.
+   */
+  _makeOutline(geo, count, thickness) {
+    // A brush line, not a stencil. Two earlier passes used inkMid at 35 mm and
+    // the result was black grout between every crate: at that weight an
+    // inverted hull stops reading as a drawn contour and starts reading as gaps
+    // in the geometry. The ink is now a *mid* violet — clearly darker than the
+    // crate but still obviously a colour — and thin enough that it tightens the
+    // silhouette instead of competing with it.
+    const mat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color('#6b5f96').convertSRGBToLinear(),
+      side: THREE.BackSide, fog: true, toneMapped: true,
+    });
+    const im = new THREE.InstancedMesh(geo, mat, count);
+    im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    im.castShadow = false;
+    im.receiveShadow = false;
+    im.renderOrder = -1;
+    this.group.add(im);
+    im.userData.thickness = thickness;
+    return im;
+  }
+
+  buildInstances(boxTex, boxTint, sphereTint, rng) {
+    const g = this.group;
+    if (this.boxes.length) {
+      const geo = new THREE.BoxGeometry(1, 1, 1);
+      const mat = toonMaterial(boxTint, boxTex);
+      const im = new THREE.InstancedMesh(geo, mat, this.boxes.length);
+      im.castShadow = true; im.receiveShadow = true;
+      im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      g.add(im);
+      this.boxMesh = im;
+      this.boxOutline = this._makeOutline(geo, this.boxes.length, 0.011);
+      // Mid-to-light values only. A dark base plus a cool shadow band lands on
+      // near-black, which the art direction forbids outright.
+      this.boxBase = this.boxes.map(() => {
+        const t = rng.next();
+        return new THREE.Color(t < 0.4 ? HEX.wallCream : t < 0.74 ? HEX.wallOchre
+          : t < 0.9 ? HEX.sand : HEX.roofTerracotta).convertSRGBToLinear();
+      });
+      for (let i = 0; i < this.boxes.length; i++) im.setColorAt(i, this.boxBase[i]);
+      im.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    }
+    if (this.spheres.length) {
+      const geo = new THREE.IcosahedronGeometry(1, 1);
+      const mat = toonMaterial(sphereTint, null, { flatShading: true });
+      const im = new THREE.InstancedMesh(geo, mat, this.spheres.length);
+      im.castShadow = true; im.receiveShadow = true;
+      im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      g.add(im);
+      this.sphereMesh = im;
+      this.sphereOutline = this._makeOutline(geo, this.spheres.length, 0.016);
+      this.sphereBase = this.spheres.map(() => {
+        const t = rng.next();
+        return new THREE.Color(t < 0.4 ? HEX.roofTerracotta : t < 0.72 ? HEX.earth
+          : t < 0.88 ? HEX.rock : HEX.popOrange).convertSRGBToLinear();
+      });
+      for (let i = 0; i < this.spheres.length; i++) im.setColorAt(i, this.sphereBase[i]);
+      im.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    }
+  }
+
+  sync() {
+    if (this.boxMesh) {
+      const ol = this.boxOutline, t = ol ? ol.userData.thickness * 2 : 0;
+      for (let i = 0; i < this.boxes.length; i++) {
+        const b = this.boxes[i];
+        _scale.set(b.halfExtents.x * 2, b.halfExtents.y * 2, b.halfExtents.z * 2);
+        _mat4.compose(b.position, b.quaternion, _scale);
+        this.boxMesh.setMatrixAt(i, _mat4);
+        this.boxMesh.setColorAt(i, bodyColour(b, this.boxBase[i], _col));
+        if (ol) {
+          // Constant *world* thickness, not a percentage: a uniform 4% scale
+          // makes the big chunks look inked and the small ones look untouched.
+          _scale.set(_scale.x + t, _scale.y + t, _scale.z + t);
+          _mat4.compose(b.position, b.quaternion, _scale);
+          ol.setMatrixAt(i, _mat4);
+        }
+      }
+      this.boxMesh.instanceMatrix.needsUpdate = true;
+      this.boxMesh.instanceColor.needsUpdate = true;
+      if (ol) ol.instanceMatrix.needsUpdate = true;
+    }
+    if (this.sphereMesh) {
+      const ol = this.sphereOutline, t = ol ? ol.userData.thickness : 0;
+      for (let i = 0; i < this.spheres.length; i++) {
+        const b = this.spheres[i];
+        _scale.set(b.radius, b.radius, b.radius);
+        _mat4.compose(b.position, b.quaternion, _scale);
+        this.sphereMesh.setMatrixAt(i, _mat4);
+        this.sphereMesh.setColorAt(i, bodyColour(b, this.sphereBase[i], _col));
+        if (ol) {
+          _scale.set(b.radius + t, b.radius + t, b.radius + t);
+          _mat4.compose(b.position, b.quaternion, _scale);
+          ol.setMatrixAt(i, _mat4);
+        }
+      }
+      this.sphereMesh.instanceMatrix.needsUpdate = true;
+      this.sphereMesh.instanceColor.needsUpdate = true;
+      if (ol) ol.instanceMatrix.needsUpdate = true;
+    }
+  }
+
+  /**
+   * Attach a swept-path trail: for each body, `segments` boxes spanning the
+   * positions it actually occupied over the last N rendered frames. This is not
+   * decoration — it is a picture of the swept volume that speculative contacts
+   * have to cover, which is the whole point of the CCD scenario.
+   */
+  addTrails(segments, hazeColour) {
+    const n = this.sim.bodies.length;
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    const mat = new THREE.MeshBasicMaterial({ vertexColors: false, toneMapped: true });
+    const im = new THREE.InstancedMesh(geo, mat, n * segments);
+    im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    im.frustumCulled = false;
+    for (let i = 0; i < n * segments; i++) im.setColorAt(i, _colCool);
+    im.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    this.group.add(im);
+    this.trailMesh = im;
+    this.trailSegments = segments;
+    this.trailHistory = new Float32Array(n * (segments + 1) * 3);
+    this.trailHaze = hazeColour;
+    this.trailPrimed = new Uint8Array(n);
+    return im;
+  }
+
+  updateTrails() {
+    const segs = this.trailSegments;
+    const hist = this.trailHistory;
+    const bodies = this.sim.bodies;
+    const stride = (segs + 1) * 3;
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      const base = i * stride;
+      if (!this.trailPrimed[i]) {
+        for (let s = 0; s <= segs; s++) {
+          hist[base + s * 3] = b.position.x;
+          hist[base + s * 3 + 1] = b.position.y;
+          hist[base + s * 3 + 2] = b.position.z;
+        }
+        this.trailPrimed[i] = 1;
+      }
+      // Shift the ring back one slot, newest at index 0.
+      for (let s = segs; s > 0; s--) {
+        hist[base + s * 3] = hist[base + (s - 1) * 3];
+        hist[base + s * 3 + 1] = hist[base + (s - 1) * 3 + 1];
+        hist[base + s * 3 + 2] = hist[base + (s - 1) * 3 + 2];
+      }
+      hist[base] = b.position.x;
+      hist[base + 1] = b.position.y;
+      hist[base + 2] = b.position.z;
+
+      const thick = (b.isSphere ? b.radius : b.minHalf) * 1.15;
+      for (let s = 0; s < segs; s++) {
+        const i0 = base + s * 3, i1 = base + (s + 1) * 3;
+        const ax = hist[i0], ay = hist[i0 + 1], az = hist[i0 + 2];
+        const bx = hist[i1], by = hist[i1 + 1], bz = hist[i1 + 2];
+        const dx = bx - ax, dy = by - ay, dz = bz - az;
+        const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        const idx = i * segs + s;
+        if (len < 0.05) {
+          // Collapse unused segments to nothing rather than leaving stale boxes.
+          _mat4.makeScale(0, 0, 0);
+          this.trailMesh.setMatrixAt(idx, _mat4);
+          continue;
+        }
+        const fade = 1 - s / segs;
+        _sqv.set((ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5);
+        _sqq.setFromUnitVectors(_unitZ, _sqv2.set(dx / len, dy / len, dz / len));
+        _scale.set(thick * fade * 0.9, thick * fade * 0.9, len);
+        _mat4.compose(_sqv, _sqq, _scale);
+        this.trailMesh.setMatrixAt(idx, _mat4);
+        // Streaks cool into the haze as they age — a painted speed line, not a
+        // glowing sci-fi tracer.
+        _col.copy(this.trailBase || _colCool).lerp(this.trailHaze, 1 - fade * 0.85);
+        this.trailMesh.setColorAt(idx, _col);
+      }
+    }
+    this.trailMesh.instanceMatrix.needsUpdate = true;
+    this.trailMesh.instanceColor.needsUpdate = true;
+  }
+
+  update(dt) {
+    this.time += dt;
+    this.sim.pw.step(dt);
+    if (this.onUpdate) this.onUpdate(dt);
+    this.sync();
+    if (this.trailMesh) this.updateTrails();
+  }
+}
+
+const _unitZ = new THREE.Vector3(0, 0, 1);
+const _sqv2 = new THREE.Vector3();
+
+/**
+ * Scatter rocks and low bushes around a stage. Empty ground is the fastest way
+ * to make a rendered frame look unfinished; this gives the eye something at
+ * every distance without touching the simulation.
+ */
+function addScatter(group, origin, rng, inner, outer, count) {
+  const rockGeo = new THREE.IcosahedronGeometry(1, 0);
+  const bushGeo = new THREE.IcosahedronGeometry(1, 1);
+  const rockMat = toonMaterial(0xffffff, null, { flatShading: true });
+  const bushMat = toonMaterial(0xffffff, null, { flatShading: true });
+  const rocks = new THREE.InstancedMesh(rockGeo, rockMat, count);
+  const bushes = new THREE.InstancedMesh(bushGeo, bushMat, count);
+  rocks.castShadow = bushes.castShadow = true;
+  rocks.receiveShadow = bushes.receiveShadow = true;
+  let nr = 0, nb = 0;
+  // Warm, light stone and mid-value foliage. The first pass used the deep
+  // palette entries here and every scatter piece read as an ink blot — at this
+  // scale a prop needs to sit *above* the ground value, not below it.
+  const rockCols = [HEX.rock, HEX.cliffWarm, HEX.curb, HEX.sand].map(
+    (h) => new THREE.Color(h).convertSRGBToLinear());
+  // Mid-to-light greens only. `grassDeep` and `leafDeep` sound right for a bush
+  // and are catastrophic here: multiplied by the toon ramp's cool shadow band
+  // they land near-black, and a knee-high shrub at 40 m then reads as a hole
+  // punched in the hillside. A distant bush should be a *lighter*, hazier note
+  // than the grass it sits on, not a darker one.
+  const bushCols = [HEX.leafMid, HEX.grassLit, HEX.leafLit, HEX.grassMid].map(
+    (h) => new THREE.Color(h).convertSRGBToLinear());
+  for (let i = 0; i < count; i++) {
+    const a = rng.range(0, Math.PI * 2);
+    const r = inner + Math.sqrt(rng.next()) * (outer - inner);
+    const x = origin.x + Math.cos(a) * r;
+    const z = origin.z + Math.sin(a) * r;
+    // Never strew anything inside a shot camera — a bush 2 m from the lens
+    // reads as an unexplained black smear across the corner of the frame.
+    let blocked = false;
+    for (const key of Object.keys(SHOTS)) {
+      const p = SHOTS[key].pos;
+      // 12 m, not 7: at 7 m a knee-high rock still crosses a third of the frame
+      // as an unreadable dark wedge in the corner. Nothing within a body length
+      // of any lens.
+      if ((x - p[0]) * (x - p[0]) + (z - p[2]) * (z - p[2]) < 144) { blocked = true; break; }
+    }
+    if (blocked) continue;
+    const isRock = rng.chance(0.42);
+    const s = isRock ? rng.range(0.16, 0.5) : rng.range(0.28, 0.8);
+    _sqq.setFromEuler(_sqe.set(rng.range(-0.3, 0.3), rng.range(0, 6.28), rng.range(-0.3, 0.3)));
+    _sqv.set(x, origin.y + s * (isRock ? 0.4 : 0.5), z);
+    _scale.set(s * rng.range(0.8, 1.4), s * (isRock ? 0.62 : 0.8), s * rng.range(0.8, 1.4));
+    _mat4.compose(_sqv, _sqq, _scale);
+    if (isRock) {
+      rocks.setMatrixAt(nr, _mat4);
+      rocks.setColorAt(nr, rockCols[rng.int(0, rockCols.length - 1)]);
+      nr++;
+    } else {
+      bushes.setMatrixAt(nb, _mat4);
+      bushes.setColorAt(nb, bushCols[rng.int(0, bushCols.length - 1)]);
+      nb++;
+    }
+  }
+  rocks.count = nr;
+  bushes.count = nb;
+  group.add(rocks);
+  group.add(bushes);
+}
+
+/**
+ * Layered hill ridges. Commandment 5 and the AAA depth bar both say the same
+ * thing: aerial perspective must be *painted*, not delegated to a fog term.
+ * Three bands at three distances, each pre-mixed toward the warm haze by a
+ * fixed amount and drawn with fog disabled, so the far ridge is a rose-cream
+ * whisper and the near one still holds its green — the read a background
+ * painter gets by mixing white-warm into successive washes.
+ */
+function addHorizon(scene, rng) {
+  const geo = new THREE.SphereGeometry(1, 24, 14);
+  const haze = new THREE.Color(HEX.skyHaze).convertSRGBToLinear();
+  const rose = new THREE.Color(HEX.sunsetRose).convertSRGBToLinear();
+  const meshes = [];
+  // [radius, count, hill width, crown height, sink, haze mix, rose mix]
+  const bands = [
+    { r: [150, 205], n: 14, w: [46, 96], h: [30, 52], sink: [20, 30], mix: 0.5, rose: 0.06 },
+    { r: [230, 300], n: 12, w: [70, 140], h: [40, 74], sink: [28, 42], mix: 0.7, rose: 0.12 },
+    { r: [330, 420], n: 10, w: [110, 210], h: [56, 104], sink: [40, 62], mix: 0.87, rose: 0.2 },
+  ];
+  const cols = [HEX.grassDeep, HEX.leafDeep, HEX.leafMid, HEX.rockDeep].map(
+    (h) => new THREE.Color(h).convertSRGBToLinear());
+  for (const band of bands) {
+    const mat = toonMaterial(0xffffff, null, { fog: false });
+    const im = new THREE.InstancedMesh(geo, mat, band.n);
+    for (let i = 0; i < band.n; i++) {
+      const a = (i / band.n) * Math.PI * 2 + rng.range(-0.2, 0.2);
+      const r = rng.range(band.r[0], band.r[1]);
+      const w = rng.range(band.w[0], band.w[1]);
+      // Sunk deep so only a shallow crown clears the horizon: a ridge line, not
+      // a row of domes.
+      _sqv.set(Math.cos(a) * r, -rng.range(band.sink[0], band.sink[1]), Math.sin(a) * r);
+      _sqq.setFromEuler(_sqe.set(0, rng.range(0, 6.28), 0));
+      _scale.set(w, rng.range(band.h[0], band.h[1]), w * rng.range(0.6, 1.1));
+      _mat4.compose(_sqv, _sqq, _scale);
+      im.setMatrixAt(i, _mat4);
+      _col.copy(cols[rng.int(0, cols.length - 1)]).lerp(haze, band.mix).lerp(rose, band.rose);
+      im.setColorAt(i, _col);
+    }
+    im.frustumCulled = false;
+    scene.add(im);
+    meshes.push(im);
+  }
+  return meshes;
+}
+
+function addGround(group, origin, size = 90) {
+  const tex = makeTexture('ground', 512, drawGround, size / 10);
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(size, size),
+    toonMaterial(0xffffff, tex));
+  mesh.rotation.x = -Math.PI / 2;
+  mesh.position.set(origin.x, origin.y - 0.002, origin.z);
+  mesh.receiveShadow = true;
+  group.add(mesh);
+  return mesh;
+}
+
+/** Soft-edged blob, used as the alpha for the ground colour washes. */
+function drawPatch(g, S) {
+  g.clearRect(0, 0, S, S);
+  const rng = makeRng('patch');
+  const c = S * 0.5;
+  g.fillStyle = '#ffffff';
+  // Built from overlapping dabs rather than a radial gradient: a gradient reads
+  // as an airbrushed circle, a cluster of dabs reads as a brushed wash.
+  for (let i = 0; i < 220; i++) {
+    const a = rng.range(0, 6.283);
+    const r = Math.pow(rng.next(), 0.65) * c * 0.62;
+    const s = (1 - r / (c * 0.62)) * c * 0.34 + c * 0.06;
+    g.globalAlpha = rng.range(0.05, 0.14);
+    g.beginPath();
+    g.ellipse(c + Math.cos(a) * r, c + Math.sin(a) * r,
+      s * rng.range(0.7, 1.5), s * rng.range(0.5, 1.2), rng.range(0, 3.14), 0, 6.283);
+    g.fill();
+  }
+  g.globalAlpha = 1;
+}
+
+/**
+ * Low-frequency colour washes over the ground: dry grass, bare earth, damp
+ * moss. A single tiled texture always reads as a repeating carpet at this
+ * scale; these break the period with something the eye reads as terrain
+ * history instead of as noise.
+ */
+function addPatches(group, origin, rng, count, spread) {
+  const tex = makeTexture('patch', 256, drawPatch);
+  // Toon-lit, not unlit: an unlit wash sitting on sunlit grass reads as a
+  // sticker. It needs the same key/shadow response as the surface it stains.
+  const mat = toonMaterial(0xffffff, tex, {
+    transparent: true, alphaMap: tex, depthWrite: false, side: THREE.DoubleSide,
+    // Half strength. At full opacity these washes stopped being tonal variation
+    // and became objects: a 12 m ellipse of `earth` sitting on sunlit grass read
+    // as a crater, and the reviewer's eye went to it before it went to the
+    // crates. A wash should be felt, not seen.
+    opacity: 0.5,
+  });
+  const im = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), mat, count);
+  im.receiveShadow = true;
+  im.rotation.x = -Math.PI / 2;
+  im.position.set(0, origin.y + 0.014, 0);
+  im.renderOrder = 1;
+  // All at or above the ground's own value. Sun-bleached dry grass, warm dust,
+  // fresh growth — the palette a hillside actually varies through. `earth` and
+  // `grassDeep` are gone: on this ground they were the darkest thing in frame.
+  const cols = [HEX.grassDry, HEX.grassLit, HEX.sand, HEX.grassMid, HEX.leafLit].map(
+    (h) => new THREE.Color(h).convertSRGBToLinear());
+  const weights = [0.3, 0.24, 0.16, 0.2, 0.1];
+  for (let i = 0; i < count; i++) {
+    const a = rng.range(0, 6.283);
+    const r = Math.sqrt(rng.next()) * spread;
+    const s = rng.range(4, 15);
+    // The mesh is rotated -90° about X, so its local +y points at world -z.
+    _sqv.set(origin.x + Math.cos(a) * r, -(origin.z + Math.sin(a) * r), 0);
+    _sqq.setFromEuler(_sqe.set(0, 0, rng.range(0, 6.283)));
+    _scale.set(s, s * rng.range(0.7, 1.3), 1);
+    _mat4.compose(_sqv, _sqq, _scale);
+    im.setMatrixAt(i, _mat4);
+    im.setColorAt(i, cols[weightedIndex(rng, weights)]);
+  }
+  group.add(im);
+  return im;
+}
+
+/** Index into a weight table. Kept separate so the RNG draw order is obvious. */
+function weightedIndex(rng, weights) {
+  let total = 0;
+  for (let i = 0; i < weights.length; i++) total += weights[i];
+  let x = rng.next() * total;
+  for (let i = 0; i < weights.length; i++) {
+    x -= weights[i];
+    if (x <= 0) return i;
+  }
+  return weights.length - 1;
+}
+
+/**
+ * Rewrite a BoxGeometry's UVs so every face gets the same world texel density.
+ * Without this a 10 m step and a 0.8 m rail sharing one texture look like two
+ * different materials, which reads instantly as "programmer art".
+ */
+function uvScaleBox(geo, w, h, d, metresPerTile) {
+  const uv = geo.attributes.uv;
+  const k = 1 / metresPerTile;
+  // BoxGeometry emits faces in the order +x, -x, +y, -y, +z, -z, four verts each.
+  const spans = [[d, h], [d, h], [w, d], [w, d], [w, h], [w, h]];
+  for (let f = 0; f < 6; f++) {
+    const [su, sv] = spans[f];
+    for (let v = 0; v < 4; v++) {
+      const i = f * 4 + v;
+      uv.setXY(i, uv.getX(i) * su * k, uv.getY(i) * sv * k);
+    }
+  }
+  uv.needsUpdate = true;
+  return geo;
+}
+
+/** Static box mesh matching a StubWorld box exactly. */
+function addStaticBox(group, s, tex, tint, metresPerTile = 2.2) {
+  const geo = uvScaleBox(
+    new THREE.BoxGeometry(s.hx * 2, s.hy * 2, s.hz * 2),
+    s.hx * 2, s.hy * 2, s.hz * 2, metresPerTile);
+  const mesh = new THREE.Mesh(geo, toonMaterial(tint, tex));
+  mesh.position.set(s.x, s.y, s.z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  group.add(mesh);
+  return mesh;
+}
+
+function buildSky(scene) {
+  const c = document.createElement('canvas');
+  c.width = 8; c.height = 256;
+  const g = c.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0.00, HEX.skyZenith);
+  grad.addColorStop(0.34, HEX.skyMid);
+  grad.addColorStop(0.68, HEX.skyHorizon);
+  grad.addColorStop(0.86, HEX.skyHaze);
+  grad.addColorStop(1.00, HEX.sunsetRose);
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 8, 256);
+  // A few painted cloud bands, so the sky is not a bare ramp.
+  const rng = makeRng('sky');
+  for (let i = 0; i < 26; i++) {
+    const y = rng.range(60, 205);
+    g.globalAlpha = rng.range(0.05, 0.16);
+    g.fillStyle = y < 150 ? HEX.cloudLit : HEX.cloudMid;
+    g.fillRect(0, y, 8, rng.range(2, 9));
+  }
+  g.globalAlpha = 1;
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const dome = new THREE.Mesh(
+    new THREE.SphereGeometry(420, 24, 20),
+    new THREE.MeshBasicMaterial({ map: tex, side: THREE.BackSide, fog: false, toneMapped: false })
+  );
+  scene.add(dome);
+  return dome;
+}
+
+// ===========================================================================
+// In-frame report panels (drawn into the 3D view so screenshots carry the
+// verdict — a canvas capture cannot see DOM overlays)
+// ===========================================================================
+
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+const SANS = '"Avenir Next","Segoe UI",system-ui,sans-serif';
+const MONO = 'Menlo,ui-monospace,monospace';
+
+function buildReportPanel() {
+  const W = 1000, H = 1300;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const g = c.getContext('2d');
+
+  g.clearRect(0, 0, W, H);
+  // Paper, with a soft warm edge instead of a hard rectangle.
+  g.save();
+  g.shadowColor = 'rgba(42,36,64,0.45)';
+  g.shadowBlur = 26;
+  g.shadowOffsetY = 8;
+  g.fillStyle = HEX.paper;
+  roundRect(g, 16, 16, W - 32, H - 32, 22);
+  g.fill();
+  g.restore();
+  // Paper tooth.
+  const rng = makeRng('panel');
+  for (let i = 0; i < 2600; i++) {
+    g.globalAlpha = rng.range(0.01, 0.05);
+    g.fillStyle = rng.next() < 0.5 ? HEX.paperShade : HEX.wallCream;
+    const x = rng.range(18, W - 18), y = rng.range(18, H - 18);
+    g.fillRect(x, y, rng.range(2, 9), rng.range(1, 3));
+  }
+  g.globalAlpha = 1;
+
+  const failed = results.filter((r) => !r.ok).length;
+  const passed = results.length - failed;
+
+  // Header band: brush-inked, slightly off-level.
+  g.save();
+  g.translate(W / 2, 92);
+  g.rotate(-0.008);
+  g.fillStyle = failed ? HEX.popRed : HEX.popMagenta;
+  roundRect(g, -(W / 2 - 36), -44, W - 72, 88, 12);
+  g.fill();
+  g.fillStyle = HEX.paper;
+  g.font = `700 40px ${SANS}`;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText('PHYSICS — RIGID BODY WORLD', 0, -2);
+  g.restore();
+
+  g.textAlign = 'left';
+  g.textBaseline = 'alphabetic';
+  g.fillStyle = HEX.inkDark;
+  g.font = `600 34px ${MONO}`;
+  g.fillText(failed ? `${failed} FAILED · ${passed} PASSED` : `ALL ${passed} CHECKS PASSED`, 44, 184);
+
+  g.fillStyle = HEX.inkMid;
+  g.font = `20px ${MONO}`;
+  g.fillText(`substep ${(1 / PHYSICS_TUNING.FIXED_H).toFixed(0)} Hz · max ${PHYSICS_TUNING.MAX_SUBSTEPS}`
+    + ` · ${PHYSICS_TUNING.VELOCITY_ITERATIONS} iters · slop ${(PHYSICS_TUNING.SLOP * 1000).toFixed(0)} mm`
+    + ` · beta ${PHYSICS_TUNING.BAUMGARTE}`, 44, 216);
+
+  let y = 252;
+  for (const r of results) {
+    g.fillStyle = r.ok ? '#2f7f5f' : HEX.popRed;
+    g.font = `700 21px ${MONO}`;
+    g.fillText(r.ok ? 'PASS' : 'FAIL', 44, y);
+    g.fillStyle = HEX.inkDark;
+    g.font = `19px ${MONO}`;
+    g.fillText(clip(r.label, 78), 116, y);
+    y += 24;
+    if (r.detail) {
+      g.fillStyle = HEX.inkMid;
+      g.font = `16px ${MONO}`;
+      g.fillText('· ' + clip(r.detail, 92), 124, y);
+      y += 19;
+    }
+  }
+
+  y += 10;
+  g.strokeStyle = HEX.paperShade;
+  g.lineWidth = 3;
+  g.beginPath(); g.moveTo(44, y); g.lineTo(W - 44, y); g.stroke();
+  y += 36;
+
+  // Only what the check lines above do not already say.
+  const m = metrics;
+  const lines = [
+    ['drift', `stack lateral ${m.stack.driftMm.toFixed(2)} mm`
+      + ` · settle peak pen ${m.stack.peakPenMm.toFixed(1)} mm`],
+    ['sleep', `stack ${m.stack.sleptAt.toFixed(2)} s · pile ${m.pile.sleptAt.toFixed(2)} s`
+      + ` · debris ${m.debris.awake} awake at 8 s`],
+    ['rest cost', `77-crate stack ${m.stack.sleepMs.toFixed(3)} ms`
+      + ` · 100-crate pile ${m.pile.sleepMs.toFixed(3)} ms/step`],
+    ['embed', `debris ${m.debris.embedMm.toFixed(2)} mm · ccd ${m.ccd.embedMm.toFixed(2)} mm`
+      + ` · low y ${m.debris.lowest.toFixed(2)} m`],
+    ['rolling', `sphere rolls ${m.rolling.withMu.toFixed(1)} m with resistance,`
+      + ` ${m.rolling.withoutMu.toFixed(0)} m without`],
+    ['load', `calibration ${m.load.calMs.toFixed(2)} ms vs ref ${m.load.refMs}`
+      + ` — timings divided by x${m.load.factor.toFixed(2)}`],
+    ['gravity', `-22 m/s^2 · bounce cutoff ${PHYSICS_TUNING.BOUNCE_THRESHOLD} m/s`
+      + ` · sleep ${PHYSICS_TUNING.SLEEP_TIME}s`],
+  ];
+  for (const [k, v] of lines) {
+    g.fillStyle = HEX.popViolet;
+    g.font = `700 19px ${MONO}`;
+    g.fillText(k, 44, y);
+    g.fillStyle = HEX.inkMid;
+    g.font = `18px ${MONO}`;
+    g.fillText(clip(v, 74), 172, y);
+    y += 25;
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthTest: false,
+      depthWrite: false, toneMapped: false, fog: false }));
+  mesh.renderOrder = 900;
+  mesh.userData.aspect = H / W;
+  return mesh;
+}
+
+function clip(s, n) {
+  return s.length > n ? s.slice(0, n - 1) + '…' : s;
+}
+
+function buildLivePanel() {
+  const W = 620, H = 250;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthTest: false,
+      depthWrite: false, toneMapped: false, fog: false }));
+  mesh.renderOrder = 901;
+  mesh.userData.aspect = H / W;
+  mesh.userData.canvas = c;
+  mesh.userData.tex = tex;
+  return mesh;
+}
+
+function drawLivePanel(mesh, stage) {
+  const c = mesh.userData.canvas;
+  const g = c.getContext('2d');
+  const W = c.width, H = c.height;
+  g.clearRect(0, 0, W, H);
+  g.save();
+  g.shadowColor = 'rgba(42,36,64,0.4)';
+  g.shadowBlur = 16;
+  g.shadowOffsetY = 5;
+  g.fillStyle = 'rgba(253,246,230,0.94)';
+  roundRect(g, 10, 10, W - 20, H - 20, 16);
+  g.fill();
+  g.restore();
+
+  const st = stage.sim.pw.stats;
+  const total = stage.sim.bodies.length;
+  const awake = stage.sim.pw.awakeCount;
+  g.fillStyle = HEX.popViolet;
+  g.font = `700 26px ${SANS}`;
+  g.fillText(`LIVE — ${stage.name}   t=${stage.time.toFixed(2)}s`, 30, 52);
+  g.font = `20px ${MONO}`;
+  const rows = [
+    ['bodies', `${total}   awake ${awake}   asleep ${total - awake}`],
+    ['contacts', `${st.contacts}   pairs ${st.pairs}   substeps ${st.substeps}`],
+    ['cost', `${st.ms.toFixed(3)} ms/step   probes ${st.sphereQueries}`],
+    ['max pen', `${(st.maxPenetration * 1000).toFixed(2)} mm`
+      + (stage.name === 'ccd' ? `   tunnelled ${stage.liveTunnelled}` : '')],
+  ];
+  let y = 90;
+  for (const [k, v] of rows) {
+    g.fillStyle = HEX.inkMid;
+    g.fillText(k, 30, y);
+    g.fillStyle = HEX.inkDark;
+    g.fillText(v, 168, y);
+    y += 34;
+  }
+  // Sleep legend: the two instance tints, so the colour code is self-explaining.
+  g.fillStyle = HEX.wallCream;
+  g.fillRect(30, y - 14, 20, 14);
+  g.fillStyle = HEX.cloudShadow;
+  g.fillRect(300, y - 14, 20, 14);
+  g.fillStyle = HEX.inkMid;
+  g.font = `17px ${MONO}`;
+  g.fillText('awake', 58, y - 2);
+  g.fillText('asleep', 328, y - 2);
+
+  mesh.userData.tex.needsUpdate = true;
+}
+
+/** Keep a camera-attached panel pinned to a screen corner at any FOV. */
+function placePanel(mesh, camera, corner, widthFrac, dist = 1.2) {
+  const vh = 2 * Math.tan(camera.fov * 0.5 * Math.PI / 180) * dist;
+  const vw = vh * camera.aspect;
+  const w = vw * widthFrac;
+  const h = w * mesh.userData.aspect;
+  mesh.scale.set(w, h, 1);
+  const pad = vw * 0.018;
+  const x = corner.indexOf('l') >= 0 ? -vw / 2 + w / 2 + pad : vw / 2 - w / 2 - pad;
+  const y = corner.indexOf('t') >= 0 ? vh / 2 - h / 2 - pad : -vh / 2 + h / 2 + pad;
+  mesh.position.set(x, y, -dist);
+}
+
+// ===========================================================================
+// Page
+// ===========================================================================
+
+// Run every assertion before a single triangle is drawn: the verdict must not
+// depend on the renderer existing.
+assertStack();
+assertPile100();
+assertDebris();
+assertCcd();
+assertEnergy();
+assertFriction();
+assertRolling();
+assertBudget();
+assertApi();
+assertDeterminism();
+
+const failCount = results.filter((r) => !r.ok).length;
+window.__TEST_RESULT__ = {
+  ok: failCount === 0,
+  passed: results.length - failCount,
+  failed: failCount,
+  lines: results.map((r) => `${r.ok ? 'PASS' : 'FAIL'} ${r.label}${r.detail ? ' — ' + r.detail : ''}`),
+  metrics,
+};
+console.log(window.__TEST_RESULT__.lines.join('\n'));
+console.log('physics test: ' + (failCount === 0 ? 'ALL PASS' : failCount + ' FAILED'));
+
+const stages = {};
+let activeStage = 'stack';
+let reportPanel = null;
+let livePanel = null;
+let livePanelTimer = 0;
+let sunRef = null;
+
+/** Unit direction the key light comes *from*. Constant across every shot. */
+const SUN_DIR = new THREE.Vector3(66, 74, 30).normalize();
+
+previewPage({
+  title: 'physics',
+  prefix: 'phys_',
+  background: HEX.skyHaze,
+  cameraPos: [6.4, 4.0, 7.2],
+  cameraTarget: [0, 1.1, 0],
+  shots: {
+    // Framings put the subject in the right two thirds: the report panel owns
+    // the left edge, so nothing important lives there.
+    stack: { ...SHOTS.stack, warmup: 320, setup: () => setActive('stack') },
+    debris: { ...SHOTS.debris, warmup: 170, setup: () => setActive('debris') },
+    ccd: { ...SHOTS.ccd, warmup: 110, setup: () => setActive('ccd') },
+  },
+
+  async init(ctx) {
+    const { scene, camera, sun, hemi } = ctx;
+
+    // Painterly atmosphere: warm cream haze (never grey), cool sky bounce.
+    scene.background = new THREE.Color(HEX.skyHaze).convertSRGBToLinear();
+    scene.fog = new THREE.FogExp2(new THREE.Color(HEX.skyHaze).convertSRGBToLinear(), 0.0092);
+    buildSky(scene);
+    scene.add(camera);
+    addHorizon(scene, makeRng('horizon'));
+
+    if (sun) {
+      // Every shot views its stage from +x, so the key comes from +x too: the
+      // faces we see are warm-lit and the faces turning away fall into the cool
+      // band of the toon ramp. A key from behind would leave the subject as a
+      // flat dark silhouette, which is what the first pass looked like.
+      sun.position.set(66, 74, 30);
+      sun.intensity = 3.2;
+      sun.color = new THREE.Color(HEX.sunLight).convertSRGBToLinear();
+      sun.shadow.camera.near = 4;
+      sun.shadow.camera.far = 140;
+      sun.shadow.mapSize.set(2048, 2048);
+      sun.shadow.bias = -0.0006;
+      sun.shadow.normalBias = 0.02;
+      // The cascade is re-fitted to whichever stage is on screen (setActive).
+      scene.add(sun.target);
+      sunRef = sun;
+    }
+    if (hemi) {
+      // Strong hemisphere: shadows must be a cool violet-blue *colour*, never
+      // an absence of light. No pure black, anywhere, ever.
+      hemi.intensity = 2.1;
+      hemi.color = new THREE.Color(HEX.skyBounce).convertSRGBToLinear();
+      hemi.groundColor = new THREE.Color(HEX.groundBounce).convertSRGBToLinear();
+    }
+    // A low, cool fill from the shadow side — this is what stops the unlit
+    // faces from going dead and keeps the hue shifting rather than darkening.
+    const fill = new THREE.DirectionalLight(
+      new THREE.Color(HEX.shadowTint).convertSRGBToLinear(), 1.35);
+    fill.position.set(-46, 22, -54);
+    scene.add(fill);
+    // A second, weaker warm bounce from below/front stands in for light kicking
+    // off the ground — the terracotta glow under a Ghibli midday.
+    const bounce = new THREE.DirectionalLight(
+      new THREE.Color(HEX.groundBounce).convertSRGBToLinear(), 0.55);
+    bounce.position.set(20, -30, 40);
+    scene.add(bounce);
+
+    const crateTex = makeTexture('crate', 256, drawCrate);
+    const stoneTex = makeTexture('stone', 512, drawStone);
+    const plankTex = makeTexture('plank', 256, drawPlank);
+    const rng = makeRng('stage-colours');
+
+    // ---- stack stage ----
+    {
+      const group = new THREE.Group();
+      scene.add(group);
+      const sim = makeStack(STAGE_STACK);
+      addGround(group, STAGE_STACK, 300);
+      addPatches(group, STAGE_STACK, makeRng('patch-stack'), 80, 70);
+      addScatter(group, STAGE_STACK, makeRng('scatter-stack'), 7, 52, 190);
+      const st = new Stage('stack', sim, group);
+      st.buildInstances(crateTex, 0xffffff, 0xffffff, rng);
+      stages.stack = st;
+    }
+
+    // ---- debris stage ----
+    {
+      const group = new THREE.Group();
+      scene.add(group);
+      const sim = makeDebris(STAGE_DEBRIS);
+      addGround(group, STAGE_DEBRIS, 300);
+      addPatches(group, STAGE_DEBRIS, makeRng('patch-debris'), 80, 70);
+      addScatter(group, STAGE_DEBRIS, makeRng('scatter-debris'), 14, 58, 200);
+      // Warm stone against cool cast shadow. The first pass tinted these with
+      // the neutral greys and the whole cascade read as poured concrete.
+      for (const s of sim.steps) addStaticBox(group, s, stoneTex, HEX.sand, 2.6);
+      for (const w of sim.walls) addStaticBox(group, w, stoneTex, HEX.cliffWarm, 2.0);
+      for (const p of sim.pillars) addStaticBox(group, p, plankTex, HEX.cliffWarm, 0.9);
+      const st = new Stage('debris', sim, group);
+      st.buildInstances(crateTex, 0xffffff, 0xffffff, rng);
+      stages.debris = st;
+    }
+
+    // ---- ccd stage ----
+    {
+      const group = new THREE.Group();
+      scene.add(group);
+      const sim = makeCcd(STAGE_CCD);
+      addGround(group, STAGE_CCD, 300);
+      addPatches(group, STAGE_CCD, makeRng('patch-ccd'), 80, 70);
+      addScatter(group, STAGE_CCD, makeRng('scatter-ccd'), 9, 42, 150);
+      addStaticBox(group, sim.plank, plankTex, HEX.wallCream, 1.7);
+      // Posts a step warmer and darker than the plank so the structure has a
+      // value hierarchy — but still well clear of the ink band.
+      for (const p of sim.posts) addStaticBox(group, p, plankTex, HEX.cliffWarm, 1.2);
+      const st = new Stage('ccd', sim, group);
+      st.buildInstances(crateTex, 0xffffff, 0xffffff, rng);
+      st.trailBase = new THREE.Color(HEX.popYellow).convertSRGBToLinear();
+      st.addTrails(9, new THREE.Color(HEX.skyHaze).convertSRGBToLinear());
+
+      // Keep the barrage going so the shot always shows shards in flight, and
+      // keep auditing for tunnelling live, not just in the headless pass.
+      const rngC = makeRng('ccd-live');
+      const crossed = new Uint8Array(sim.bodies.length);
+      let next = 0, cursor = 0;
+      st.onUpdate = (dt) => {
+        for (let i = 0; i < sim.bodies.length; i++) {
+          if (crossed[i]) continue;
+          // Identical silhouette test to the headless assertion: only a body
+          // that emerges *behind the plank's own footprint* has tunnelled. A
+          // shard that ricochets off the lip and skitters around the end has
+          // not, and counting it printed a scary "tunnelled 2" on a run where
+          // the solver had done nothing wrong.
+          const b = sim.bodies[i];
+          if (b.position.z > sim.plank.z + sim.plank.hz
+              && Math.abs(b.position.x - sim.plank.x) < sim.plank.hx
+              && Math.abs(b.position.y - sim.plank.y) < sim.plank.hy) {
+            crossed[i] = 1;
+            st.liveTunnelled++;
+          }
+        }
+        next -= dt;
+        if (next > 0) return;
+        // Fast enough that the frame always has several shards in flight — a
+        // still of a 120 m/s barrage has to *look* like 120 m/s.
+        next = 0.028;
+        const slot = cursor % sim.bodies.length;
+        const b = sim.bodies[slot];
+        crossed[slot] = 0;
+        if (st.trailPrimed) st.trailPrimed[slot] = 0;   // no streak across the teleport
+        cursor++;
+        b.setTransform(
+          _sqv.set(STAGE_CCD.x + rngC.range(sim.aim.x0, sim.aim.x1),
+            STAGE_CCD.y + rngC.range(sim.aim.y0, sim.aim.y1), STAGE_CCD.z - 14),
+          _sqq.setFromEuler(_sqe.set(rngC.range(0, 6.28), rngC.range(0, 6.28), rngC.range(0, 6.28))));
+        b.velocity.set(0, 0, 120);
+        b.angularVelocity.set(rngC.range(-9, 9), rngC.range(-9, 9), rngC.range(-9, 9));
+      };
+      stages.ccd = st;
+    }
+
+    reportPanel = buildReportPanel();
+    livePanel = buildLivePanel();
+    camera.add(reportPanel);
+    camera.add(livePanel);
+    drawLivePanel(livePanel, stages[activeStage]);
+
+    setActive('stack');
+  },
+
+  update(dt, ctx) {
+    for (const key of Object.keys(stages)) {
+      const st = stages[key];
+      if (!st.group.visible) continue;
+      st.update(dt);
+    }
+    livePanelTimer += dt;
+    if (livePanelTimer > 0.18) {
+      livePanelTimer = 0;
+      drawLivePanel(livePanel, stages[activeStage] || stages.stack);
+    }
+    placePanel(reportPanel, ctx.camera, 'tl', 0.375);
+    placePanel(livePanel, ctx.camera, 'br', 0.29);
+  },
+});
+
+function setActive(name) {
+  activeStage = name;
+  for (const key of Object.keys(stages)) {
+    stages[key].group.visible = (key === name);
+  }
+  // Re-fit the shadow cascade to this stage. One box big enough for all three
+  // stages puts a shadow texel at ~8 cm, and a crate then self-shadows into a
+  // black slab — the single worst artefact in the first passes.
+  const shot = SHOTS[name];
+  if (sunRef && shot) {
+    const s = sunRef.shadow.camera;
+    sunRef.target.position.copy(shot.origin);
+    sunRef.target.updateMatrixWorld();
+    sunRef.position.copy(shot.origin).addScaledVector(SUN_DIR, 58);
+    s.left = -shot.half; s.right = shot.half;
+    s.top = shot.half; s.bottom = -shot.half;
+    s.near = 4; s.far = 58 + shot.half + shot.lift + 20;
+    s.updateProjectionMatrix();
+  }
+  if (livePanel && stages[name]) drawLivePanel(livePanel, stages[name]);
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>bridge / elevated-edge auditor</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>
+  html,body{margin:0;background:#1a1730;color:#fdf6e6;font:12px/1.45 ui-monospace,Menlo,monospace}
+  #log{padding:12px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<canvas id="cv" width="900" height="500"></canvas>
+<div id="log">booting…</div>
+<script type="module">
+/**
+ * ELEVATED-EDGE AUDITOR (read-only measurement page).
+ * Measures deck vs ground, abutment transitions, piers, and topology for every
+ * edge with bridge:true, plus the raycast surface a car actually drives on
+ * across the abutment.
+ */
+import * as THREE from 'three';
+import { World, makeHit } from '../src/world/world.js';
+import { SURFACE } from '../src/art/palette.js';
+import { postCanvas, postReport } from '../src/dev/capture.js';
+import { Settings } from '../src/core/settings.js';
+
+const qs = new URLSearchParams(location.search);
+const LABEL = qs.get('label') || 'ev1';
+const logEl = document.getElementById('log');
+const lines = [];
+const say = (s) => { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); };
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message || e)));
+
+const SURF_NAME = Object.fromEntries(Object.entries(SURFACE).map(([k, v]) => [v, k]));
+const hit = makeHit();
+const r2 = (v) => +(+v).toFixed(2);
+const r3 = (v) => +(+v).toFixed(3);
+
+async function run() {
+  const gl = document.createElement('canvas');
+  let renderer = null;
+  try { renderer = new THREE.WebGLRenderer({ canvas: gl, powerPreference: 'low-power' }); } catch {}
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.25, 4000);
+  Settings.set('quality', 'medium');
+  const world = new World({ scene, renderer, camera, seed: 'sunset-runners', quality: 'medium' });
+  await world.build(() => {});
+  say('built; missing = ' + (world.missing.join(',') || 'none'));
+
+  const net = world.network;
+  const roads = world.roads;
+  const hf = world.heightfield;
+  const report = { name: 'bridges_' + LABEL, pass: 0, fail: 0, failures: [], errors, edges: [], extra: {} };
+
+  const fr = {};
+  const frame = (e, s) => roads._frame(e, Math.max(0, Math.min(e.length, s)), fr);
+  const deckT = (e) => (e.kind === 'boardwalk' ? 0.45 : (e.kind === 'rooftop' ? 0.6 : 1.15));
+
+  const IDS = ['H05', 'B01', 'R01', 'K06', 'K08'];
+
+  // -- shared: raycast the real surface -------------------------------------
+  const probe = (x, z, expectY) => {
+    if (world.raycastDown(x, expectY + 2.2, z, 7.0, hit)) {
+      return { y: hit.point.y, surf: SURF_NAME[hit.surface] || hit.surface };
+    }
+    return null;
+  };
+
+  for (const id of IDS) {
+    const e = net.edgeById.get(id);
+    if (!e) { report.failures.push(id + ' missing'); report.fail++; continue; }
+    const g = e.geo;
+    const dT = deckT(e);
+    const rec = {
+      id, name: e.name, kind: e.kind, width: e.width, hw: g.hw, shelf: g.shelf,
+      deckT: dT, elevated: g.elevated, length: r2(e.length), ds: r3(e.ds), n: e.n,
+      trimA: r2(e.trimA), trimB: r2(e.trimB), rise: e.rise || 0,
+      maxGrade: e.maxGrade, maxGradeActual: r3(e.maxGradeActual),
+      kerb: !!e.kerb, guardrail: e.guardrail, paint: e.paint,
+      ends: {}, deck: {}, lateral: {}, piers: {}, approach: {},
+    };
+
+    // ---- topology -------------------------------------------------------
+    for (const [tag, node] of [['A', e.a], ['B', e.b]]) {
+      rec.ends[tag] = {
+        node: node.id, kind: node.kind, degree: node.degree,
+        pos: [node.x, r2(node.y), node.z], radius: r2(node.radius),
+        others: node.edges.filter((l) => l.edge !== e).map((l) => ({
+          id: l.edge.id, kind: l.edge.kind, w: l.edge.width,
+          elev: !!l.edge.geo.elevated,
+          yAtNode: r2(l.atStart ? l.edge.py[0] : l.edge.py[l.edge.n - 1]),
+          gradeOut: r3(l.atStart
+            ? (l.edge.py[1] - l.edge.py[0]) / l.edge.ds
+            : -(l.edge.py[l.edge.n - 1] - l.edge.py[l.edge.n - 2]) / l.edge.ds),
+        })),
+      };
+    }
+    rec.ends.A.deckY = r2(e.py[0]);
+    rec.ends.B.deckY = r2(e.py[e.n - 1]);
+    rec.ends.A.gradeOut = r3((e.py[1] - e.py[0]) / e.ds);
+    rec.ends.B.gradeOut = r3(-(e.py[e.n - 1] - e.py[e.n - 2]) / e.ds);
+    rec.ends.A.terr = r2(hf.height(e.px[0], e.pz[0]));
+    rec.ends.B.terr = r2(hf.height(e.px[e.n - 1], e.pz[e.n - 1]));
+
+    // ---- deck vs ground, centre-line ------------------------------------
+    let minGap = 1e9, minGapS = 0, maxGap = -1e9, maxGapS = 0;
+    let buriedLen = 0, submergedLen = 0, overSeaLen = 0, soffitBuried = 0;
+    let firstClearA = null, firstClearB = null;
+    const prof = [];
+    const STEP = 0.5;
+    for (let s = 0; s <= e.length + 1e-6; s += STEP) {
+      frame(e, s);
+      const dy = roads._surfaceY(e, fr, 0);
+      const t = hf.height(fr.x, fr.z);
+      const gap = dy - t;
+      if (gap < minGap) { minGap = gap; minGapS = s; }
+      if (gap > maxGap) { maxGap = gap; maxGapS = s; }
+      if (gap < 0) buriedLen += STEP;
+      if (gap < dT) soffitBuried += STEP;
+      if (t < 0.05) overSeaLen += STEP;
+      if (dy < 0) submergedLen += STEP;
+      if (firstClearA === null && gap >= dT) firstClearA = s;
+      if (gap >= dT) firstClearB = s;
+      if ((Math.round(s / STEP) % 20) === 0) prof.push([r2(s), r2(dy), r2(t), r2(gap)]);
+    }
+    rec.deck = {
+      minGap: r2(minGap), minGapS: r2(minGapS), maxGap: r2(maxGap), maxGapS: r2(maxGapS),
+      groundAboveDeck_m: r2(buriedLen),
+      soffitInGround_m: r2(soffitBuried),
+      overSea_m: r2(overSeaLen), deckBelowSea_m: r2(submergedLen),
+      firstSoffitClear_s: firstClearA === null ? null : r2(firstClearA),
+      lastSoffitClear_s: firstClearB === null ? null : r2(firstClearB),
+      tailBuriedFromEnd_m: firstClearB === null ? r2(e.length) : r2(e.length - firstClearB),
+      profile: prof,
+    };
+
+    // ---- lateral: terrain vs the deck edge (the check _scanSeams SKIPS) ---
+    let maxLip = -1e9, lipS = 0, lipSide = 0, lipCount = 0;
+    let maxOut = -1e9, outS = 0;
+    for (let s = 0; s <= e.length + 1e-6; s += 1) {
+      frame(e, s);
+      for (const sgn of [-1, 1]) {
+        const sy = roads._shelfY(e, fr, sgn);
+        const u = sgn * g.shelf;
+        const t = hf.height(fr.x + fr.rx * u, fr.z + fr.rz * u);
+        const lip = t - sy;
+        if (lip > maxLip) { maxLip = lip; lipS = s; lipSide = sgn; }
+        if (lip > 0.05) lipCount++;
+        const u2 = sgn * (g.shelf + 2.5);
+        const t2 = hf.height(fr.x + fr.rx * u2, fr.z + fr.rz * u2);
+        const l2 = t2 - sy;
+        if (l2 > maxOut) { maxOut = l2; outS = s; }
+      }
+    }
+    rec.lateral = {
+      maxTerrainLipAtDeckEdge: r3(maxLip), atS: r2(lipS), side: lipSide,
+      stationsWithLip_gt5cm: lipCount,
+      maxTerrainAt2p5mOutboard: r3(maxOut), atS2: r2(outS),
+      note: 'roads._scanSeams() skips this test for elevated edges',
+    };
+
+    // ---- piers (replicating roads._buildBridge) --------------------------
+    const timber = e.kind === 'boardwalk', roof = e.kind === 'rooftop';
+    const spacing = timber ? 7 : (roof ? 13 : 46);
+    let placed = 0, skipped = 0, maxH = 0, minH = 1e9;
+    const skips = [];
+    for (let s = spacing * 0.5; s < e.length - spacing * 0.35; s += spacing) {
+      frame(e, s);
+      const top = roads._surfaceY(e, fr, 0) - dT;
+      const ground = hf.height(fr.x, fr.z);
+      const h = top - ground;
+      if (h < 1.2) { skipped++; skips.push([r2(s), r2(h)]); continue; }
+      placed++; maxH = Math.max(maxH, h); minH = Math.min(minH, h);
+    }
+    rec.piers = {
+      spacing, placed, skipped, skipDetail: skips,
+      maxH: r2(maxH), minH: placed ? r2(minH) : null,
+      perStation: timber || roof ? 2 : 1,
+      halfW: timber ? 0.16 : (roof ? 0.35 : 1.7),
+      longestUnsupported_m: placed ? r2(spacing) : r2(e.length),
+    };
+
+    // ---- the abutment drive-through (raycast the real surface) ------------
+    rec.approach = {};
+    for (const [tag, node] of [['A', e.a], ['B', e.b]]) {
+      // pick the widest non-elevated neighbour as the natural approach
+      const cand = node.edges.filter((l) => l.edge !== e);
+      if (!cand.length) { rec.approach[tag] = { note: 'dead end, no approach' }; continue; }
+      cand.sort((a, b) => b.edge.width - a.edge.width);
+      const app = cand[0];
+      const ae = app.edge;
+      const track = Math.min(e.width, ae.width) * 0.3;
+      const walk = [];   // {tag, s, x, z, expectY}
+      const D = 26;
+      for (let d = D; d >= 0; d -= 0.25) {
+        const s = app.atStart ? d : ae.length - d;
+        const f2 = roads._frame(ae, Math.max(0, Math.min(ae.length, s)), {});
+        walk.push({ src: ae.id, d: -d, f: f2 });
+      }
+      for (let d = 0.25; d <= D; d += 0.25) {
+        const s = (tag === 'A') ? d : e.length - d;
+        const f2 = roads._frame(e, Math.max(0, Math.min(e.length, s)), {});
+        walk.push({ src: e.id, d, f: f2 });
+      }
+      const res = { via: ae.id, viaKind: ae.kind, viaWidth: ae.width, lanes: [] };
+      for (const lat of [0, -1, 1]) {
+        const u = lat * track;
+        let prev = null, worstUp = 0, worstUpAt = 0, worstDn = 0, worstDnAt = 0;
+        let holes = 0, holeAt = null;
+        const surfs = new Set();
+        const trace = [];
+        for (const w of walk) {
+          const x = w.f.x + w.f.rx * u, z = w.f.z + w.f.rz * u;
+          const ey = (w.src === e.id ? roads._surfaceY(e, w.f, u)
+            : roads._surfaceY(net.edgeById.get(w.src), w.f, u));
+          const p = probe(x, z, ey);
+          if (!p) { holes++; if (holeAt === null) holeAt = r2(w.d); prev = null; continue; }
+          surfs.add(p.surf);
+          if (prev !== null) {
+            const dv = p.y - prev;
+            if (dv > worstUp) { worstUp = dv; worstUpAt = w.d; }
+            if (-dv > worstDn) { worstDn = -dv; worstDnAt = w.d; }
+          }
+          if (Math.abs(w.d) % 2 < 0.13) trace.push([r2(w.d), r2(p.y), r2(ey), p.surf]);
+          prev = p.y;
+        }
+        res.lanes.push({
+          lat, u: r2(u), holes, holeAt,
+          maxUpStep_cm: r2(worstUp * 100), atD: r2(worstUpAt),
+          maxDownStep_cm: r2(worstDn * 100), atDn: r2(worstDnAt),
+          surfaces: [...surfs].join('/'),
+          trace,
+        });
+      }
+      rec.approach[tag] = res;
+    }
+
+    report.edges.push(rec);
+    say(`${id} ${e.name}: len ${r2(e.length)} gap ${r2(minGap)}..${r2(maxGap)} lip ${r3(maxLip)} piers ${placed}/${placed + skipped}`);
+  }
+
+  // ---- extras ------------------------------------------------------------
+  // duplicate node pairs across the whole graph
+  const pairs = new Map();
+  for (const e of net.edges) {
+    const k = [e.a.id, e.b.id].sort().join('|');
+    if (!pairs.has(k)) pairs.set(k, []);
+    pairs.get(k).push(e.id);
+  }
+  report.extra.duplicatePairs = [...pairs.entries()].filter(([, v]) => v.length > 1)
+    .map(([k, v]) => ({ pair: k, edges: v }));
+
+  // K06 vs T04 separation
+  const k06 = net.edgeById.get('K06'), t04 = net.edgeById.get('T04');
+  if (k06 && t04) {
+    let best = 1e9, bestRec = null;
+    for (let i = 0; i < k06.n; i += 2) {
+      for (let j = 0; j < t04.n; j += 2) {
+        const d = Math.hypot(k06.px[i] - t04.px[j], k06.pz[i] - t04.pz[j]);
+        if (d < best) { best = d; bestRec = { d: r2(d), dy: r2(k06.py[i] - t04.py[j]), s06: r2(i * k06.ds), s04: r2(j * t04.ds) }; }
+      }
+    }
+    // vertical clearance where they are within 8 m in plan
+    let minVert = 1e9, minVertRec = null;
+    for (let i = 0; i < k06.n; i += 2) {
+      for (let j = 0; j < t04.n; j += 2) {
+        const d = Math.hypot(k06.px[i] - t04.px[j], k06.pz[i] - t04.pz[j]);
+        if (d > (k06.geo.hw + t04.geo.hw)) continue;
+        const dy = k06.py[i] - t04.py[j];
+        if (dy < minVert) { minVert = dy; minVertRec = { d: r2(d), dy: r2(dy), s06: r2(i * k06.ds) }; }
+      }
+    }
+    report.extra.K06_vs_T04 = { closestPlan: bestRec, worstVerticalWhereOverlapping: minVertRec === null ? 'no plan overlap' : minVertRec };
+    // apex height above ground
+    let apex = -1e9, apexS = 0;
+    for (let i = 0; i < k06.n; i++) {
+      const t = hf.height(k06.px[i], k06.pz[i]);
+      if (k06.py[i] - t > apex) { apex = k06.py[i] - t; apexS = i * k06.ds; }
+    }
+    report.extra.K06_apexAboveGround = { m: r2(apex), atS: r2(apexS), endA_y: r2(k06.py[0]), endB_y: r2(k06.py[k06.n - 1]) };
+  }
+
+  // K06 / K08 vs town buildings underneath
+  const town = world.town;
+  if (town) report.extra.townKeys = Object.keys(town).filter((k) => Array.isArray(town[k])).map((k) => k + ':' + town[k].length).join(' ');
+
+  // K08 pier end: what is off the end of t_pier?
+  const k08 = net.edgeById.get('K08');
+  if (k08) {
+    const f2 = roads._frame(k08, k08.length, {});
+    const dropSamples = [];
+    for (let d = 0; d <= 24; d += 2) {
+      const x = f2.x + f2.tx * d, z = f2.z + f2.tz * d;
+      const p = probe(x, k08.py[k08.n - 1] + 1, x === x ? z : z);
+      dropSamples.push([d, r2(hf.height(x, z)), p ? r2(p.y) : null, p ? p.surf : 'none']);
+    }
+    report.extra.K08_beyondEnd = {
+      deckEndY: r2(k08.py[k08.n - 1]),
+      seaLevel: 0,
+      samplesPastEnd_dxyzsurf: dropSamples,
+      parapetH: 0,
+      note: 'boardwalk parapetH=0 in roads._buildBridge, so no _addWallCollider is emitted for K08',
+    };
+    // terrain along the pier
+    const tl = [];
+    for (let s = 0; s <= k08.length; s += 5) {
+      const f3 = roads._frame(k08, s, {});
+      tl.push([r2(s), r2(hf.height(f3.x, f3.z)), r2(roads._surfaceY(k08, f3, 0))]);
+    }
+    report.extra.K08_terrainProfile = tl;
+  }
+
+  // R01 vs the river channel and K09/K10 underneath
+  const r01 = net.edgeById.get('R01');
+  if (r01 && hf.riverPath) {
+    const P = hf.riverPath;
+    let best = 1e9, bestRec = null;
+    for (let i = 0; i < r01.n; i += 2) {
+      for (let j = 0; j < P.length / 3; j++) {
+        const d = Math.hypot(r01.px[i] - P[j * 3], r01.pz[i] - P[j * 3 + 2]);
+        if (d < best) { best = d; bestRec = { d: r2(d), s: r2(i * r01.ds), riverIdx: j, riverY: r2(P[j * 3 + 1]), deckY: r2(r01.py[i]) }; }
+      }
+    }
+    report.extra.R01_vsRiverCentreline = bestRec;
+    const k10 = net.edgeById.get('K10'), k09 = net.edgeById.get('K09');
+    for (const [nm, o] of [['K10', k10], ['K09', k09]]) {
+      if (!o) continue;
+      let mv = 1e9, mrec = null;
+      for (let i = 0; i < r01.n; i += 2) {
+        for (let j = 0; j < o.n; j += 2) {
+          const d = Math.hypot(r01.px[i] - o.px[j], r01.pz[i] - o.pz[j]);
+          if (d > (r01.geo.hw + o.geo.hw)) continue;
+          const dy = r01.py[i] - o.py[j];
+          if (dy < mv) { mv = dy; mrec = { planD: r2(d), dy: r2(dy), sR01: r2(i * r01.ds), sOther: r2(j * o.ds) }; }
+        }
+      }
+      report.extra['R01_over_' + nm] = mrec || 'no plan overlap';
+    }
+  }
+
+  // settings snapshot
+  report.extra.settings = {
+    riverWater: Settings.get('riverWater'), paddyWater: Settings.get('paddyWater'),
+  };
+  report.extra.roadsSeamScan = roads.stats && roads.stats.seam ? roads.stats.seam : null;
+
+  window.__TEST_RESULT__ = report;
+  const cv = document.getElementById('cv');
+  const g2 = cv.getContext('2d');
+  g2.fillStyle = '#1a1730'; g2.fillRect(0, 0, 900, 500);
+  g2.fillStyle = '#fdf6e6'; g2.font = '16px ui-monospace,monospace';
+  g2.fillText('bridge audit ' + LABEL, 16, 30);
+  let y = 60;
+  for (const r of report.edges) {
+    g2.fillText(`${r.id} ${r.name} gap ${r.deck.minGap}..${r.deck.maxGap} lip ${r.lateral.maxTerrainLipAtDeckEdge}`, 16, y);
+    y += 22;
+  }
+  await postCanvas(cv, `bridges_report_${LABEL}`);
+  await postReport(report);
+  window.__CAPTURE_DONE__ = true;
+  say('DONE');
+}
+
+run().catch((err) => {
+  say('FATAL ' + (err && err.stack || err));
+  errors.push(String(err));
+  window.__TEST_RESULT__ = { name: 'bridges_' + LABEL, pass: 0, fail: 1, failures: ['harness threw: ' + err], errors };
+  postReport(window.__TEST_RESULT__).then(() => { window.__CAPTURE_DONE__ = true; });
+});
+</script>
+</body>
+</html>

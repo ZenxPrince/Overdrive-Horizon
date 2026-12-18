@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>car shape diagnosis</title>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js", "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+<style>html,body{margin:0;background:#2a2440}canvas{display:block}</style>
+</head>
+<body>
+<script type="module">
+/**
+ * READ-ONLY diagnostic page: poses one car at physical REST on flat ground and
+ * shoots the framings a modeller needs (3/4, side, rear, front, wheel closeup),
+ * then posts a measurement report.
+ *
+ *   python3 tools/shot.py tests/cardiag.html --shots iso,side,rear,front,rq,wheel \
+ *     --prefix cd_ --label diag --report cd_ --extra 'car=hachi'
+ */
+import * as THREE from 'three';
+import { VehicleVisual } from '../src/vehicle/vehicleVisual.js';
+import { tuningFor, CAR_LIST } from '../src/vehicle/tuning.js';
+import { HEX } from '../src/art/palette.js';
+import { CAPTURE, postCanvas, postReport, nextFrame } from '../src/dev/capture.js';
+
+const qs = new URLSearchParams(location.search);
+const CAR = qs.get('car') || 'hachi';
+const LABEL = CAPTURE.label || 'diag';
+const W = CAPTURE.width, H = CAPTURE.height;
+
+const canvas = document.createElement('canvas');
+document.body.appendChild(canvas);
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(HEX.skyMid).convertSRGBToLinear();
+const camera = new THREE.PerspectiveCamera(40, W / H, 0.05, 500);
+
+const sun = new THREE.DirectionalLight(new THREE.Color(HEX.sunLight).convertSRGBToLinear(), 3.0);
+sun.position.set(-14, 18, -10);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 1; sun.shadow.camera.far = 80;
+sun.shadow.camera.left = -12; sun.shadow.camera.right = 12;
+sun.shadow.camera.top = 12; sun.shadow.camera.bottom = -12;
+sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
+scene.add(sun);
+scene.add(new THREE.HemisphereLight(
+  new THREE.Color(HEX.skyBounce).convertSRGBToLinear(),
+  new THREE.Color(HEX.groundBounce).convertSRGBToLinear(), 1.0));
+
+// Flat ground at y = 0, with a 1 m grid so scale is readable.
+const gcv = document.createElement('canvas'); gcv.width = gcv.height = 256;
+{
+  const g = gcv.getContext('2d');
+  g.fillStyle = '#cfc4b0'; g.fillRect(0, 0, 256, 256);
+  g.strokeStyle = '#a2977f'; g.lineWidth = 3;
+  g.strokeRect(0, 0, 256, 256);
+}
+const gtex = new THREE.CanvasTexture(gcv);
+gtex.colorSpace = THREE.SRGBColorSpace;
+gtex.wrapS = gtex.wrapT = THREE.RepeatWrapping;
+gtex.repeat.set(60, 60);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(60, 60),
+  new THREE.MeshStandardMaterial({ map: gtex, roughness: 0.95 }));
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// --- a vehicle stub posed exactly at static rest ---------------------------
+const flatWorld = {
+  sampleGround(x, z, hit) {
+    hit.hit = true; hit.point.set(x, 0, z); hit.normal.set(0, 1, 0);
+    hit.distance = 0; hit.surface = 0; hit.object = null; return true;
+  },
+};
+function restVehicle(id) {
+  const t = tuningFor(id);
+  const v = {
+    id, tuning: t, world: flatWorld,
+    position: new THREE.Vector3(0, t.cgHeight, 0),
+    quaternion: new THREE.Quaternion(),
+    velocity: new THREE.Vector3(),
+    forward: new THREE.Vector3(0, 0, 1),
+    up: new THREE.Vector3(0, 1, 0),
+    lateralG: 0, longitudinalG: 0, airborne: false, groundedWheels: 4,
+    steerNorm: 0, brakeInput: 0, boosting: false, damage: 0,
+    speed: 0, wheels: [],
+  };
+  const ht = t.track * 0.5;
+  for (let i = 0; i < 4; i++) {
+    const front = i < 2, left = (i & 1) === 0;
+    v.wheels.push({
+      front, left, radius: t.wheelRadius,
+      // Static rest: contact patch on y=0, so the centre is exactly R up.
+      worldPos: new THREE.Vector3(left ? -ht : ht, t.wheelRadius,
+        front ? t.cgToFront : -t.cgToRear),
+      steer: 0, spinAngle: 0,
+    });
+  }
+  return v;
+}
+
+const veh = restVehicle(CAR);
+const t = veh.tuning;
+const vis = new VehicleVisual({ scene, vehicle: veh, paintIndex: t.paintHint || 0 });
+vis.update(1 / 60, { elapsed: 0, timeOfDay: { sunIntensity: 4 } });
+vis.update(1 / 60, { elapsed: 0, timeOfDay: { sunIntensity: 4 } });
+
+// ---------------------------------------------------------------------------
+// MEASUREMENTS, in root-local space (root origin = CG, ground at y=-cgHeight).
+// ---------------------------------------------------------------------------
+function measure() {
+  const geo = vis.shell.geometry;
+  const pos = geo.attributes.position;
+  const gy = -t.cgHeight;              // ground plane in root-local space
+  const box = geo.boundingBox;
+
+  // Bucket vertices by station z so we can query half-width / floor at any z.
+  const zs = [];
+  const byZ = new Map();
+  for (let i = 0; i < pos.count; i++) {
+    const z = +pos.getZ(i).toFixed(4);
+    let b = byZ.get(z);
+    if (!b) { b = { z, maxAbsX: 0, minY: Infinity, maxY: -Infinity }; byZ.set(z, b); zs.push(z); }
+    b.maxAbsX = Math.max(b.maxAbsX, Math.abs(pos.getX(i)));
+    b.minY = Math.min(b.minY, pos.getY(i));
+    b.maxY = Math.max(b.maxY, pos.getY(i));
+  }
+  zs.sort((a, b) => a - b);
+  const at = (z) => {
+    if (z <= zs[0]) return byZ.get(zs[0]);
+    if (z >= zs[zs.length - 1]) return byZ.get(zs[zs.length - 1]);
+    for (let i = 1; i < zs.length; i++) {
+      if (z <= zs[i]) {
+        const a = byZ.get(zs[i - 1]), b = byZ.get(zs[i]);
+        const f = (z - a.z) / (b.z - a.z);
+        return {
+          z, maxAbsX: a.maxAbsX + (b.maxAbsX - a.maxAbsX) * f,
+          minY: a.minY + (b.minY - a.minY) * f,
+          maxY: a.maxY + (b.maxY - a.maxY) * f,
+        };
+      }
+    }
+    return byZ.get(zs[zs.length - 1]);
+  };
+
+  const zF = t.cgToFront, zR = -t.cgToRear;
+  const wy = t.wheelRadius + gy;                     // wheel centre, root-local y
+  const halfTrack = t.track * 0.5;
+  const bF = at(zF), bR = at(zR);
+  const r2 = (x) => +(+x).toFixed(3);
+
+  return {
+    car: CAR, name: t.name, cls: t.class,
+    dims: { L: t.dims.length, W: t.dims.width, H: t.dims.height },
+    wheelbase: t.wheelbase, track: t.track, R: t.wheelRadius, cgHeight: t.cgHeight,
+    // --- where the loft actually is, relative to the ground -----------------
+    bodyFloorAboveGround: r2(box.min.y - gy),
+    bodyRoofAboveGround: r2(box.max.y - gy),
+    bodyHeightBuilt: r2(box.max.y - box.min.y),
+    bodyHeightSpec: t.dims.height,
+    bodyLengthBuilt: r2(box.max.z - box.min.z),
+    bodyWidthBuilt: r2(box.max.x - box.min.x),
+    noseZ: r2(box.min.z), tailZ: r2(box.max.z),
+    // --- wheels vs body ------------------------------------------------------
+    wheelCentreY: r2(wy),
+    wheelTopY: r2(wy + t.wheelRadius),
+    wheelTopAboveGround: r2(t.wheelRadius * 2),
+    gapWheelTopToBodyFloor: r2((box.min.y) - (wy + t.wheelRadius)),
+    overlapWheelIntoBody: r2((wy + t.wheelRadius) - box.min.y),
+    frontAxleZ: r2(zF), rearAxleZ: r2(zR),
+    // physics forward is +Z; the loft's grille is at -Z (see _buildDetails)
+    frontAxleOverhangFromTailEnd: r2(box.max.z - zF),
+    rearAxleOverhangFromNoseEnd: r2(zR - box.min.z),
+    halfTrack: r2(halfTrack),
+    bodyHalfWidthAtFrontAxle: r2(bF.maxAbsX),
+    bodyHalfWidthAtRearAxle: r2(bR.maxAbsX),
+    wheelOutboardOfBodyFront: r2(halfTrack - bF.maxAbsX),
+    wheelOutboardOfBodyRear: r2(halfTrack - bR.maxAbsX),
+    bodyFloorAtFrontAxleAboveGround: r2(bF.minY - gy),
+    bodyFloorAtRearAxleAboveGround: r2(bR.minY - gy),
+    // --- topology ------------------------------------------------------------
+    ringCount: zs.length,
+    vertsPerRing: 10,
+    shellVerts: pos.count,
+    shellTris: geo.index.count / 3,
+    // --- shadow blob ---------------------------------------------------------
+    shadowBlobL: r2(t.dims.length * 1.25), shadowBlobW: r2(t.dims.width * 1.9),
+    shadowCoversTrack: r2(t.dims.width * 1.9 * 0.5 - (halfTrack + t.wheelRadius * 0.36)),
+    stations: zs.map((z) => ({ z: r2(z), hw: r2(byZ.get(z).maxAbsX), floor: r2(byZ.get(z).minY - gy) })),
+  };
+}
+const M = measure();
+console.log(JSON.stringify(M, null, 1));
+
+// ---------------------------------------------------------------------------
+const L = t.dims.length;
+const SHOTS = {
+  iso:   { pos: [L * 1.15, L * 0.52, L * 1.35], tgt: [0, 0.35, 0], fov: 38 },
+  side:  { pos: [L * 2.1, L * 0.30, 0], tgt: [0, 0.45, 0], fov: 30 },
+  rear:  { pos: [0, L * 0.32, -L * 2.0], tgt: [0, 0.45, 0], fov: 30 },
+  front: { pos: [0, L * 0.32, L * 2.0], tgt: [0, 0.45, 0], fov: 30 },
+  rq:    { pos: [-L * 0.95, L * 0.30, -L * 1.15], tgt: [0, 0.3, 0], fov: 40 },
+  wheel: { pos: [t.track * 1.6, t.wheelRadius * 1.7, -t.cgToRear + 1.5], tgt: [0, t.wheelRadius * 0.9 - t.cgHeight + t.cgHeight, -t.cgToRear], fov: 32 },
+};
+
+async function run() {
+  const names = CAPTURE.requestedShots || Object.keys(SHOTS);
+  const written = [];
+  for (const n of names) {
+    const s = SHOTS[n];
+    if (!s) continue;
+    camera.fov = s.fov; camera.position.set(...s.pos);
+    camera.lookAt(...s.tgt); camera.updateProjectionMatrix();
+    for (let i = 0; i < 3; i++) { renderer.render(scene, camera); await nextFrame(); }
+    const stem = `cd_${n}_${LABEL}`;
+    if (await postCanvas(canvas, stem)) written.push(stem);
+    await nextFrame();
+  }
+  window.__CAPTURE_RESULT__ = { name: 'cd_' + LABEL, shots: written, measurements: M, errors: [] };
+  await postReport({ name: 'cd_' + LABEL, shots: written, measurements: M, errors: [], errorCount: 0 });
+  window.__CAPTURE_DONE__ = true;
+}
+run();
+</script>
+</body>
+</html>
