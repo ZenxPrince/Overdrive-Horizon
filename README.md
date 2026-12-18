@@ -1,4 +1,9 @@
-# OVERDRIVE HORIZON
+# OVERDRIVE HORIZON
+
+<p align="center">
+  <img src="assets/overdrive-horizon.jpg" alt="Overdrive Horizon" width="100%">
+</p>
+
 
 **[ PLAY OVERDRIVE HORIZON ](https://zenxprince.github.io/Overdrive-Horizon/)**
 
